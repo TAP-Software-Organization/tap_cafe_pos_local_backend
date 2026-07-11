@@ -1,0 +1,227 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { AuthGuard } from '../../common/guards/auth.guard';
+import { PermissionGuard } from '../../common/guards/permission.guard';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
+import { CurrentContext } from '../../common/decorators/current-context.decorator';
+import type { RequestContext } from '../../common/types/request-context';
+import { MenuService } from './menu.service';
+import { CreateCategoryDto } from './dto/create-category.dto';
+import { UpdateCategoryDto } from './dto/update-category.dto';
+import { CreateDishDto } from './dto/create-dish.dto';
+import { UpdateDishDto } from './dto/update-dish.dto';
+import { CreateExtraDto } from './dto/create-extra.dto';
+import { UpdateExtraDto } from './dto/update-extra.dto';
+import { CreateComboDto } from './dto/create-combo.dto';
+import { UpdateComboDto } from './dto/update-combo.dto';
+import { UpsertComboSlotDto } from './dto/upsert-combo-slot.dto';
+
+@ApiTags('menu')
+@Controller('menu')
+@UseGuards(AuthGuard, PermissionGuard)
+@ApiBearerAuth()
+export class MenuController {
+  constructor(private readonly menuService: MenuService) {}
+
+  // Categories
+
+  @Get('categories')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'List categories' })
+  listCategories(@CurrentContext() ctx: RequestContext) {
+    return this.menuService.listCategories(ctx);
+  }
+
+  @Post('categories')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Create a category' })
+  createCategory(@CurrentContext() ctx: RequestContext, @Body() dto: CreateCategoryDto) {
+    return this.menuService.createCategory(ctx, dto);
+  }
+
+  @Patch('categories/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Update a category' })
+  updateCategory(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateCategoryDto,
+  ) {
+    return this.menuService.updateCategory(ctx, id, dto);
+  }
+
+  @Delete('categories/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Soft-delete a category (isActive=false)' })
+  deleteCategory(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.menuService.deleteCategory(ctx, id);
+  }
+
+  // Dishes
+
+  @Get('dishes')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'List dishes' })
+  listDishes(@CurrentContext() ctx: RequestContext) {
+    return this.menuService.listDishes(ctx);
+  }
+
+  @Post('dishes')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Create a dish' })
+  createDish(@CurrentContext() ctx: RequestContext, @Body() dto: CreateDishDto) {
+    return this.menuService.createDish(ctx, dto);
+  }
+
+  @Patch('dishes/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Update a dish' })
+  updateDish(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateDishDto,
+  ) {
+    return this.menuService.updateDish(ctx, id, dto);
+  }
+
+  @Delete('dishes/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Soft-delete a dish (deletedAt set)' })
+  deleteDish(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.menuService.deleteDish(ctx, id);
+  }
+
+  @Post('stoplist/:dishId')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Hide a dish from the ordering catalog' })
+  addToStoplist(@CurrentContext() ctx: RequestContext, @Param('dishId') dishId: string) {
+    return this.menuService.addToStoplist(ctx, dishId);
+  }
+
+  @Delete('stoplist/:dishId')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Bring a stoplisted dish back into the ordering catalog' })
+  removeFromStoplist(@CurrentContext() ctx: RequestContext, @Param('dishId') dishId: string) {
+    return this.menuService.removeFromStoplist(ctx, dishId);
+  }
+
+  // Extras
+
+  @Get('extras')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'List extras' })
+  listExtras(@CurrentContext() ctx: RequestContext) {
+    return this.menuService.listExtras(ctx);
+  }
+
+  @Post('extras')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Create an extra' })
+  createExtra(@CurrentContext() ctx: RequestContext, @Body() dto: CreateExtraDto) {
+    return this.menuService.createExtra(ctx, dto);
+  }
+
+  @Patch('extras/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Update an extra' })
+  updateExtra(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateExtraDto,
+  ) {
+    return this.menuService.updateExtra(ctx, id, dto);
+  }
+
+  @Delete('extras/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Soft-delete an extra (isActive=false)' })
+  deleteExtra(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.menuService.deleteExtra(ctx, id);
+  }
+
+  // Combos
+
+  @Get('combos')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'List combos, with their slot/option tree' })
+  listCombos(@CurrentContext() ctx: RequestContext) {
+    return this.menuService.listCombos(ctx);
+  }
+
+  @Post('combos')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Create a combo with its full slot/option tree in one call' })
+  createCombo(@CurrentContext() ctx: RequestContext, @Body() dto: CreateComboDto) {
+    return this.menuService.createCombo(ctx, dto);
+  }
+
+  @Patch('combos/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Update a combo\'s top-level fields (slots managed via /combos/{id}/slots)' })
+  updateCombo(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateComboDto,
+  ) {
+    return this.menuService.updateCombo(ctx, id, dto);
+  }
+
+  @Delete('combos/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Soft-delete a combo (deletedAt set)' })
+  deleteCombo(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.menuService.deleteCombo(ctx, id);
+  }
+
+  @Post('combos/:id/slots')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Add a new slot to a combo' })
+  createComboSlot(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') comboId: string,
+    @Body() dto: UpsertComboSlotDto,
+  ) {
+    return this.menuService.upsertComboSlot(ctx, comboId, dto);
+  }
+
+  @Patch('combos/:id/slots/:slotId')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Edit a slot — replaces its options wholesale with the submitted array' })
+  updateComboSlot(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') comboId: string,
+    @Param('slotId') slotId: string,
+    @Body() dto: UpsertComboSlotDto,
+  ) {
+    return this.menuService.upsertComboSlot(ctx, comboId, { ...dto, id: slotId });
+  }
+
+  @Delete('combos/:id/slots/:slotId')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Remove a slot from a combo' })
+  deleteComboSlot(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') comboId: string,
+    @Param('slotId') slotId: string,
+  ) {
+    return this.menuService.deleteComboSlot(ctx, comboId, slotId);
+  }
+
+  // Catalog
+
+  @Get('catalog')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'Active, stoplist-applied catalog for the ordering UI' })
+  getCatalog(@CurrentContext() ctx: RequestContext) {
+    return this.menuService.getCatalog(ctx);
+  }
+}

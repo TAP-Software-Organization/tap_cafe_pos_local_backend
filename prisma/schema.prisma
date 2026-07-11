@@ -1,0 +1,693 @@
+// Local backend schema — one branch's worth of the remote backend's domain
+// model (see ../../tap_cafe_pos_backend/prisma/schema.prisma), trimmed to
+// what the MVP client apps (waiter, tablet menu, cashier, kitchen) need:
+// IAM, Location, Menu, Operations. CRM (customers/promotions/gift cards),
+// Delivery, and Platform (audit/notifications) domains are intentionally
+// left out until there's a client that needs them.
+//
+// No sync columns yet (row_version / origin / sync_outbox) — this schema
+// runs fully standalone for now. See LOCAL-BACKEND-ARCHITECTURE.md in the
+// remote repo for how sync will eventually attach to these same tables.
+//
+// Full dynamic RBAC is kept even though a local install only ever serves
+// one branch, so the auth model stays wire-compatible with remote's when
+// sync work starts — see the "Local RBAC model" decision in that doc.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum RoleScope {
+  PLATFORM
+  COMPANY
+  BRANCH
+}
+
+enum OtpPurpose {
+  REGISTRATION
+  PASSWORD_RESET
+  PHONE_VERIFICATION
+}
+
+enum OrderType {
+  DINE_IN
+  TAKEAWAY
+  DELIVERY
+}
+
+enum OrderStatus {
+  PENDING
+  DRAFT
+  OPEN
+  SENT_TO_KITCHEN
+  COOKING
+  READY
+  OUT_FOR_DELIVERY
+  DELIVERED
+  PAID
+  CLOSED
+  CANCELLED
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED
+}
+
+enum OrderItemType {
+  DISH
+  COMBO
+}
+
+enum KitchenItemStatus {
+  PENDING
+  COOKING
+  READY
+  CANCELLED
+}
+
+enum PaymentType {
+  CASH
+  CARD
+  GIFT_CARD
+}
+
+enum PaymentStatus {
+  CAPTURED
+  VOIDED
+  REFUNDED
+}
+
+enum ShiftStatus {
+  OPEN
+  CLOSED
+}
+
+enum TableCallStatus {
+  PENDING
+  ACKNOWLEDGED
+  RESOLVED
+}
+
+// ---------------------------------------------------------------------------
+// IAM
+// ---------------------------------------------------------------------------
+
+/// A local install serves exactly one tenant (the cafe company that owns
+/// this branch) — this row is seeded once at provisioning, never created
+/// via an API the way remote's platform/tenants endpoint does.
+model Tenant {
+  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String       @db.VarChar(250)
+  logoUrl          String?      @map("logo_url") @db.VarChar(500)
+  status           TenantStatus @default(ACTIVE)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  users     User[]
+  branches  Branch[]
+  orders    Order[]
+  userRoles UserRole[]
+
+  @@map("tenants")
+}
+
+/// One row — the single branch this install serves. Kept as its own table
+/// (rather than folded into a config file) so the schema stays byte-for-byte
+/// compatible with remote's Branch model for whenever sync starts.
+model Branch {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId           String   @map("tenant_id") @db.Uuid
+  name               String   @db.VarChar(250)
+  address            String?  @db.VarChar(250)
+  latitude           Float?
+  longitude          Float?
+  phone              String?  @db.VarChar(20)
+  isActive           Boolean  @default(true) @map("is_active")
+  allowMixedPayments Boolean  @default(true) @map("allow_mixed_payments")
+  takeawayEnabled    Boolean  @default(true) @map("takeaway_enabled")
+  serviceTaxPercent  Float?   @map("service_tax_percent")
+  currency           String   @default("TMT") @db.VarChar(5)
+  timezone           String   @default("Asia/Ashgabat") @db.VarChar(50)
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  halls           Hall[]
+  categories      Category[]
+  dishes          Dish[]
+  extras          Extra[]
+  combos          Combo[]
+  kitchenStations KitchenStation[]
+  shifts          Shift[]
+  orders          Order[]
+  orderPayments   OrderPayment[]
+  userPermissionOverrides UserPermissionOverride[]
+  userRoles       UserRole[]
+  tableCalls      TableCall[]
+
+  @@map("branches")
+}
+
+model User {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?  @map("tenant_id") @db.Uuid
+  phone          String   @unique @db.VarChar(20)
+  email          String?  @unique @db.VarChar(255)
+  passwordHash   String?  @map("password_hash") @db.VarChar(255)
+  pinHash        String?  @map("pin_hash") @db.VarChar(255)
+  username       String?  @db.VarChar(50)
+  isActive       Boolean  @default(true) @map("is_active")
+  mustChangePin  Boolean  @default(true) @map("must_change_pin")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant                     Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  otpCodes                   OtpCode[]
+  refreshTokens              RefreshToken[]
+  userRoles                  UserRole[]               @relation("UserRoleUser")
+  assignedUserRoles          UserRole[]               @relation("UserRoleAssignedBy")
+  permissionOverrides        UserPermissionOverride[] @relation("PermissionOverrideUser")
+  grantedPermissionOverrides UserPermissionOverride[] @relation("PermissionOverrideGrantedBy")
+  shiftsOpened               Shift[]                  @relation("ShiftOpenedBy")
+  shiftsClosed               Shift[]                  @relation("ShiftClosedBy")
+  ordersCreated              Order[]                  @relation("OrderCreatedBy")
+  ordersServed               Order[]                  @relation("OrderServedBy")
+  ordersCancelled            Order[]                  @relation("OrderCancelledBy")
+  orderPayments              OrderPayment[]
+  waiterTableAssignments        WaiterTableAssignment[] @relation("WaiterTableAssignments")
+  grantedWaiterTableAssignments WaiterTableAssignment[] @relation("WaiterTableAssignmentsGrantedBy")
+  resolvedTableCalls             TableCall[]
+
+  @@map("users")
+}
+
+model OtpCode {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String     @map("user_id") @db.Uuid
+  purpose    OtpPurpose
+  codeHash   String     @map("code_hash") @db.VarChar(255)
+  expiresAt  DateTime   @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime?  @map("consumed_at") @db.Timestamptz(6)
+  createdAt  DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("otp_codes")
+}
+
+model RefreshToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  tokenHash String   @unique @map("token_hash") @db.VarChar(255)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_tokens")
+}
+
+model Role {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String    @unique @db.VarChar(50)
+  scope     RoleScope
+  isSystem  Boolean   @default(false) @map("is_system")
+  isActive  Boolean   @default(true) @map("is_active")
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  rolePermissions RolePermission[]
+  userRoles       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String  @unique @db.VarChar(100)
+  groupName String? @map("group_name") @db.VarChar(50)
+  isSystem  Boolean @default(false) @map("is_system")
+
+  rolePermissions         RolePermission[]
+  userPermissionOverrides UserPermissionOverride[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String @map("role_id") @db.Uuid
+  permissionId String @map("permission_id") @db.Uuid
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  roleId     String   @map("role_id") @db.Uuid
+  tenantId   String?  @map("tenant_id") @db.Uuid
+  branchId   String?  @map("branch_id") @db.Uuid
+  assignedBy String?  @map("assigned_by") @db.Uuid
+  isActive   Boolean  @default(true) @map("is_active")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user           User    @relation("UserRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  role           Role    @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  tenant         Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch         Branch? @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  assignedByUser User?   @relation("UserRoleAssignedBy", fields: [assignedBy], references: [id], onDelete: SetNull)
+
+  @@unique([userId, roleId, tenantId, branchId])
+  @@map("user_roles")
+}
+
+model UserPermissionOverride {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId       String   @map("user_id") @db.Uuid
+  branchId     String   @map("branch_id") @db.Uuid
+  permissionId String   @map("permission_id") @db.Uuid
+  isGranted    Boolean  @map("is_granted")
+  grantedBy    String   @map("granted_by") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user          User       @relation("PermissionOverrideUser", fields: [userId], references: [id], onDelete: Cascade)
+  branch        Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  permission    Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  grantedByUser User       @relation("PermissionOverrideGrantedBy", fields: [grantedBy], references: [id], onDelete: Restrict)
+
+  @@unique([userId, branchId, permissionId])
+  @@map("user_permission_overrides")
+}
+
+// ---------------------------------------------------------------------------
+// LOCATION
+// ---------------------------------------------------------------------------
+
+model Hall {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId String  @map("branch_id") @db.Uuid
+  name     String  @db.VarChar(50)
+  isActive Boolean @default(true) @map("is_active")
+
+  branch Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  tables DiningTable[]
+
+  @@map("halls")
+}
+
+model DiningTable {
+  id            String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hallId        String  @map("hall_id") @db.Uuid
+  name          String  @db.VarChar(50)
+  parentTableId String? @map("parent_table_id") @db.Uuid
+  maxPeople     Int     @default(4) @map("max_people")
+
+  hall              Hall                    @relation(fields: [hallId], references: [id], onDelete: Cascade)
+  parentTable       DiningTable?            @relation("TableParent", fields: [parentTableId], references: [id], onDelete: SetNull)
+  childTables       DiningTable[]           @relation("TableParent")
+  orders            Order[]
+  waiterAssignments WaiterTableAssignment[]
+  tableCalls        TableCall[]
+
+  @@map("tables")
+}
+
+model WaiterTableAssignment {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tableId    String   @map("table_id") @db.Uuid
+  waiterId   String   @map("waiter_id") @db.Uuid
+  assignedBy String   @map("assigned_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  table          DiningTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  waiter         User        @relation("WaiterTableAssignments", fields: [waiterId], references: [id], onDelete: Cascade)
+  assignedByUser User        @relation("WaiterTableAssignmentsGrantedBy", fields: [assignedBy], references: [id], onDelete: Restrict)
+
+  @@unique([tableId, waiterId])
+  @@map("waiter_table_assignments")
+}
+
+/// Created by the public, unauthenticated menu-tablet trigger — branchId is
+/// derived server-side from tableId's own hall.branchId, never accepted from
+/// the client.
+model TableCall {
+  id         String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tableId    String          @map("table_id") @db.Uuid
+  branchId   String          @map("branch_id") @db.Uuid
+  status     TableCallStatus @default(PENDING)
+  resolvedBy String?         @map("resolved_by") @db.Uuid
+  resolvedAt DateTime?       @map("resolved_at") @db.Timestamptz(6)
+  createdAt  DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  table          DiningTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  branch         Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  resolvedByUser User?       @relation(fields: [resolvedBy], references: [id], onDelete: SetNull)
+
+  @@index([tableId, status])
+  @@index([branchId, status, createdAt])
+  @@map("table_calls")
+}
+
+// ---------------------------------------------------------------------------
+// MENU
+// ---------------------------------------------------------------------------
+
+model Category {
+  id               String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId         String  @map("branch_id") @db.Uuid
+  parentCategoryId String? @map("parent_category_id") @db.Uuid
+  imageId          String? @map("image_id") @db.Uuid
+  name             String  @db.VarChar(50)
+  sortOrder        Int     @default(0) @map("sort_order")
+  isActive         Boolean @default(true) @map("is_active")
+
+  branch          Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  parentCategory  Category?  @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
+  childCategories Category[] @relation("CategoryParent")
+  image           Image?     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  dishes          Dish[]
+
+  @@map("categories")
+}
+
+model Image {
+  id            String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  parentImageId String? @map("parent_image_id") @db.Uuid
+  folderName    String  @map("folder_name") @db.VarChar(50)
+  ext           String  @db.VarChar(10)
+
+  parentImage Image?      @relation("ImageParent", fields: [parentImageId], references: [id], onDelete: SetNull)
+  childImages Image[]     @relation("ImageParent")
+  categories  Category[]
+  dishes      Dish[]
+  combos      Combo[]
+  orderItems  OrderItem[]
+
+  @@map("images")
+}
+
+model Dish {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId         String    @map("branch_id") @db.Uuid
+  categoryId       String?   @map("category_id") @db.Uuid
+  imageId          String?   @map("image_id") @db.Uuid
+  kitchenStationId String?   @map("kitchen_station_id") @db.Uuid
+  name             String    @db.VarChar(250)
+  description      String?   @db.VarChar(250)
+  price            Decimal   @db.Decimal(10, 2)
+  isActive         Boolean   @default(true) @map("is_active")
+  isNew            Boolean   @default(false) @map("is_new")
+  isComboOnly      Boolean   @default(false) @map("is_combo_only")
+  isStoplisted     Boolean   @default(false) @map("is_stoplisted")
+  stoplistedAt     DateTime? @map("stoplisted_at") @db.Timestamptz(6)
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  branch                    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  category                  Category?                  @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  kitchenStation            KitchenStation?            @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
+  dishesExtras              DishExtra[]
+  comboSlotOptions          ComboSlotOption[]
+  orderItems                OrderItem[]
+  orderItemComboSlotOptions OrderItemComboSlotOption[]
+
+  @@map("dishes")
+}
+
+model Extra {
+  id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String  @map("branch_id") @db.Uuid
+  name       String  @db.VarChar(50)
+  priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+  isActive   Boolean @default(true) @map("is_active")
+
+  branch          Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dishesExtras    DishExtra[]
+  orderItemExtras OrderItemExtra[]
+
+  @@map("extras")
+}
+
+model DishExtra {
+  id      String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dishId  String @map("dish_id") @db.Uuid
+  extraId String @map("extra_id") @db.Uuid
+
+  dish  Dish  @relation(fields: [dishId], references: [id], onDelete: Cascade)
+  extra Extra @relation(fields: [extraId], references: [id], onDelete: Cascade)
+
+  @@unique([dishId, extraId])
+  @@map("dishes_extras")
+}
+
+model Combo {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String    @map("branch_id") @db.Uuid
+  imageId     String?   @map("image_id") @db.Uuid
+  name        String    @db.VarChar(50)
+  description String?   @db.VarChar(250)
+  basePrice   Decimal   @map("base_price") @db.Decimal(10, 2)
+  isActive    Boolean   @default(true) @map("is_active")
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  image      Image?      @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  slots      ComboSlot[]
+  orderItems OrderItem[]
+
+  @@map("combos")
+}
+
+model ComboSlot {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  comboId      String  @map("combo_id") @db.Uuid
+  name         String  @db.VarChar(50)
+  sortOrder    Int     @default(0) @map("sort_order")
+  quantity     Int     @default(1)
+  minSelection Int     @default(1) @map("min_selection")
+  maxSelection Int     @default(1) @map("max_selection")
+  isRequired   Boolean @default(true) @map("is_required")
+
+  combo               Combo                @relation(fields: [comboId], references: [id], onDelete: Cascade)
+  options             ComboSlotOption[]
+  orderItemComboSlots OrderItemComboSlot[]
+
+  @@map("combo_slots")
+}
+
+model ComboSlotOption {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  comboSlotId String  @map("combo_slot_id") @db.Uuid
+  dishId      String  @map("dish_id") @db.Uuid
+  priceDelta  Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+  isDefault   Boolean @default(false) @map("is_default")
+  sortOrder   Int     @default(0) @map("sort_order")
+
+  comboSlot ComboSlot @relation(fields: [comboSlotId], references: [id], onDelete: Cascade)
+  dish      Dish      @relation(fields: [dishId], references: [id], onDelete: Cascade)
+
+  @@map("combo_slot_options")
+}
+
+model KitchenStation {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String  @map("branch_id") @db.Uuid
+  name        String  @db.VarChar(50)
+  printerIp   String? @map("printer_ip") @db.VarChar(50)
+  printerPort Int     @default(9100) @map("printer_port")
+  isActive    Boolean @default(true) @map("is_active")
+
+  branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dishes     Dish[]
+  orderItems OrderItem[]
+
+  @@map("kitchen_stations")
+}
+
+// ---------------------------------------------------------------------------
+// OPERATIONS
+// ---------------------------------------------------------------------------
+
+model Shift {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String      @map("branch_id") @db.Uuid
+  openedBy    String      @map("opened_by") @db.Uuid
+  closedBy    String?     @map("closed_by") @db.Uuid
+  openedAt    DateTime    @default(now()) @map("opened_at") @db.Timestamptz(6)
+  closedAt    DateTime?   @map("closed_at") @db.Timestamptz(6)
+  openingCash Decimal     @map("opening_cash") @db.Decimal(10, 2)
+  closingCash Decimal?    @map("closing_cash") @db.Decimal(10, 2)
+  status      ShiftStatus @default(OPEN)
+  notes       String?     @db.Text
+
+  branch        Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  openedByUser  User           @relation("ShiftOpenedBy", fields: [openedBy], references: [id], onDelete: Restrict)
+  closedByUser  User?          @relation("ShiftClosedBy", fields: [closedBy], references: [id], onDelete: SetNull)
+  orders        Order[]
+  orderPayments OrderPayment[]
+
+  @@map("shifts")
+}
+
+model Order {
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String        @map("tenant_id") @db.Uuid
+  branchId        String        @map("branch_id") @db.Uuid
+  shiftId         String        @map("shift_id") @db.Uuid
+  tableId         String?       @map("table_id") @db.Uuid
+  orderNumber     Int           @map("order_number")
+  orderType       OrderType     @map("order_type")
+  orderStatus     OrderStatus   @default(DRAFT) @map("order_status")
+  guestsCount     Int?          @map("guests_count")
+  customerName    String?       @map("customer_name") @db.VarChar(50)
+  customerPhone   String?       @map("customer_phone") @db.VarChar(20)
+  subtotal        Decimal       @default(0) @db.Decimal(10, 2)
+  discountType    DiscountType? @map("discount_type")
+  discountValue   Decimal?      @map("discount_value") @db.Decimal(10, 2)
+  discountTotal   Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
+  taxPercent      Float?        @map("tax_percent")
+  taxTotal        Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
+  total           Decimal       @default(0) @db.Decimal(10, 2)
+  amountPaid      Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
+  note            String?       @db.Text
+  cancelledReason String?       @map("cancelled_reason") @db.Text
+  /// Null for orders submitted from the unauthenticated table tablet — a
+  /// customer isn't a User. servedBy is set to the accepting waiter's id
+  /// once such an order moves PENDING -> OPEN.
+  createdBy       String?       @map("created_by") @db.Uuid
+  servedBy        String?       @map("served_by") @db.Uuid
+  cancelledBy     String?       @map("cancelled_by") @db.Uuid
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  sentAt          DateTime?     @map("sent_at") @db.Timestamptz(6)
+  readyAt         DateTime?     @map("ready_at") @db.Timestamptz(6)
+  paidAt          DateTime?     @map("paid_at") @db.Timestamptz(6)
+  closedAt        DateTime?     @map("closed_at") @db.Timestamptz(6)
+  cancelledAt     DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+  updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch          Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  shift           Shift          @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  table           DiningTable?   @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  createdByUser   User?          @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
+  servedByUser    User?          @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
+  cancelledByUser User?          @relation("OrderCancelledBy", fields: [cancelledBy], references: [id], onDelete: SetNull)
+  items           OrderItem[]
+  payments        OrderPayment[]
+
+  @@map("orders")
+}
+
+model OrderItem {
+  id               String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId          String            @map("order_id") @db.Uuid
+  itemType         OrderItemType     @map("item_type")
+  dishId           String?           @map("dish_id") @db.Uuid
+  comboId          String?           @map("combo_id") @db.Uuid
+  kitchenStationId String?           @map("kitchen_station_id") @db.Uuid
+  nameSnapshot     String            @map("name_snapshot") @db.VarChar(250)
+  priceSnapshot    Decimal           @map("price_snapshot") @db.Decimal(10, 2)
+  imageIdSnapshot  String?           @map("image_id_snapshot") @db.Uuid
+  quantity         Int               @default(1)
+  unitPrice        Decimal           @map("unit_price") @db.Decimal(10, 2)
+  totalPrice       Decimal           @map("total_price") @db.Decimal(10, 2)
+  note             String?           @db.VarChar(250)
+  kitchenStatus    KitchenItemStatus @default(PENDING) @map("kitchen_status")
+  sortOrder        Int               @default(0) @map("sort_order")
+  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dish           Dish?                @relation(fields: [dishId], references: [id], onDelete: SetNull)
+  combo          Combo?               @relation(fields: [comboId], references: [id], onDelete: SetNull)
+  kitchenStation KitchenStation?      @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
+  image          Image?               @relation(fields: [imageIdSnapshot], references: [id], onDelete: SetNull)
+  extras         OrderItemExtra[]
+  comboSlots     OrderItemComboSlot[]
+
+  @@map("order_items")
+}
+
+model OrderItemExtra {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemId  String  @map("order_item_id") @db.Uuid
+  extraId      String? @map("extra_id") @db.Uuid
+  nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+  priceDelta   Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  extra     Extra?    @relation(fields: [extraId], references: [id], onDelete: SetNull)
+
+  @@map("order_item_extras")
+}
+
+model OrderItemComboSlot {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemId  String  @map("order_item_id") @db.Uuid
+  comboSlotId  String? @map("combo_slot_id") @db.Uuid
+  nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+
+  orderItem OrderItem                  @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  comboSlot ComboSlot?                 @relation(fields: [comboSlotId], references: [id], onDelete: SetNull)
+  options   OrderItemComboSlotOption[]
+
+  @@map("order_item_combo_slots")
+}
+
+model OrderItemComboSlotOption {
+  id                   String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemComboSlotId String  @map("order_item_combo_slot_id") @db.Uuid
+  dishId               String? @map("dish_id") @db.Uuid
+  nameSnapshot         String  @map("name_snapshot") @db.VarChar(50)
+  priceDelta           Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+  pick                 Int     @default(1)
+
+  orderItemComboSlot OrderItemComboSlot @relation(fields: [orderItemComboSlotId], references: [id], onDelete: Cascade)
+  dish               Dish?              @relation(fields: [dishId], references: [id], onDelete: SetNull)
+
+  @@map("order_item_combo_slot_options")
+}
+
+model OrderPayment {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId      String        @map("order_id") @db.Uuid
+  branchId     String        @map("branch_id") @db.Uuid
+  shiftId      String        @map("shift_id") @db.Uuid
+  type         PaymentType
+  amount       Decimal       @db.Decimal(10, 2)
+  givenAmount  Decimal?      @map("given_amount") @db.Decimal(10, 2)
+  changeAmount Decimal       @default(0) @map("change_amount") @db.Decimal(10, 2)
+  cardLastFour String?       @map("card_last_four") @db.VarChar(4)
+  cardBrand    String?       @map("card_brand") @db.VarChar(25)
+  status       PaymentStatus @default(CAPTURED)
+  refundOf     String?       @map("refund_of") @db.Uuid
+  refundReason String?       @map("refund_reason") @db.Text
+  createdBy    String        @map("created_by") @db.Uuid
+  capturedAt   DateTime?     @map("captured_at") @db.Timestamptz(6)
+  voidedAt     DateTime?     @map("voided_at") @db.Timestamptz(6)
+  refundedAt   DateTime?     @map("refunded_at") @db.Timestamptz(6)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order           Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  branch          Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  shift           Shift          @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  originalPayment OrderPayment?  @relation("PaymentRefund", fields: [refundOf], references: [id], onDelete: SetNull)
+  refunds         OrderPayment[] @relation("PaymentRefund")
+  createdByUser   User           @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+
+  @@map("order_payments")
+}

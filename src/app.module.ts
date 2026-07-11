@@ -1,0 +1,38 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { APP_GUARD } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { PrismaModule } from './common/prisma/prisma.module';
+import { JwtConfigModule } from './common/jwt-config.module';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+import { AuthModule } from './modules/auth/auth.module';
+import { IamModule } from './modules/iam/iam.module';
+import { MenuModule } from './modules/menu/menu.module';
+import { TablesModule } from './modules/tables/tables.module';
+import { ShiftsModule } from './modules/shifts/shifts.module';
+import { OrdersModule } from './modules/orders/orders.module';
+import { KitchenModule } from './modules/kitchen/kitchen.module';
+import { PaymentsModule } from './modules/payments/payments.module';
+import { PublicModule } from './modules/public/public.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    PrismaModule,
+    JwtConfigModule,
+    ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 100 }]),
+    AuthModule,
+    IamModule,
+    MenuModule,
+    TablesModule,
+    ShiftsModule,
+    OrdersModule,
+    KitchenModule,
+    PaymentsModule,
+    PublicModule,
+  ],
+  controllers: [AppController],
+  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],
+})
+export class AppModule {}

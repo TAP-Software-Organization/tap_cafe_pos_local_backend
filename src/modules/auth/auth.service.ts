@@ -1,0 +1,148 @@
+import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import * as bcrypt from 'bcrypt';
+import { randomBytes, createHash } from 'crypto';
+import dayjs from 'dayjs';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { RequestContext } from '../../common/types/request-context';
+
+export interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+}
+
+@Injectable()
+export class AuthService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly jwtService: JwtService,
+    private readonly config: ConfigService,
+  ) {}
+
+  async login(phone: string, password: string): Promise<TokenPair & { mustChangePin: boolean }> {
+    const user = await this.prisma.user.findUnique({ where: { phone } });
+    if (!user || !user.isActive || !user.passwordHash) {
+      throw new UnauthorizedException('Invalid phone or password');
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      throw new UnauthorizedException('Invalid phone or password');
+    }
+    return this.issueTokensForUser(user.id);
+  }
+
+  async pinLogin(phone: string, pin: string): Promise<TokenPair & { mustChangePin: boolean }> {
+    const user = await this.prisma.user.findUnique({ where: { phone } });
+    if (!user || !user.isActive || !user.pinHash) {
+      throw new UnauthorizedException('Invalid phone or PIN');
+    }
+    const valid = await bcrypt.compare(pin, user.pinHash);
+    if (!valid) {
+      throw new UnauthorizedException('Invalid phone or PIN');
+    }
+    return this.issueTokensForUser(user.id);
+  }
+
+  async refresh(refreshToken: string): Promise<TokenPair> {
+    const tokenHash = this.hashToken(refreshToken);
+    const stored = await this.prisma.refreshToken.findUnique({
+      where: { tokenHash },
+    });
+    if (!stored || stored.expiresAt < new Date()) {
+      throw new UnauthorizedException('Refresh token invalid or expired');
+    }
+    // single-use: the old token is dead the moment this read succeeds
+    await this.prisma.refreshToken.delete({ where: { id: stored.id } });
+
+    const { mustChangePin: _unused, ...tokens } = await this.issueTokensForUser(stored.userId);
+    return tokens;
+  }
+
+  async me(ctx: RequestContext) {
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: ctx.userId },
+    });
+    const permissions = await this.effectivePermissions(ctx);
+    return {
+      id: user.id,
+      phone: user.phone,
+      username: user.username,
+      mustChangePin: user.mustChangePin,
+      roleId: ctx.roleId,
+      branchId: ctx.branchId,
+      permissions,
+    };
+  }
+
+  private async effectivePermissions(ctx: RequestContext): Promise<string[]> {
+    const rolePermissions = await this.prisma.rolePermission.findMany({
+      where: { roleId: ctx.roleId },
+      include: { permission: true },
+    });
+    const granted = new Set(rolePermissions.map((rp) => rp.permission.name));
+
+    const overrides = await this.prisma.userPermissionOverride.findMany({
+      where: { userId: ctx.userId, branchId: ctx.branchId },
+      include: { permission: true },
+    });
+    for (const override of overrides) {
+      if (override.isGranted) {
+        granted.add(override.permission.name);
+      } else {
+        granted.delete(override.permission.name);
+      }
+    }
+    return [...granted];
+  }
+
+  /// A local install only ever holds one branch's worth of roles, so unlike
+  /// remote there's no select-role step — the user's first active
+  /// BRANCH-scope role assignment is used directly. Revisit if a single
+  /// local user ever legitimately needs two roles at the one branch.
+  private async issueTokensForUser(
+    userId: string,
+  ): Promise<TokenPair & { mustChangePin: boolean }> {
+    const userRole = await this.prisma.userRole.findFirst({
+      where: { userId, isActive: true, role: { isActive: true } },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!userRole || !userRole.tenantId || !userRole.branchId) {
+      throw new UnauthorizedException('User has no active role at a branch');
+    }
+
+    const payload: RequestContext = {
+      userId,
+      tenantId: userRole.tenantId,
+      branchId: userRole.branchId,
+      roleId: userRole.roleId,
+    };
+
+    const accessToken = await this.jwtService.signAsync(payload);
+    const refreshToken = await this.issueRefreshToken(userId);
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
+
+    return { accessToken, refreshToken, mustChangePin: user.mustChangePin };
+  }
+
+  private async issueRefreshToken(userId: string): Promise<string> {
+    const raw = randomBytes(48).toString('hex');
+    const tokenHash = this.hashToken(raw);
+    const days = Number(this.config.get('JWT_REFRESH_EXPIRE_DAYS', '30'));
+    await this.prisma.refreshToken.create({
+      data: {
+        userId,
+        tokenHash,
+        expiresAt: dayjs().add(days, 'day').toDate(),
+      },
+    });
+    return raw;
+  }
+
+  /// Refresh tokens are opaque, high-entropy random strings, not JWTs — this
+  /// is a plain SHA-256 fingerprint so the raw value is never stored, same
+  /// as remote's refresh_tokens.token_hash.
+  private hashToken(raw: string): string {
+    return createHash('sha256').update(raw).digest('hex');
+  }
+}
