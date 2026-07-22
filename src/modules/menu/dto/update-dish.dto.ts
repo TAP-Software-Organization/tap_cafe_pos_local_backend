@@ -16,7 +16,19 @@ export class UpdateDishDto {
   @IsOptional()
   @IsString()
   @MaxLength(250)
-  name?: string;
+  nameEn?: string;
+
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  nameTm?: string;
 
   @ApiPropertyOptional({ minimum: 0 })
   @IsOptional()
@@ -28,7 +40,19 @@ export class UpdateDishDto {
   @IsOptional()
   @IsString()
   @MaxLength(250)
-  description?: string;
+  descriptionEn?: string;
+
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  descriptionRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  descriptionTm?: string;
 
   @ApiPropertyOptional()
   @IsOptional()

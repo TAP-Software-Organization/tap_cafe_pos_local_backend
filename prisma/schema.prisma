@@ -372,15 +372,21 @@ model Category {
   branchId         String  @map("branch_id") @db.Uuid
   parentCategoryId String? @map("parent_category_id") @db.Uuid
   imageId          String? @map("image_id") @db.Uuid
-  name             String  @db.VarChar(50)
+  /// en is the required base translation; ru/tm are optional overlays —
+  /// a client falls back to nameEn when the branch hasn't translated a
+  /// category yet.
+  nameEn           String  @map("name_en") @db.VarChar(50)
+  nameRu           String? @map("name_ru") @db.VarChar(50)
+  nameTm           String? @map("name_tm") @db.VarChar(50)
   sortOrder        Int     @default(0) @map("sort_order")
   isActive         Boolean @default(true) @map("is_active")
 
-  branch          Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  parentCategory  Category?  @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
-  childCategories Category[] @relation("CategoryParent")
-  image           Image?     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  parentCategory  Category?       @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
+  childCategories Category[]      @relation("CategoryParent")
+  image           Image?          @relation(fields: [imageId], references: [id], onDelete: SetNull)
   dishes          Dish[]
+  comboCategories ComboCategory[]
 
   @@map("categories")
 }
@@ -407,8 +413,12 @@ model Dish {
   categoryId       String?   @map("category_id") @db.Uuid
   imageId          String?   @map("image_id") @db.Uuid
   kitchenStationId String?   @map("kitchen_station_id") @db.Uuid
-  name             String    @db.VarChar(250)
-  description      String?   @db.VarChar(250)
+  nameEn           String    @map("name_en") @db.VarChar(250)
+  nameRu           String?   @map("name_ru") @db.VarChar(250)
+  nameTm           String?   @map("name_tm") @db.VarChar(250)
+  descriptionEn    String?   @map("description_en") @db.VarChar(250)
+  descriptionRu    String?   @map("description_ru") @db.VarChar(250)
+  descriptionTm    String?   @map("description_tm") @db.VarChar(250)
   price            Decimal   @db.Decimal(10, 2)
   isActive         Boolean   @default(true) @map("is_active")
   isNew            Boolean   @default(false) @map("is_new")
@@ -432,7 +442,9 @@ model Dish {
 model Extra {
   id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId   String  @map("branch_id") @db.Uuid
-  name       String  @db.VarChar(50)
+  nameEn     String  @map("name_en") @db.VarChar(50)
+  nameRu     String? @map("name_ru") @db.VarChar(50)
+  nameTm     String? @map("name_tm") @db.VarChar(50)
   priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   isActive   Boolean @default(true) @map("is_active")
 
@@ -456,27 +468,49 @@ model DishExtra {
 }
 
 model Combo {
-  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId    String    @map("branch_id") @db.Uuid
-  imageId     String?   @map("image_id") @db.Uuid
-  name        String    @db.VarChar(50)
-  description String?   @db.VarChar(250)
-  basePrice   Decimal   @map("base_price") @db.Decimal(10, 2)
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId      String    @map("branch_id") @db.Uuid
+  imageId       String?   @map("image_id") @db.Uuid
+  nameEn        String    @map("name_en") @db.VarChar(50)
+  nameRu        String?   @map("name_ru") @db.VarChar(50)
+  nameTm        String?   @map("name_tm") @db.VarChar(50)
+  descriptionEn String?   @map("description_en") @db.VarChar(250)
+  descriptionRu String?   @map("description_ru") @db.VarChar(250)
+  descriptionTm String?   @map("description_tm") @db.VarChar(250)
+  basePrice     Decimal   @map("base_price") @db.Decimal(10, 2)
   isActive    Boolean   @default(true) @map("is_active")
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
 
-  branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  image      Image?      @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  slots      ComboSlot[]
-  orderItems OrderItem[]
+  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  image           Image?          @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  slots           ComboSlot[]
+  orderItems      OrderItem[]
+  comboCategories ComboCategory[]
 
   @@map("combos")
+}
+
+/// A combo can be attached to any number of categories (e.g. a "Breakfast
+/// Combo" shown under both "Breakfast" and "Specials") — explicit join
+/// table rather than Prisma's implicit m2m, matching the rest of this
+/// schema's style (DishExtra, RolePermission, ...).
+model ComboCategory {
+  comboId    String @map("combo_id") @db.Uuid
+  categoryId String @map("category_id") @db.Uuid
+
+  combo    Combo    @relation(fields: [comboId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([comboId, categoryId])
+  @@map("combo_categories")
 }
 
 model ComboSlot {
   id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   comboId      String  @map("combo_id") @db.Uuid
-  name         String  @db.VarChar(50)
+  nameEn       String  @map("name_en") @db.VarChar(50)
+  nameRu       String? @map("name_ru") @db.VarChar(50)
+  nameTm       String? @map("name_tm") @db.VarChar(50)
   sortOrder    Int     @default(0) @map("sort_order")
   quantity     Int     @default(1)
   minSelection Int     @default(1) @map("min_selection")

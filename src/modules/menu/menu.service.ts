@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
@@ -20,20 +21,24 @@ export class MenuService {
   // Categories
   // ---------------------------------------------------------------------
 
-  listCategories(ctx: RequestContext) {
-    return this.prisma.category.findMany({
+  async listCategories(ctx: RequestContext) {
+    const categories = await this.prisma.category.findMany({
       where: { branchId: ctx.branchId },
       orderBy: { sortOrder: 'asc' },
+      include: { image: true },
     });
+    return categories.map((c) => this.withImageUrl(c));
   }
 
   async createCategory(ctx: RequestContext, dto: CreateCategoryDto) {
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
     }
-    return this.prisma.category.create({
+    const category = await this.prisma.category.create({
       data: { branchId: ctx.branchId, ...dto },
+      include: { image: true },
     });
+    return this.withImageUrl(category);
   }
 
   async updateCategory(ctx: RequestContext, id: string, dto: UpdateCategoryDto) {
@@ -41,7 +46,12 @@ export class MenuService {
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
     }
-    return this.prisma.category.update({ where: { id }, data: dto });
+    const category = await this.prisma.category.update({
+      where: { id },
+      data: dto,
+      include: { image: true },
+    });
+    return this.withImageUrl(category);
   }
 
   async deleteCategory(ctx: RequestContext, id: string) {
@@ -56,7 +66,7 @@ export class MenuService {
   async listDishes(ctx: RequestContext) {
     const dishes = await this.prisma.dish.findMany({
       where: { branchId: ctx.branchId, deletedAt: null },
-      include: { dishesExtras: true },
+      include: { dishesExtras: true, image: true },
     });
     return dishes.map((d) => this.toDishResponse(d));
   }
@@ -77,7 +87,7 @@ export class MenuService {
           ? { create: extraIds.map((extraId) => ({ extraId })) }
           : undefined,
       },
-      include: { dishesExtras: true },
+      include: { dishesExtras: true, image: true },
     });
     return this.toDishResponse(dish);
   }
@@ -100,7 +110,7 @@ export class MenuService {
         ...fields,
         dishesExtras: extraIds ? { create: extraIds.map((extraId) => ({ extraId })) } : undefined,
       },
-      include: { dishesExtras: true },
+      include: { dishesExtras: true, image: true },
     });
     return this.toDishResponse(dish);
   }
@@ -152,27 +162,44 @@ export class MenuService {
   // Combos
   // ---------------------------------------------------------------------
 
-  listCombos(ctx: RequestContext) {
-    return this.prisma.combo.findMany({
+  async listCombos(ctx: RequestContext) {
+    const combos = await this.prisma.combo.findMany({
       where: { branchId: ctx.branchId, deletedAt: null },
-      include: { slots: { include: { options: true }, orderBy: { sortOrder: 'asc' } } },
+      include: {
+        slots: {
+          include: { options: { include: { dish: { include: { image: true } } } } },
+          orderBy: { sortOrder: 'asc' },
+        },
+        comboCategories: true,
+        image: true,
+      },
     });
+    return combos.map((c) => this.toComboResponse(c));
   }
 
   async createCombo(ctx: RequestContext, dto: CreateComboDto) {
     const dishIds = dto.slots.flatMap((s) => s.options.map((o) => o.dishId));
     await this.requireAllSameBranch('dish', dishIds, ctx.branchId);
+    if (dto.categoryIds?.length) {
+      await this.requireAllSameBranch('category', dto.categoryIds, ctx.branchId);
+    }
 
-    return this.prisma.combo.create({
+    const combo = await this.prisma.combo.create({
       data: {
         branchId: ctx.branchId,
-        name: dto.name,
+        nameEn: dto.nameEn,
+        nameRu: dto.nameRu,
+        nameTm: dto.nameTm,
         basePrice: dto.basePrice,
-        description: dto.description,
+        descriptionEn: dto.descriptionEn,
+        descriptionRu: dto.descriptionRu,
+        descriptionTm: dto.descriptionTm,
         imageId: dto.imageId,
         slots: {
           create: dto.slots.map((slot) => ({
-            name: slot.name,
+            nameEn: slot.nameEn,
+            nameRu: slot.nameRu,
+            nameTm: slot.nameTm,
             quantity: slot.quantity,
             minSelection: slot.minSelection,
             maxSelection: slot.maxSelection,
@@ -181,14 +208,43 @@ export class MenuService {
             options: { create: slot.options },
           })),
         },
+        comboCategories: dto.categoryIds?.length
+          ? { create: dto.categoryIds.map((categoryId) => ({ categoryId })) }
+          : undefined,
       },
-      include: { slots: { include: { options: true } } },
+      include: {
+        slots: { include: { options: { include: { dish: { include: { image: true } } } } } },
+        comboCategories: true,
+        image: true,
+      },
     });
+    return this.toComboResponse(combo);
   }
 
   async updateCombo(ctx: RequestContext, id: string, dto: UpdateComboDto) {
     await this.findOwned('combo', id, ctx.branchId);
-    return this.prisma.combo.update({ where: { id }, data: dto });
+    const { categoryIds, ...fields } = dto;
+    if (categoryIds) {
+      await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
+      // Replace-all, not diffed/merged — same convention as combo slot options.
+      await this.prisma.comboCategory.deleteMany({ where: { comboId: id } });
+    }
+
+    const combo = await this.prisma.combo.update({
+      where: { id },
+      data: {
+        ...fields,
+        comboCategories: categoryIds?.length
+          ? { create: categoryIds.map((categoryId) => ({ categoryId })) }
+          : undefined,
+      },
+      include: {
+        slots: { include: { options: { include: { dish: { include: { image: true } } } } } },
+        comboCategories: true,
+        image: true,
+      },
+    });
+    return this.toComboResponse(combo);
   }
 
   async deleteCombo(ctx: RequestContext, id: string) {
@@ -208,7 +264,9 @@ export class MenuService {
     return this.prisma.$transaction(async (tx) => {
       let slotId = dto.id;
       const slotFields = {
-        name: dto.name,
+        nameEn: dto.nameEn,
+        nameRu: dto.nameRu,
+        nameTm: dto.nameTm,
         quantity: dto.quantity,
         minSelection: dto.minSelection,
         maxSelection: dto.maxSelection,
@@ -233,10 +291,14 @@ export class MenuService {
         data: dto.options.map((o) => ({ ...o, comboSlotId: slotId! })),
       });
 
-      return tx.comboSlot.findUnique({
+      const slot = await tx.comboSlot.findUniqueOrThrow({
         where: { id: slotId },
-        include: { options: true },
+        include: { options: { include: { dish: { include: { image: true } } } } },
       });
+      return {
+        ...slot,
+        options: slot.options.map((o) => ({ ...o, dish: this.withImageUrl(o.dish) })),
+      };
     });
   }
 
@@ -253,34 +315,48 @@ export class MenuService {
   // Catalog
   // ---------------------------------------------------------------------
 
-  /// Nested for the ordering UI: categories carry their own dishes, and
-  /// each dish carries its extras as full objects (not just ids) — unlike
-  /// the flat admin list endpoints above, which stay lightweight for a
-  /// management table view.
+  /// Nested for the ordering UI: categories carry their own dishes (each
+  /// with extras as full objects) AND their own combos — a combo can
+  /// belong to several categories, so it's grouped into every one of them.
+  /// The flat top-level `combos` list stays too (see toComboResponse),
+  /// since unlike a dish's single optional categoryId, a combo could
+  /// belong to zero categories and would otherwise be undiscoverable.
   async getCatalog(ctx: RequestContext) {
     const [categories, dishes, combos] = await Promise.all([
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
+        include: { image: true },
       }),
       this.prisma.dish.findMany({
         where: { branchId: ctx.branchId, isActive: true, isStoplisted: false, deletedAt: null },
-        include: { dishesExtras: { include: { extra: true } } },
+        include: { dishesExtras: { include: { extra: true } }, image: true },
       }),
       this.prisma.combo.findMany({
         where: { branchId: ctx.branchId, isActive: true, deletedAt: null },
-        include: { slots: { include: { options: true }, orderBy: { sortOrder: 'asc' } } },
+        include: {
+          slots: {
+            include: { options: { include: { dish: { include: { image: true } } } } },
+            orderBy: { sortOrder: 'asc' },
+          },
+          comboCategories: true,
+          image: true,
+        },
       }),
     ]);
 
+    const categoriesWithImage = categories.map((c) => this.withImageUrl(c));
+
     const dishesWithExtras = dishes.map((dish) => {
-      const { dishesExtras, categoryId, ...rest } = dish;
+      const { dishesExtras, categoryId, image, ...rest } = dish;
       return {
         ...rest,
         categoryId,
+        imageUrl: imageUrl(image),
         extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
       };
     });
+    const combosWithCategoryIds = combos.map((c) => this.toComboResponse(c));
 
     const dishesByCategory = new Map<string, typeof dishesWithExtras>();
     const uncategorized: typeof dishesWithExtras = [];
@@ -293,34 +369,85 @@ export class MenuService {
       dishesByCategory.get(dish.categoryId)!.push(dish);
     }
 
-    const categoriesWithDishes = categories.map((category) => ({
+    const combosByCategory = new Map<string, typeof combosWithCategoryIds>();
+    for (const combo of combosWithCategoryIds) {
+      for (const categoryId of combo.categoryIds) {
+        if (!combosByCategory.has(categoryId)) combosByCategory.set(categoryId, []);
+        combosByCategory.get(categoryId)!.push(combo);
+      }
+    }
+
+    const categoriesWithContent = categoriesWithImage.map((category) => ({
       ...category,
       dishes: dishesByCategory.get(category.id) ?? [],
+      combos: combosByCategory.get(category.id) ?? [],
     }));
 
     if (uncategorized.length > 0) {
-      categoriesWithDishes.push({
+      categoriesWithContent.push({
         id: null,
         branchId: ctx.branchId,
         parentCategoryId: null,
         imageId: null,
-        name: 'Uncategorized',
+        imageUrl: null,
+        nameEn: 'Uncategorized',
+        nameRu: 'Без категории',
+        nameTm: 'Kategoriýasyz',
         sortOrder: Number.MAX_SAFE_INTEGER,
         isActive: true,
         dishes: uncategorized,
-      } as unknown as (typeof categoriesWithDishes)[number]);
+        combos: [],
+      } as unknown as (typeof categoriesWithContent)[number]);
     }
 
-    return { categories: categoriesWithDishes, combos };
+    return { categories: categoriesWithContent, combos: combosWithCategoryIds };
   }
 
   // ---------------------------------------------------------------------
   // Shared helpers
   // ---------------------------------------------------------------------
 
-  private toDishResponse(dish: { dishesExtras: { extraId: string }[] } & Record<string, unknown>) {
+  private toDishResponse(
+    dish: {
+      dishesExtras: { extraId: string }[];
+      image: { id: string; folderName: string; ext: string } | null;
+    } & Record<string, unknown>,
+  ) {
     const { dishesExtras, ...rest } = dish;
-    return { ...rest, extraIds: dishesExtras.map((de) => de.extraId) };
+    return { ...this.withImageUrl(rest), extraIds: dishesExtras.map((de) => de.extraId) };
+  }
+
+  private toComboResponse(
+    combo: {
+      comboCategories: { categoryId: string }[];
+      image: { id: string; folderName: string; ext: string } | null;
+      slots?: {
+        options: { dish: { image: { id: string; folderName: string; ext: string } | null } & Record<string, unknown> }[];
+      }[] &
+        Record<string, unknown>[];
+    } & Record<string, unknown>,
+  ) {
+    const { comboCategories, slots, ...rest } = combo;
+    return {
+      ...this.withImageUrl(rest),
+      categoryIds: comboCategories.map((cc) => cc.categoryId),
+      slots: slots?.map((slot: any) => ({
+        ...slot,
+        options: slot.options.map((option: any) => ({
+          ...option,
+          dish: this.withImageUrl(option.dish),
+        })),
+      })),
+    };
+  }
+
+  /// Resolves a fetched `image` relation (or null) into a ready-to-use
+  /// `imageUrl` — see main.ts for the static file serving this points at.
+  private withImageUrl<
+    T extends { image: { id: string; folderName: string; ext: string } | null } & Record<string, unknown>,
+  >(entity: T) {
+    const { image, ...rest } = entity;
+    return { ...rest, imageUrl: imageUrl(image) };
   }
 
   private async findOwned(
@@ -347,7 +474,7 @@ export class MenuService {
   }
 
   private async requireAllSameBranch(
-    model: 'extra' | 'dish',
+    model: 'extra' | 'dish' | 'category',
     ids: string[],
     branchId: string,
   ) {

@@ -2,10 +2,22 @@ import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
 import { IsInt, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
 
 export class CreateCategoryDto {
-  @ApiProperty({ maxLength: 50 })
+  @ApiProperty({ maxLength: 50, description: 'Required base translation' })
   @IsString()
   @MaxLength(50)
-  name!: string;
+  nameEn!: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameTm?: string;
 
   @ApiPropertyOptional()
   @IsOptional()

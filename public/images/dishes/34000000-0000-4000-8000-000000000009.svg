@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360" width="480" height="360">
+  <rect width="480" height="360" fill="#FDF1DC"/>
+  <rect x="16" y="16" width="448" height="328" rx="20" fill="#B8842A"/>
+  <text x="240" y="170" font-size="96" text-anchor="middle" dominant-baseline="middle">🥞</text>
+  <text x="240" y="270" font-family="-apple-system, Helvetica, Arial, sans-serif" font-size="34" font-weight="600" fill="#FFFFFF" text-anchor="middle" dominant-baseline="middle">Pancakes</text>
+</svg>

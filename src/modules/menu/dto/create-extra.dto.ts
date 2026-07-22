@@ -2,10 +2,22 @@ import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
 import { IsNumber, IsOptional, IsString, MaxLength } from 'class-validator';
 
 export class CreateExtraDto {
-  @ApiProperty({ maxLength: 50 })
+  @ApiProperty({ maxLength: 50, description: 'Required base translation' })
   @IsString()
   @MaxLength(50)
-  name!: string;
+  nameEn!: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameTm?: string;
 
   @ApiPropertyOptional({ default: 0, description: 'Can be negative' })
   @IsOptional()

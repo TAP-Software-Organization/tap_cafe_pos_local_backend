@@ -6,7 +6,19 @@ export class UpdateCategoryDto {
   @IsOptional()
   @IsString()
   @MaxLength(50)
-  name?: string;
+  nameEn?: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameTm?: string;
 
   @ApiPropertyOptional()
   @IsOptional()

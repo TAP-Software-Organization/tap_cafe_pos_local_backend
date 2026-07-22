@@ -14,10 +14,22 @@ import {
 import { ComboSlotOptionDto } from './combo-slot-option.dto';
 
 export class ComboSlotDto {
-  @ApiProperty({ maxLength: 50 })
+  @ApiProperty({ maxLength: 50, description: 'Required base translation' })
   @IsString()
   @MaxLength(50)
-  name!: string;
+  nameEn!: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 50 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  nameTm?: string;
 
   @ApiPropertyOptional({ default: 1, description: 'How many independent picks this slot requires (e.g. 2 for a couple\'s combo)' })
   @IsOptional()

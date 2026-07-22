@@ -273,9 +273,9 @@ export class OrdersService {
     if (!dish || dish.branchId !== branchId || dish.deletedAt) {
       httpFail(400, 'dishId does not belong to this branch');
     }
-    if (dish!.isStoplisted) httpFail(400, `${dish!.name} is currently stoplisted`);
+    if (dish!.isStoplisted) httpFail(400, `${dish!.nameEn} is currently stoplisted`);
 
-    let extras: { id: string; name: string; priceDelta: Prisma.Decimal }[] = [];
+    let extras: { id: string; nameEn: string; priceDelta: Prisma.Decimal }[] = [];
     if (dto.extraIds?.length) {
       const offered = await this.prisma.dishExtra.findMany({
         where: { dishId: dish!.id, extraId: { in: dto.extraIds } },
@@ -296,7 +296,7 @@ export class OrdersService {
         itemType: 'DISH',
         dishId: dish!.id,
         kitchenStationId: dish!.kitchenStationId,
-        nameSnapshot: dish!.name,
+        nameSnapshot: dish!.nameEn,
         priceSnapshot: dish!.price,
         imageIdSnapshot: dish!.imageId,
         quantity,
@@ -306,7 +306,7 @@ export class OrdersService {
         extras: {
           create: extras.map((e) => ({
             extraId: e.id,
-            nameSnapshot: e.name,
+            nameSnapshot: e.nameEn,
             priceDelta: e.priceDelta,
           })),
         },
@@ -335,26 +335,26 @@ export class OrdersService {
     for (const slot of combo!.slots) {
       const selection = selectionsBySlot.get(slot.id);
       if (!selection) {
-        if (slot.isRequired) httpFail(400, `Slot "${slot.name}" is required`);
+        if (slot.isRequired) httpFail(400, `Slot "${slot.nameEn}" is required`);
         continue;
       }
       if (selection.dishIds.length !== slot.quantity) {
-        httpFail(400, `Slot "${slot.name}" needs exactly ${slot.quantity} pick(s)`);
+        httpFail(400, `Slot "${slot.nameEn}" needs exactly ${slot.quantity} pick(s)`);
       }
 
       const options = selection.dishIds.map((dishId, index) => {
         const option = slot.options.find((o) => o.dishId === dishId);
-        if (!option) httpFail(400, `Dish is not a valid option for slot "${slot.name}"`);
+        if (!option) httpFail(400, `Dish is not a valid option for slot "${slot.nameEn}"`);
         optionsTotal += Number(option!.priceDelta);
         return {
           dishId,
-          nameSnapshot: option!.dish.name,
+          nameSnapshot: option!.dish.nameEn,
           priceDelta: option!.priceDelta,
           pick: index + 1,
         };
       });
 
-      slotBuilds.push({ comboSlotId: slot.id, nameSnapshot: slot.name, options });
+      slotBuilds.push({ comboSlotId: slot.id, nameSnapshot: slot.nameEn, options });
     }
 
     const unitPrice = Number(combo!.basePrice) + optionsTotal;
@@ -364,7 +364,7 @@ export class OrdersService {
         orderId,
         itemType: 'COMBO',
         comboId: combo!.id,
-        nameSnapshot: combo!.name,
+        nameSnapshot: combo!.nameEn,
         priceSnapshot: combo!.basePrice,
         imageIdSnapshot: combo!.imageId,
         quantity,
