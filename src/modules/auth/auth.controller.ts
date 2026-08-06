@@ -8,6 +8,7 @@ import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { PinLoginDto } from './dto/pin-login.dto';
 import { RefreshDto } from './dto/refresh.dto';
+import { ChangePinDto } from './dto/change-pin.dto';
 
 const LOGIN_ATTEMPT_THROTTLE = { default: { limit: 5, ttl: 60_000 } };
 
@@ -40,6 +41,18 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Refresh token invalid, expired, or already used' })
   refresh(@Body() dto: RefreshDto) {
     return this.authService.refresh(dto.refreshToken);
+  }
+
+  @Post('change-pin')
+  @UseGuards(AuthGuard)
+  @Throttle(LOGIN_ATTEMPT_THROTTLE)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Change your own PIN — also clears the mustChangePin flag' })
+  @ApiResponse({ status: 201, description: 'PIN changed' })
+  @ApiResponse({ status: 401, description: 'Current PIN incorrect, or PIN login not enabled' })
+  async changePin(@CurrentContext() ctx: RequestContext, @Body() dto: ChangePinDto) {
+    await this.authService.changePin(ctx, dto.currentPin, dto.newPin);
+    return { changed: true };
   }
 
   @Get('me')

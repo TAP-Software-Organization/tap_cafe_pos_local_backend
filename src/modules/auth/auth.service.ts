@@ -59,17 +59,45 @@ export class AuthService {
     return tokens;
   }
 
+  /// Lets a PIN user rotate their own PIN — the only way mustChangePin (set
+  /// on invite) ever gets cleared, so a first-login prompt has something to
+  /// call. Requires the current PIN so a stolen access token alone can't
+  /// lock the real user out.
+  async changePin(ctx: RequestContext, currentPin: string, newPin: string): Promise<void> {
+    const user = await this.prisma.user.findUnique({ where: { id: ctx.userId } });
+    if (!user || !user.isActive || !user.pinHash) {
+      throw new UnauthorizedException('PIN login is not enabled for this account');
+    }
+    const valid = await bcrypt.compare(currentPin, user.pinHash);
+    if (!valid) {
+      throw new UnauthorizedException('Current PIN is incorrect');
+    }
+    if (currentPin === newPin) {
+      throw new UnauthorizedException('New PIN must be different from the current one');
+    }
+    const pinHash = await bcrypt.hash(newPin, 10);
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { pinHash, mustChangePin: false },
+    });
+  }
+
   async me(ctx: RequestContext) {
     const user = await this.prisma.user.findUniqueOrThrow({
       where: { id: ctx.userId },
     });
     const permissions = await this.effectivePermissions(ctx);
+    const role = await this.prisma.role.findUniqueOrThrow({
+      where: { id: ctx.roleId },
+      select: { id: true, name: true },
+    });
     return {
       id: user.id,
       phone: user.phone,
       username: user.username,
       mustChangePin: user.mustChangePin,
       roleId: ctx.roleId,
+      roleName: role.name,
       branchId: ctx.branchId,
       permissions,
     };

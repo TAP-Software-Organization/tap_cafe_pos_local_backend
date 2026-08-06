@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -22,7 +23,7 @@ import { CreateTableDto } from './dto/create-table.dto';
 import { UpdateTableDto } from './dto/update-table.dto';
 import { TableQueryDto } from './dto/table-query.dto';
 import { AssignWaiterDto } from './dto/assign-waiter.dto';
-import { ResolveTableCallDto } from './dto/resolve-table-call.dto';
+import { AssignTablesDto } from './dto/assign-tables.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
 
 @ApiTags('tables')
@@ -104,13 +105,36 @@ export class TablesController {
 
   @Post('tables/:id/waiters')
   @RequirePermission('tables.manage')
-  @ApiOperation({ summary: 'Assign a waiter to a table (target must hold a WAITER role at this branch)' })
-  assignWaiter(
+  @ApiOperation({
+    summary: 'Replace waiters assigned to a table',
+    description:
+      'Replace-all: body waiterIds[] (or waiterId). Empty waiterIds clears all waiters on this table.',
+  })
+  assignWaiters(
     @CurrentContext() ctx: RequestContext,
     @Param('id') tableId: string,
     @Body() dto: AssignWaiterDto,
   ) {
-    return this.tablesService.assignWaiter(ctx, tableId, dto.waiterId);
+    if (dto.waiterIds === undefined && dto.waiterId === undefined) {
+      throw new BadRequestException('Provide waiterIds or waiterId');
+    }
+    const waiterIds = dto.waiterIds ?? [dto.waiterId!];
+    return this.tablesService.assignWaiters(ctx, tableId, waiterIds);
+  }
+
+  @Post('waiters/:waiterId/tables')
+  @RequirePermission('tables.manage')
+  @ApiOperation({
+    summary: 'Replace tables assigned to a waiter',
+    description:
+      'Replace-all: body tableIds[]. Empty array clears all table assignments for this waiter.',
+  })
+  assignTablesToWaiter(
+    @CurrentContext() ctx: RequestContext,
+    @Param('waiterId') waiterId: string,
+    @Body() dto: AssignTablesDto,
+  ) {
+    return this.tablesService.assignTablesToWaiter(ctx, waiterId, dto.tableIds);
   }
 
   @Delete('tables/:id/waiters/:waiterId')
@@ -128,13 +152,9 @@ export class TablesController {
 
   @Patch('calls/:id')
   @RequirePermission('tables.view')
-  @ApiOperation({ summary: 'Acknowledge or resolve a table call' })
-  resolveTableCall(
-    @CurrentContext() ctx: RequestContext,
-    @Param('id') id: string,
-    @Body() dto: ResolveTableCallDto,
-  ) {
-    return this.tablesService.resolveTableCall(ctx, id, dto.status);
+  @ApiOperation({ summary: 'Resolve a table call (marks it RESOLVED and notifies assigned waiters)' })
+  resolveTableCall(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.tablesService.resolveTableCall(ctx, id);
   }
 
   @Get('calls')

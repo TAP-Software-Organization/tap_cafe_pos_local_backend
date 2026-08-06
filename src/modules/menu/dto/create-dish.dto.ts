@@ -1,5 +1,6 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
 import {
+  ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -52,10 +53,12 @@ export class CreateDishDto {
   @MaxLength(250)
   descriptionTm?: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsUUID()
-  categoryId?: string;
+  @ApiProperty({ type: [String], description: 'At least one category this dish appears under' })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayUnique()
+  @IsUUID('all', { each: true })
+  categoryIds!: string[];
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -81,6 +84,6 @@ export class CreateDishDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   extraIds?: string[];
 }

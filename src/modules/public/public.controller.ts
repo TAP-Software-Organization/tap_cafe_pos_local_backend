@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
@@ -24,9 +24,20 @@ export class PublicController {
   ) {}
 
   @Get('menu/catalog')
-  @ApiOperation({ summary: 'Active, stoplist-applied catalog — categories, dishes, extras, combos' })
+  @ApiOperation({ summary: 'Active catalog — categories, dishes, extras, combos' })
   async getCatalog() {
     return this.menuService.getCatalog(await this.localBranchCtx());
+  }
+
+  @Get('menu/items/:id')
+  @ApiOperation({
+    summary: 'One active menu item by id — dish or combo',
+    description:
+      'Looks up a dish first, then a combo. Response includes itemType so the client ' +
+      'does not need separate endpoints. Inactive/deleted items return 404.',
+  })
+  async getMenuItem(@Param('id') id: string) {
+    return this.menuService.getPublicMenuItem(await this.localBranchCtx(), id);
   }
 
   @Get('halls')
@@ -53,7 +64,7 @@ export class PublicController {
     description:
       'Lands as PENDING with no createdBy (there is no logged-in user) until a waiter in the ' +
       'authenticated app calls POST /orders/{id}/accept — at that point it behaves like any ' +
-      'other order. Assigned waiters get a real-time NEW_ORDER_PENDING push, same channel as ' +
+      'other order. Assigned waiters, cashiers, and branch admins get a real-time NEW_ORDER_PENDING push, same channel as ' +
       'call-waiter.',
   })
   createOrder(@Body() dto: PublicCreateOrderDto) {

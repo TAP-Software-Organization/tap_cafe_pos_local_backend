@@ -63,9 +63,22 @@ enum OrderStatus {
   CANCELLED
 }
 
-enum DiscountType {
-  PERCENT
-  FIXED
+enum PromotionType {
+  PERCENT_OFF
+  FIXED_OFF
+  FIXED_PRICE
+  BUY_X_GET_Y
+}
+
+enum PromotionScope {
+  ORDER
+  ITEMS
+}
+
+enum PromotionTargetRole {
+  APPLIES
+  BUY
+  GET
 }
 
 enum OrderItemType {
@@ -111,11 +124,11 @@ enum TableCallStatus {
 /// this branch) — this row is seeded once at provisioning, never created
 /// via an API the way remote's platform/tenants endpoint does.
 model Tenant {
-  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name             String       @db.VarChar(250)
-  logoUrl          String?      @map("logo_url") @db.VarChar(500)
-  status           TenantStatus @default(ACTIVE)
-  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String       @db.VarChar(250)
+  logoUrl   String?      @map("logo_url") @db.VarChar(500)
+  status    TenantStatus @default(ACTIVE)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
   users     User[]
   branches  Branch[]
@@ -144,51 +157,52 @@ model Branch {
   timezone           String   @default("Asia/Ashgabat") @db.VarChar(50)
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  halls           Hall[]
-  categories      Category[]
-  dishes          Dish[]
-  extras          Extra[]
-  combos          Combo[]
-  kitchenStations KitchenStation[]
-  shifts          Shift[]
-  orders          Order[]
-  orderPayments   OrderPayment[]
+  tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  halls                   Hall[]
+  categories              Category[]
+  dishes                  Dish[]
+  extras                  Extra[]
+  combos                  Combo[]
+  kitchenStations         KitchenStation[]
+  shifts                  Shift[]
+  orders                  Order[]
+  orderPayments           OrderPayment[]
   userPermissionOverrides UserPermissionOverride[]
-  userRoles       UserRole[]
-  tableCalls      TableCall[]
+  userRoles               UserRole[]
+  tableCalls              TableCall[]
+  promotions              Promotion[]
 
   @@map("branches")
 }
 
 model User {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId       String?  @map("tenant_id") @db.Uuid
-  phone          String   @unique @db.VarChar(20)
-  email          String?  @unique @db.VarChar(255)
-  passwordHash   String?  @map("password_hash") @db.VarChar(255)
-  pinHash        String?  @map("pin_hash") @db.VarChar(255)
-  username       String?  @db.VarChar(50)
-  isActive       Boolean  @default(true) @map("is_active")
-  mustChangePin  Boolean  @default(true) @map("must_change_pin")
-  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String?  @map("tenant_id") @db.Uuid
+  phone         String   @unique @db.VarChar(20)
+  email         String?  @unique @db.VarChar(255)
+  passwordHash  String?  @map("password_hash") @db.VarChar(255)
+  pinHash       String?  @map("pin_hash") @db.VarChar(255)
+  username      String?  @db.VarChar(50)
+  isActive      Boolean  @default(true) @map("is_active")
+  mustChangePin Boolean  @default(true) @map("must_change_pin")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  tenant                     Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  otpCodes                   OtpCode[]
-  refreshTokens              RefreshToken[]
-  userRoles                  UserRole[]               @relation("UserRoleUser")
-  assignedUserRoles          UserRole[]               @relation("UserRoleAssignedBy")
-  permissionOverrides        UserPermissionOverride[] @relation("PermissionOverrideUser")
-  grantedPermissionOverrides UserPermissionOverride[] @relation("PermissionOverrideGrantedBy")
-  shiftsOpened               Shift[]                  @relation("ShiftOpenedBy")
-  shiftsClosed               Shift[]                  @relation("ShiftClosedBy")
-  ordersCreated              Order[]                  @relation("OrderCreatedBy")
-  ordersServed               Order[]                  @relation("OrderServedBy")
-  ordersCancelled            Order[]                  @relation("OrderCancelledBy")
-  orderPayments              OrderPayment[]
-  waiterTableAssignments        WaiterTableAssignment[] @relation("WaiterTableAssignments")
-  grantedWaiterTableAssignments WaiterTableAssignment[] @relation("WaiterTableAssignmentsGrantedBy")
-  resolvedTableCalls             TableCall[]
+  tenant                        Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  otpCodes                      OtpCode[]
+  refreshTokens                 RefreshToken[]
+  userRoles                     UserRole[]               @relation("UserRoleUser")
+  assignedUserRoles             UserRole[]               @relation("UserRoleAssignedBy")
+  permissionOverrides           UserPermissionOverride[] @relation("PermissionOverrideUser")
+  grantedPermissionOverrides    UserPermissionOverride[] @relation("PermissionOverrideGrantedBy")
+  shiftsOpened                  Shift[]                  @relation("ShiftOpenedBy")
+  shiftsClosed                  Shift[]                  @relation("ShiftClosedBy")
+  ordersCreated                 Order[]                  @relation("OrderCreatedBy")
+  ordersServed                  Order[]                  @relation("OrderServedBy")
+  ordersCancelled               Order[]                  @relation("OrderCancelledBy")
+  orderPayments                 OrderPayment[]
+  waiterTableAssignments        WaiterTableAssignment[]  @relation("WaiterTableAssignments")
+  grantedWaiterTableAssignments WaiterTableAssignment[]  @relation("WaiterTableAssignmentsGrantedBy")
+  resolvedTableCalls            TableCall[]
 
   @@map("users")
 }
@@ -381,12 +395,13 @@ model Category {
   sortOrder        Int     @default(0) @map("sort_order")
   isActive         Boolean @default(true) @map("is_active")
 
-  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  parentCategory  Category?       @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
-  childCategories Category[]      @relation("CategoryParent")
-  image           Image?          @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  dishes          Dish[]
-  comboCategories ComboCategory[]
+  branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  parentCategory   Category?         @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
+  childCategories  Category[]        @relation("CategoryParent")
+  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  dishCategories   DishCategory[]
+  comboCategories  ComboCategory[]
+  promotionTargets PromotionTarget[]
 
   @@map("categories")
 }
@@ -402,6 +417,7 @@ model Image {
   categories  Category[]
   dishes      Dish[]
   combos      Combo[]
+  extras      Extra[]
   orderItems  OrderItem[]
 
   @@map("images")
@@ -410,7 +426,6 @@ model Image {
 model Dish {
   id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId         String    @map("branch_id") @db.Uuid
-  categoryId       String?   @map("category_id") @db.Uuid
   imageId          String?   @map("image_id") @db.Uuid
   kitchenStationId String?   @map("kitchen_station_id") @db.Uuid
   nameEn           String    @map("name_en") @db.VarChar(250)
@@ -423,18 +438,17 @@ model Dish {
   isActive         Boolean   @default(true) @map("is_active")
   isNew            Boolean   @default(false) @map("is_new")
   isComboOnly      Boolean   @default(false) @map("is_combo_only")
-  isStoplisted     Boolean   @default(false) @map("is_stoplisted")
-  stoplistedAt     DateTime? @map("stoplisted_at") @db.Timestamptz(6)
   deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
 
   branch                    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  category                  Category?                  @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
   kitchenStation            KitchenStation?            @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
+  dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
   comboSlotOptions          ComboSlotOption[]
   orderItems                OrderItem[]
   orderItemComboSlotOptions OrderItemComboSlotOption[]
+  promotionTargets          PromotionTarget[]
 
   @@map("dishes")
 }
@@ -442,15 +456,18 @@ model Dish {
 model Extra {
   id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId   String  @map("branch_id") @db.Uuid
+  imageId    String? @map("image_id") @db.Uuid
   nameEn     String  @map("name_en") @db.VarChar(50)
   nameRu     String? @map("name_ru") @db.VarChar(50)
   nameTm     String? @map("name_tm") @db.VarChar(50)
   priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   isActive   Boolean @default(true) @map("is_active")
 
-  branch          Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  dishesExtras    DishExtra[]
-  orderItemExtras OrderItemExtra[]
+  branch                         Branch                          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  image                          Image?                          @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  dishesExtras                   DishExtra[]
+  orderItemExtras                OrderItemExtra[]
+  orderItemComboSlotOptionExtras OrderItemComboSlotOptionExtra[]
 
   @@map("extras")
 }
@@ -467,6 +484,20 @@ model DishExtra {
   @@map("dishes_extras")
 }
 
+/// A dish can appear under several categories (e.g. "Iced Tea" under both
+/// "Cold Drinks" and "Specials") — explicit join table, same pattern as
+/// ComboCategory.
+model DishCategory {
+  dishId     String @map("dish_id") @db.Uuid
+  categoryId String @map("category_id") @db.Uuid
+
+  dish     Dish     @relation(fields: [dishId], references: [id], onDelete: Cascade)
+  category Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([dishId, categoryId])
+  @@map("dish_categories")
+}
+
 model Combo {
   id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId      String    @map("branch_id") @db.Uuid
@@ -478,14 +509,15 @@ model Combo {
   descriptionRu String?   @map("description_ru") @db.VarChar(250)
   descriptionTm String?   @map("description_tm") @db.VarChar(250)
   basePrice     Decimal   @map("base_price") @db.Decimal(10, 2)
-  isActive    Boolean   @default(true) @map("is_active")
-  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
+  isActive      Boolean   @default(true) @map("is_active")
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
 
-  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  image           Image?          @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  slots           ComboSlot[]
-  orderItems      OrderItem[]
-  comboCategories ComboCategory[]
+  branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  slots            ComboSlot[]
+  orderItems       OrderItem[]
+  comboCategories  ComboCategory[]
+  promotionTargets PromotionTarget[]
 
   @@map("combos")
 }
@@ -579,50 +611,49 @@ model Shift {
 }
 
 model Order {
-  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId        String        @map("tenant_id") @db.Uuid
-  branchId        String        @map("branch_id") @db.Uuid
-  shiftId         String        @map("shift_id") @db.Uuid
-  tableId         String?       @map("table_id") @db.Uuid
-  orderNumber     Int           @map("order_number")
-  orderType       OrderType     @map("order_type")
-  orderStatus     OrderStatus   @default(DRAFT) @map("order_status")
-  guestsCount     Int?          @map("guests_count")
-  customerName    String?       @map("customer_name") @db.VarChar(50)
-  customerPhone   String?       @map("customer_phone") @db.VarChar(20)
-  subtotal        Decimal       @default(0) @db.Decimal(10, 2)
-  discountType    DiscountType? @map("discount_type")
-  discountValue   Decimal?      @map("discount_value") @db.Decimal(10, 2)
-  discountTotal   Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
-  taxPercent      Float?        @map("tax_percent")
-  taxTotal        Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
-  total           Decimal       @default(0) @db.Decimal(10, 2)
-  amountPaid      Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
-  note            String?       @db.Text
-  cancelledReason String?       @map("cancelled_reason") @db.Text
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String      @map("tenant_id") @db.Uuid
+  branchId        String      @map("branch_id") @db.Uuid
+  shiftId         String      @map("shift_id") @db.Uuid
+  tableId         String?     @map("table_id") @db.Uuid
+  orderNumber     Int         @map("order_number")
+  orderType       OrderType   @map("order_type")
+  orderStatus     OrderStatus @default(DRAFT) @map("order_status")
+  guestsCount     Int?        @map("guests_count")
+  customerName    String?     @map("customer_name") @db.VarChar(50)
+  customerPhone   String?     @map("customer_phone") @db.VarChar(20)
+  subtotal        Decimal     @default(0) @db.Decimal(10, 2)
+  discountTotal   Decimal     @default(0) @map("discount_total") @db.Decimal(10, 2)
+  taxPercent      Float?      @map("tax_percent")
+  taxTotal        Decimal     @default(0) @map("tax_total") @db.Decimal(10, 2)
+  total           Decimal     @default(0) @db.Decimal(10, 2)
+  amountPaid      Decimal     @default(0) @map("amount_paid") @db.Decimal(10, 2)
+  note            String?     @db.Text
+  cancelledReason String?     @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
   /// customer isn't a User. servedBy is set to the accepting waiter's id
   /// once such an order moves PENDING -> OPEN.
-  createdBy       String?       @map("created_by") @db.Uuid
-  servedBy        String?       @map("served_by") @db.Uuid
-  cancelledBy     String?       @map("cancelled_by") @db.Uuid
-  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
-  sentAt          DateTime?     @map("sent_at") @db.Timestamptz(6)
-  readyAt         DateTime?     @map("ready_at") @db.Timestamptz(6)
-  paidAt          DateTime?     @map("paid_at") @db.Timestamptz(6)
-  closedAt        DateTime?     @map("closed_at") @db.Timestamptz(6)
-  cancelledAt     DateTime?     @map("cancelled_at") @db.Timestamptz(6)
-  updatedAt       DateTime      @default(now()) @map("updated_at") @db.Timestamptz(6)
+  createdBy       String?     @map("created_by") @db.Uuid
+  servedBy        String?     @map("served_by") @db.Uuid
+  cancelledBy     String?     @map("cancelled_by") @db.Uuid
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  sentAt          DateTime?   @map("sent_at") @db.Timestamptz(6)
+  readyAt         DateTime?   @map("ready_at") @db.Timestamptz(6)
+  paidAt          DateTime?   @map("paid_at") @db.Timestamptz(6)
+  closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
+  cancelledAt     DateTime?   @map("cancelled_at") @db.Timestamptz(6)
+  updatedAt       DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
 
-  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  branch          Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  shift           Shift          @relation(fields: [shiftId], references: [id], onDelete: Restrict)
-  table           DiningTable?   @relation(fields: [tableId], references: [id], onDelete: SetNull)
-  createdByUser   User?          @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
-  servedByUser    User?          @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
-  cancelledByUser User?          @relation("OrderCancelledBy", fields: [cancelledBy], references: [id], onDelete: SetNull)
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch          Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  shift           Shift            @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  table           DiningTable?     @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  createdByUser   User?            @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
+  servedByUser    User?            @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
+  cancelledByUser User?            @relation("OrderCancelledBy", fields: [cancelledBy], references: [id], onDelete: SetNull)
   items           OrderItem[]
   payments        OrderPayment[]
+  orderPromotions OrderPromotion[]
 
   @@map("orders")
 }
@@ -690,10 +721,26 @@ model OrderItemComboSlotOption {
   priceDelta           Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   pick                 Int     @default(1)
 
-  orderItemComboSlot OrderItemComboSlot @relation(fields: [orderItemComboSlotId], references: [id], onDelete: Cascade)
-  dish               Dish?              @relation(fields: [dishId], references: [id], onDelete: SetNull)
+  orderItemComboSlot OrderItemComboSlot              @relation(fields: [orderItemComboSlotId], references: [id], onDelete: Cascade)
+  dish               Dish?                           @relation(fields: [dishId], references: [id], onDelete: SetNull)
+  extras             OrderItemComboSlotOptionExtra[]
 
   @@map("order_item_combo_slot_options")
+}
+
+/// Extras chosen for one dish pick inside a combo slot (e.g. oat milk on
+/// the Cappuccino chosen in Breakfast Combo's Drink slot).
+model OrderItemComboSlotOptionExtra {
+  id                         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemComboSlotOptionId String  @map("order_item_combo_slot_option_id") @db.Uuid
+  extraId                    String? @map("extra_id") @db.Uuid
+  nameSnapshot               String  @map("name_snapshot") @db.VarChar(50)
+  priceDelta                 Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+
+  option OrderItemComboSlotOption @relation(fields: [orderItemComboSlotOptionId], references: [id], onDelete: Cascade)
+  extra  Extra?                   @relation(fields: [extraId], references: [id], onDelete: SetNull)
+
+  @@map("order_item_combo_slot_option_extras")
 }
 
 model OrderPayment {
@@ -724,4 +771,94 @@ model OrderPayment {
   createdByUser   User           @relation(fields: [createdBy], references: [id], onDelete: Restrict)
 
   @@map("order_payments")
+}
+
+// ---------------------------------------------------------------------
+// Promotions — admin-managed discount catalog, auto-applied by the engine
+// in OrdersService.recomputeTotals. Replaces the old free-form order
+// discount (DiscountType/discountValue), which has been removed.
+// ---------------------------------------------------------------------
+
+model Promotion {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId          String         @map("branch_id") @db.Uuid
+  nameEn            String         @map("name_en") @db.VarChar(50)
+  nameRu            String?        @map("name_ru") @db.VarChar(50)
+  nameTm            String?        @map("name_tm") @db.VarChar(50)
+  type              PromotionType
+  scope             PromotionScope @default(ITEMS)
+  /// PERCENT_OFF only — e.g. 20.00 = -20%.
+  percent           Decimal?       @db.Decimal(5, 2)
+  /// FIXED_OFF (money off) or FIXED_PRICE (the new per-item price).
+  amount            Decimal?       @db.Decimal(10, 2)
+  /// Cap for PERCENT_OFF: "-20% but no more than X".
+  maxDiscountAmount Decimal?       @map("max_discount_amount") @db.Decimal(10, 2)
+  /// BUY_X_GET_Y — cap on how many reward sets one order may earn. Null = unlimited.
+  maxRewardSets     Int?           @map("max_reward_sets")
+  startsAt          DateTime?      @map("starts_at") @db.Timestamptz(6)
+  endsAt            DateTime?      @map("ends_at") @db.Timestamptz(6)
+  /// ISO weekdays 1=Mon..7=Sun. Empty = every day.
+  daysOfWeek        Int[]          @map("days_of_week")
+  /// Minutes from midnight (0..1439). timeFrom > timeTo means the window
+  /// wraps past midnight (e.g. 1320..120 = 22:00..02:00).
+  timeFromMinutes   Int?           @map("time_from_minutes")
+  timeToMinutes     Int?           @map("time_to_minutes")
+  minOrderAmount    Decimal?       @map("min_order_amount") @db.Decimal(10, 2)
+  /// Global usage cap across all customers. Null = unlimited. Current usage
+  /// is derived from order_promotions, never stored as a counter.
+  maxUses           Int?           @map("max_uses")
+  priority          Int            @default(0)
+  isExclusive       Boolean        @default(false) @map("is_exclusive")
+  isActive          Boolean        @default(true) @map("is_active")
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch          Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  targets         PromotionTarget[]
+  orderPromotions OrderPromotion[]
+
+  @@index([branchId, isActive])
+  @@map("promotions")
+}
+
+model PromotionTarget {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  promotionId     String              @map("promotion_id") @db.Uuid
+  role            PromotionTargetRole @default(APPLIES)
+  dishId          String?             @map("dish_id") @db.Uuid
+  categoryId      String?             @map("category_id") @db.Uuid
+  comboId         String?             @map("combo_id") @db.Uuid
+  /// BUY: how many are required. GET: how many are rewarded. Ignored for APPLIES.
+  quantity        Int                 @default(1)
+  /// GET only — 100 = free, 50 = half price.
+  discountPercent Decimal?            @map("discount_percent") @db.Decimal(5, 2)
+
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+  dish      Dish?     @relation(fields: [dishId], references: [id], onDelete: Cascade)
+  category  Category? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  combo     Combo?    @relation(fields: [comboId], references: [id], onDelete: Cascade)
+
+  @@index([promotionId])
+  @@map("promotion_targets")
+}
+
+/// Ledger of every promotion applied to an order — the source of truth for
+/// usage counts (max_uses), audit/reporting, and reversal on cancel/refund.
+/// A snapshot keeps historical receipts stable when a promotion is later
+/// edited or deleted.
+model OrderPromotion {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId        String        @map("order_id") @db.Uuid
+  promotionId    String?       @map("promotion_id") @db.Uuid
+  nameSnapshot   String        @map("name_snapshot") @db.VarChar(50)
+  typeSnapshot   PromotionType @map("type_snapshot")
+  discountAmount Decimal       @map("discount_amount") @db.Decimal(10, 2)
+  appliedAt      DateTime      @default(now()) @map("applied_at") @db.Timestamptz(6)
+
+  order     Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  promotion Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([promotionId])
+  @@map("order_promotions")
 }

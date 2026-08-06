@@ -7,8 +7,8 @@ export class TableCallQueryDto {
   @IsUUID()
   waiterId?: string;
 
-  @ApiPropertyOptional({ enum: ['PENDING', 'ACKNOWLEDGED', 'RESOLVED'] })
+  @ApiPropertyOptional({ enum: ['PENDING', 'RESOLVED'] })
   @IsOptional()
-  @IsIn(['PENDING', 'ACKNOWLEDGED', 'RESOLVED'])
-  status?: 'PENDING' | 'ACKNOWLEDGED' | 'RESOLVED';
+  @IsIn(['PENDING', 'RESOLVED'])
+  status?: 'PENDING' | 'RESOLVED';
 }

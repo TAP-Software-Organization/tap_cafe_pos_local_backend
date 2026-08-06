@@ -63,7 +63,7 @@ export class UpdateComboDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   categoryIds?: string[];
 
   @ApiPropertyOptional()

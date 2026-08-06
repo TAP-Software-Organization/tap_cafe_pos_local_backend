@@ -9,6 +9,16 @@ const CUT = `${ESC}m`;
 
 const logger = new Logger('EscPosPrinter');
 
+/// Customer/staff free-text (item + order notes, names) is attacker-influenced
+/// — notably from the unauthenticated table tablet. Strip every control byte
+/// so it can't smuggle raw ESC/POS commands (cut, open cash drawer, feed the
+/// whole roll) into a ticket. Printable chars and spaces only; the builder
+/// adds its own line breaks.
+function sanitize(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\x00-\x1f\x7f]/g, ' ').trimEnd();
+}
+
 /// Minimal ESC/POS ticket builder — enough to be a real, if unstyled,
 /// kitchen ticket. Swap for node-thermal-printer later if richer formatting
 /// (barcodes, QR, font sizing) is ever needed.
@@ -24,9 +34,9 @@ export function buildTicket(params: {
   lines.push(`Order #${params.orderNumber}${params.tableLabel ? ' — ' + params.tableLabel : ''}`);
   lines.push('------------------------------');
   for (const item of params.items) {
-    lines.push(`${item.quantity}x ${item.name}`);
-    for (const detail of item.details) lines.push(`   ${detail}`);
-    if (item.note) lines.push(`   note: ${item.note}`);
+    lines.push(`${item.quantity}x ${sanitize(item.name)}`);
+    for (const detail of item.details) lines.push(`   ${sanitize(detail)}`);
+    if (item.note) lines.push(`   note: ${sanitize(item.note)}`);
   }
   lines.push('------------------------------');
   lines.push(new Date().toLocaleString());

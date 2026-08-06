@@ -45,6 +45,7 @@ const IDS = {
   extraShot: '31000000-0000-4000-8000-000000000001',
   extraOatMilk: '31000000-0000-4000-8000-000000000002',
   extraCheese: '31000000-0000-4000-8000-000000000003',
+  extraSyrup: '31000000-0000-4000-8000-000000000004',
 
   dishCappuccino: '32000000-0000-4000-8000-000000000001',
   dishLatte: '32000000-0000-4000-8000-000000000002',
@@ -90,6 +91,7 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'payments.void', groupName: 'payments' },
   { name: 'menu.view', groupName: 'menu' },
   { name: 'menu.manage', groupName: 'menu' },
+  { name: 'menu.set_active', groupName: 'menu' },
   { name: 'tables.view', groupName: 'tables' },
   { name: 'tables.manage', groupName: 'tables' },
   { name: 'shifts.open', groupName: 'shifts' },
@@ -116,6 +118,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'shifts.open',
     'shifts.close',
     'menu.view',
+    'menu.set_active',
     'customers.manage',
   ],
   WAITER: ['orders.create', 'orders.view', 'menu.view', 'tables.view'],
@@ -129,6 +132,12 @@ const SEED_USERS = {
   KITCHEN: { phone: '+99312000004', pin: '4444', username: 'Kitchen One' },
 } as const;
 
+const SEED_EXTRA_WAITERS = [
+  { phone: '+99312000005', pin: '5555', username: 'Waiter Two', tableIds: [IDS.table3] },
+  { phone: '+99312000006', pin: '6666', username: 'Waiter Three', tableIds: [IDS.table5] },
+  { phone: '+99312000007', pin: '7777', username: 'Waiter Four', tableIds: [IDS.table6] },
+] as const;
+
 /// find-by-id-or-create — every seeded entity below uses this instead of a
 /// plain create, so re-running `npm run seed` against an already-seeded db
 /// is a safe no-op rather than a unique-constraint crash.
@@ -140,6 +149,14 @@ async function ensure<T>(
   const existing = await delegate.findUnique({ where: { id } });
   if (existing) return existing;
   return delegate.create({ data: { id, ...data } });
+}
+
+async function ensureDishCategory(dishId: string, categoryId: string) {
+  await prisma.dishCategory.upsert({
+    where: { dishId_categoryId: { dishId, categoryId } },
+    update: {},
+    create: { dishId, categoryId },
+  });
 }
 
 async function main() {
@@ -169,6 +186,14 @@ async function main() {
     ),
   );
   const permissionByName = new Map(permissionRecords.map((p) => [p.name, p]));
+
+  // Drop legacy stoplist permission if a previous seed created it.
+  const legacyStoplist = await prisma.permission.findUnique({ where: { name: 'menu.stoplist' } });
+  if (legacyStoplist) {
+    await prisma.rolePermission.deleteMany({ where: { permissionId: legacyStoplist.id } });
+    await prisma.userPermissionOverride.deleteMany({ where: { permissionId: legacyStoplist.id } });
+    await prisma.permission.delete({ where: { id: legacyStoplist.id } });
+  }
 
   const roleByName = new Map<string, { id: string }>();
   for (const [roleName, permissionNames] of Object.entries(ROLE_PERMISSIONS)) {
@@ -226,6 +251,41 @@ async function main() {
   const admin = userByRole.get('BRANCH_ADMIN')!;
   const cashier = userByRole.get('CASHIER')!;
   const waiter = userByRole.get('WAITER')!;
+  const waiterRoleId = roleByName.get('WAITER')!.id;
+
+  const extraWaiters: { id: string; phone: string; pin: string; username: string }[] = [];
+  for (const seed of SEED_EXTRA_WAITERS) {
+    const user = await prisma.user.upsert({
+      where: { phone: seed.phone },
+      update: { username: seed.username },
+      create: {
+        tenantId: tenant.id,
+        phone: seed.phone,
+        pinHash: await bcrypt.hash(seed.pin, 10),
+        username: seed.username,
+        mustChangePin: false,
+      },
+    });
+    extraWaiters.push({ id: user.id, phone: seed.phone, pin: seed.pin, username: seed.username });
+
+    await prisma.userRole.upsert({
+      where: {
+        userId_roleId_tenantId_branchId: {
+          userId: user.id,
+          roleId: waiterRoleId,
+          tenantId: tenant.id,
+          branchId: branch.id,
+        },
+      },
+      update: {},
+      create: {
+        userId: user.id,
+        roleId: waiterRoleId,
+        tenantId: tenant.id,
+        branchId: branch.id,
+      },
+    });
+  }
 
   // One example override, demonstrating the feature: this waiter can also
   // capture payments (normally a CASHIER-only permission) at this branch.
@@ -278,6 +338,16 @@ async function main() {
     update: {},
     create: { tableId: IDS.table2, waiterId: waiter.id, assignedBy: admin.id },
   });
+  for (const extra of extraWaiters) {
+    const seed = SEED_EXTRA_WAITERS.find((w) => w.phone === extra.phone)!;
+    for (const tableId of seed.tableIds) {
+      await prisma.waiterTableAssignment.upsert({
+        where: { tableId_waiterId: { tableId, waiterId: extra.id } },
+        update: {},
+        create: { tableId, waiterId: extra.id, assignedBy: admin.id },
+      });
+    }
+  }
 
   await ensure(prisma.tableCall, IDS.tableCall, {
     tableId: IDS.table1,
@@ -390,10 +460,16 @@ async function main() {
     nameTm: 'Goşmaça peýnir',
     priceDelta: 8,
   });
+  const extraSyrup = await ensure(prisma.extra, IDS.extraSyrup, {
+    branchId: branch.id,
+    nameEn: 'Maple Syrup',
+    nameRu: 'Кленовый сироп',
+    nameTm: 'Klen siropy',
+    priceDelta: 4,
+  });
 
   const dishCappuccino = await ensure(prisma.dish, IDS.dishCappuccino, {
     branchId: branch.id,
-    categoryId: catHotDrinks.id,
     kitchenStationId: stationBar.id,
     imageId: imgDishCappuccino.id,
     nameEn: 'Cappuccino',
@@ -401,69 +477,85 @@ async function main() {
     nameTm: 'Kapuçino',
     descriptionEn: 'Espresso with steamed milk foam',
     price: 25,
+    dishCategories: { create: [{ categoryId: catHotDrinks.id }] },
     dishesExtras: { create: [{ extraId: extraShot.id }, { extraId: extraOatMilk.id }] },
   });
+  await ensureDishCategory(dishCappuccino.id, catHotDrinks.id);
   const dishLatte = await ensure(prisma.dish, IDS.dishLatte, {
     branchId: branch.id,
-    categoryId: catHotDrinks.id,
     kitchenStationId: stationBar.id,
     imageId: imgDishLatte.id,
     nameEn: 'Latte',
     nameRu: 'Латте',
     nameTm: 'Latte',
     price: 28,
+    dishCategories: { create: [{ categoryId: catHotDrinks.id }] },
     dishesExtras: { create: [{ extraId: extraShot.id }, { extraId: extraOatMilk.id }] },
   });
+  await ensureDishCategory(dishLatte.id, catHotDrinks.id);
   const dishIcedTea = await ensure(prisma.dish, IDS.dishIcedTea, {
     branchId: branch.id,
-    categoryId: catColdDrinks.id,
     kitchenStationId: stationBar.id,
     imageId: imgDishIcedTea.id,
     nameEn: 'Iced Tea',
     nameRu: 'Холодный чай',
     nameTm: 'Sowuk çaý',
     price: 18,
+    dishCategories: { create: [{ categoryId: catColdDrinks.id }] },
   });
+  await ensureDishCategory(dishIcedTea.id, catColdDrinks.id);
   const dishPancakes = await ensure(prisma.dish, IDS.dishPancakes, {
     branchId: branch.id,
-    categoryId: catBreakfast.id,
     kitchenStationId: stationGrill.id,
     imageId: imgDishPancakes.id,
     nameEn: 'Pancakes',
     nameRu: 'Блины',
     nameTm: 'Pankeýk',
     price: 22,
+    dishCategories: { create: [{ categoryId: catBreakfast.id }] },
+    dishesExtras: { create: [{ extraId: extraSyrup.id }] },
+  });
+  await ensureDishCategory(dishPancakes.id, catBreakfast.id);
+  // ensure() skips nested creates when the dish already exists — keep the
+  // syrup link idempotent across re-seeds.
+  await prisma.dishExtra.upsert({
+    where: { dishId_extraId: { dishId: dishPancakes.id, extraId: extraSyrup.id } },
+    update: {},
+    create: { dishId: dishPancakes.id, extraId: extraSyrup.id },
   });
   const dishCheeseburger = await ensure(prisma.dish, IDS.dishCheeseburger, {
     branchId: branch.id,
-    categoryId: catMains.id,
     kitchenStationId: stationGrill.id,
     imageId: imgDishCheeseburger.id,
     nameEn: 'Cheeseburger',
     nameRu: 'Чизбургер',
     nameTm: 'Çizburger',
     price: 45,
+    dishCategories: { create: [{ categoryId: catMains.id }] },
     dishesExtras: { create: [{ extraId: extraCheese.id }] },
   });
-  await ensure(prisma.dish, IDS.dishCaesarSalad, {
+  await ensureDishCategory(dishCheeseburger.id, catMains.id);
+  const dishCaesarSalad = await ensure(prisma.dish, IDS.dishCaesarSalad, {
     branchId: branch.id,
-    categoryId: catMains.id,
     kitchenStationId: stationGrill.id,
     imageId: imgDishCaesarSalad.id,
     nameEn: 'Caesar Salad',
     nameRu: 'Салат Цезарь',
     nameTm: 'Sezar salaty',
     price: 35,
+    dishCategories: { create: [{ categoryId: catMains.id }] },
   });
+  await ensureDishCategory(dishCaesarSalad.id, catMains.id);
   const dishChocolateCake = await ensure(prisma.dish, IDS.dishChocolateCake, {
     branchId: branch.id,
-    categoryId: IDS.catDesserts,
     imageId: imgDishChocolateCake.id,
     nameEn: 'Chocolate Cake',
     nameRu: 'Шоколадный торт',
     nameTm: 'Şokolad torty',
     price: 20,
+    dishCategories: { create: [{ categoryId: IDS.catDesserts }] },
   });
+  await ensureDishCategory(dishChocolateCake.id, IDS.catDesserts);
 
   // Attached to both Breakfast and Mains — demonstrates a combo belonging
   // to several categories at once.
@@ -673,11 +765,12 @@ async function main() {
         'password' in u ? { phone: u.phone, password: u.password, pin: u.pin } : { phone: u.phone, pin: u.pin },
       ]),
     ),
+    extraWaiters: extraWaiters.map((w) => ({ phone: w.phone, pin: w.pin, username: w.username })),
     halls: 2,
     tables: 6,
     kitchenStations: 2,
     categories: 5,
-    extras: 3,
+    extras: 4,
     dishes: 7,
     combos: 1,
     images: 13,

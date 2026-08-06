@@ -27,7 +27,7 @@ npm install
 npx prisma generate
 docker compose up -d
 npx prisma migrate dev
-npm run seed
+npm run seed     
 npm run start:dev
 ```
 
@@ -44,7 +44,7 @@ src/
   modules/
     auth/            login, pin-login, refresh, me
     iam/             staff, roles, permissions, permission overrides
-    menu/            categories, dishes, extras, combos, stoplist, catalog
+    menu/            categories, dishes, extras, combos, catalog
     tables/          halls, tables, waiter assignment, floor plan, table calls
     orders/          order lifecycle
     kitchen/         station routing, ticket status, ESC/POS printing

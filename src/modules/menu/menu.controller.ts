@@ -6,9 +6,12 @@ import {
   Param,
   Patch,
   Post,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -19,18 +22,57 @@ import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
 import { UpdateDishDto } from './dto/update-dish.dto';
+import { AddDishCategoriesDto } from './dto/add-dish-categories.dto';
+import { AddCategoryDishesDto } from './dto/add-category-dishes.dto';
+import { SetActiveDto } from './dto/set-active.dto';
 import { CreateExtraDto } from './dto/create-extra.dto';
 import { UpdateExtraDto } from './dto/update-extra.dto';
 import { CreateComboDto } from './dto/create-combo.dto';
 import { UpdateComboDto } from './dto/update-combo.dto';
 import { UpsertComboSlotDto } from './dto/upsert-combo-slot.dto';
+import { UploadImageDto } from './dto/upload-image.dto';
+import { IMAGE_FOLDERS } from './image-folder';
+import { ImageUploadService } from './image-upload.service';
 
 @ApiTags('menu')
 @Controller('menu')
 @UseGuards(AuthGuard, PermissionGuard)
 @ApiBearerAuth()
 export class MenuController {
-  constructor(private readonly menuService: MenuService) {}
+  constructor(
+    private readonly menuService: MenuService,
+    private readonly imageUploadService: ImageUploadService,
+  ) {}
+
+  // Images
+
+  @Post('images')
+  @RequirePermission('menu.manage')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file', 'folder'],
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        folder: { type: 'string', enum: [...IMAGE_FOLDERS] },
+      },
+    },
+  })
+  @ApiOperation({ summary: 'Upload an image for categories, dishes, combos, or extras' })
+  uploadImage(@UploadedFile() file: Express.Multer.File, @Body() dto: UploadImageDto) {
+    return this.imageUploadService.upload(dto.folder, file);
+  }
+
+  @Delete('images/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({
+    summary: 'Delete an unused image (file + DB row). Fails if still attached to a menu item.',
+  })
+  deleteImage(@Param('id') id: string) {
+    return this.imageUploadService.delete(id);
+  }
 
   // Categories
 
@@ -66,6 +108,30 @@ export class MenuController {
     return this.menuService.deleteCategory(ctx, id);
   }
 
+  @Patch('categories/:id/active')
+  @RequirePermission('menu.set_active')
+  @ApiOperation({ summary: 'Activate or deactivate a category in the ordering catalog' })
+  setCategoryActive(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetActiveDto,
+  ) {
+    return this.menuService.setCategoryActive(ctx, id, dto.isActive);
+  }
+
+  @Post('categories/:id/dishes')
+  @RequirePermission('menu.manage')
+  @ApiOperation({
+    summary: 'Add multiple dishes to a category without replacing existing links',
+  })
+  addCategoryDishes(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: AddCategoryDishesDto,
+  ) {
+    return this.menuService.addCategoryDishes(ctx, id, dto.dishIds);
+  }
+
   // Dishes
 
   @Get('dishes')
@@ -93,25 +159,33 @@ export class MenuController {
     return this.menuService.updateDish(ctx, id, dto);
   }
 
+  @Post('dishes/:id/categories')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Add a dish to more categories without replacing existing links' })
+  addDishCategories(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: AddDishCategoriesDto,
+  ) {
+    return this.menuService.addDishCategories(ctx, id, dto.categoryIds);
+  }
+
+  @Patch('dishes/:id/active')
+  @RequirePermission('menu.set_active')
+  @ApiOperation({ summary: 'Activate or deactivate a dish in the ordering catalog' })
+  setDishActive(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetActiveDto,
+  ) {
+    return this.menuService.setDishActive(ctx, id, dto.isActive);
+  }
+
   @Delete('dishes/:id')
   @RequirePermission('menu.manage')
   @ApiOperation({ summary: 'Soft-delete a dish (deletedAt set)' })
   deleteDish(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.menuService.deleteDish(ctx, id);
-  }
-
-  @Post('stoplist/:dishId')
-  @RequirePermission('menu.manage')
-  @ApiOperation({ summary: 'Hide a dish from the ordering catalog' })
-  addToStoplist(@CurrentContext() ctx: RequestContext, @Param('dishId') dishId: string) {
-    return this.menuService.addToStoplist(ctx, dishId);
-  }
-
-  @Delete('stoplist/:dishId')
-  @RequirePermission('menu.manage')
-  @ApiOperation({ summary: 'Bring a stoplisted dish back into the ordering catalog' })
-  removeFromStoplist(@CurrentContext() ctx: RequestContext, @Param('dishId') dishId: string) {
-    return this.menuService.removeFromStoplist(ctx, dishId);
   }
 
   // Extras
@@ -175,6 +249,17 @@ export class MenuController {
     return this.menuService.updateCombo(ctx, id, dto);
   }
 
+  @Patch('combos/:id/active')
+  @RequirePermission('menu.set_active')
+  @ApiOperation({ summary: 'Activate or deactivate a combo in the ordering catalog' })
+  setComboActive(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetActiveDto,
+  ) {
+    return this.menuService.setComboActive(ctx, id, dto.isActive);
+  }
+
   @Delete('combos/:id')
   @RequirePermission('menu.manage')
   @ApiOperation({ summary: 'Soft-delete a combo (deletedAt set)' })
@@ -220,7 +305,7 @@ export class MenuController {
 
   @Get('catalog')
   @RequirePermission('menu.view')
-  @ApiOperation({ summary: 'Active, stoplist-applied catalog for the ordering UI' })
+  @ApiOperation({ summary: 'Active catalog for the ordering UI' })
   getCatalog(@CurrentContext() ctx: RequestContext) {
     return this.menuService.getCatalog(ctx);
   }

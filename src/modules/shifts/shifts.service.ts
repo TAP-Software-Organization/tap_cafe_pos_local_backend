@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { RequestContext } from '../../common/types/request-context';
@@ -20,13 +21,22 @@ export class ShiftsService {
     if (existing) {
       httpFail(409, 'A shift is already open for this branch');
     }
-    return this.prisma.shift.create({
-      data: {
-        branchId: ctx.branchId,
-        openedBy: ctx.userId,
-        openingCash: dto.openingCash,
-      },
-    });
+    try {
+      return await this.prisma.shift.create({
+        data: {
+          branchId: ctx.branchId,
+          openedBy: ctx.userId,
+          openingCash: dto.openingCash,
+        },
+      });
+    } catch (err) {
+      // The partial unique index shifts_one_open_per_branch caught a second
+      // concurrent open that slipped past the check above — same outcome.
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        httpFail(409, 'A shift is already open for this branch');
+      }
+      throw err;
+    }
   }
 
   async closeShift(ctx: RequestContext, dto: CloseShiftDto) {

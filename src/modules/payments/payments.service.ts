@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
@@ -25,32 +27,37 @@ export class PaymentsService {
       httpFail(400, 'Order is already paid, closed, or cancelled');
     }
 
-    let changeAmount = 0;
+    let changeAmount = ZERO;
     if (dto.type === 'CASH' && dto.givenAmount !== undefined) {
-      if (dto.givenAmount < dto.amount) {
+      if (money(dto.givenAmount).lt(dto.amount)) {
         httpFail(400, 'Given amount is less than the payment amount');
       }
-      changeAmount = dto.givenAmount - dto.amount;
+      changeAmount = round2(money(dto.givenAmount).sub(dto.amount));
     }
 
-    await this.prisma.orderPayment.create({
-      data: {
-        orderId,
-        branchId: ctx.branchId,
-        shiftId: order.shiftId,
-        type: dto.type,
-        amount: dto.amount,
-        givenAmount: dto.givenAmount,
-        changeAmount,
-        cardLastFour: dto.cardLastFour,
-        cardBrand: dto.cardBrand,
-        status: 'CAPTURED',
-        createdBy: ctx.userId,
-        capturedAt: new Date(),
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.orderPayment.create({
+          data: {
+            orderId,
+            branchId: ctx.branchId,
+            shiftId: order.shiftId,
+            type: dto.type,
+            amount: dto.amount,
+            givenAmount: dto.givenAmount,
+            changeAmount,
+            cardLastFour: dto.cardLastFour,
+            cardBrand: dto.cardBrand,
+            status: 'CAPTURED',
+            createdBy: ctx.userId,
+            capturedAt: new Date(),
+          },
+        });
+        await this.syncAmountPaid(orderId, tx);
       },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
 
-    await this.syncAmountPaid(orderId);
     return this.findOwnedOrder(orderId, ctx.branchId);
   }
 
@@ -70,7 +77,7 @@ export class PaymentsService {
     });
 
     const amountPaid = await this.syncAmountPaid(payment.orderId);
-    if (order.orderStatus === 'PAID' && amountPaid < Number(order.total)) {
+    if (order.orderStatus === 'PAID' && amountPaid.lt(order.total)) {
       // Voiding a payment that had completed the sale reopens it for
       // payment — the order isn't un-cooked, just un-paid.
       await this.prisma.order.update({
@@ -88,35 +95,43 @@ export class PaymentsService {
       httpFail(400, 'Only a captured payment can be refunded');
     }
 
-    const alreadyRefunded = await this.prisma.orderPayment.aggregate({
-      where: { refundOf: paymentId, status: 'REFUNDED' },
-      _sum: { amount: true },
-    });
-    const refundable = Number(payment.amount) - Number(alreadyRefunded._sum.amount ?? 0);
-    const refundAmount = dto.amount ?? refundable;
-    if (refundAmount <= 0 || refundAmount > refundable) {
-      httpFail(400, `Refund amount exceeds the refundable balance (${refundable})`);
-    }
+    // The refundable balance is read and consumed in one Serializable
+    // transaction: two concurrent refunds can no longer each see the full
+    // balance and both succeed (over-refund). The loser aborts.
+    return this.prisma.$transaction(
+      async (tx) => {
+        const alreadyRefunded = await tx.orderPayment.aggregate({
+          where: { refundOf: paymentId, status: 'REFUNDED' },
+          _sum: { amount: true },
+        });
+        const refundable = round2(money(payment.amount).sub(alreadyRefunded._sum.amount ?? 0));
+        const refundAmount = round2(money(dto.amount ?? refundable));
+        if (refundAmount.lte(0) || refundAmount.gt(refundable)) {
+          httpFail(400, `Refund amount exceeds the refundable balance (${refundable})`);
+        }
 
-    const refund = await this.prisma.orderPayment.create({
-      data: {
-        orderId: payment.orderId,
-        branchId: ctx.branchId,
-        shiftId: payment.shiftId,
-        type: payment.type,
-        amount: refundAmount,
-        status: 'REFUNDED',
-        refundOf: payment.id,
-        refundReason: dto.reason,
-        createdBy: ctx.userId,
-        refundedAt: new Date(),
+        const refund = await tx.orderPayment.create({
+          data: {
+            orderId: payment.orderId,
+            branchId: ctx.branchId,
+            shiftId: payment.shiftId,
+            type: payment.type,
+            amount: refundAmount,
+            status: 'REFUNDED',
+            refundOf: payment.id,
+            refundReason: dto.reason,
+            createdBy: ctx.userId,
+            refundedAt: new Date(),
+          },
+        });
+
+        // Refunds are a financial adjustment, not an operational rewind — a
+        // CLOSED order stays CLOSED even after a later refund.
+        await this.syncAmountPaid(payment.orderId, tx);
+        return refund;
       },
-    });
-
-    // Refunds are a financial adjustment, not an operational rewind — a
-    // CLOSED order stays CLOSED even after a later refund.
-    await this.syncAmountPaid(payment.orderId);
-    return refund;
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
   }
 
   async closeOrder(ctx: RequestContext, orderId: string) {
@@ -134,26 +149,31 @@ export class PaymentsService {
   // Shared helpers
   // ---------------------------------------------------------------------
 
-  private async syncAmountPaid(orderId: string): Promise<number> {
+  private async syncAmountPaid(
+    orderId: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<Money> {
     const [captured, refunded] = await Promise.all([
-      this.prisma.orderPayment.aggregate({
+      db.orderPayment.aggregate({
         where: { orderId, status: 'CAPTURED' },
         _sum: { amount: true },
       }),
-      this.prisma.orderPayment.aggregate({
+      db.orderPayment.aggregate({
         where: { orderId, status: 'REFUNDED' },
         _sum: { amount: true },
       }),
     ]);
-    const amountPaid = Number(captured._sum.amount ?? 0) - Number(refunded._sum.amount ?? 0);
+    const amountPaid = round2(
+      money(captured._sum.amount ?? 0).sub(refunded._sum.amount ?? 0),
+    );
 
-    const order = await this.prisma.order.findUniqueOrThrow({ where: { id: orderId } });
+    const order = await db.order.findUniqueOrThrow({ where: { id: orderId } });
     const data: Record<string, unknown> = { amountPaid };
-    if (amountPaid >= Number(order.total) && !['PAID', 'CLOSED'].includes(order.orderStatus)) {
+    if (amountPaid.gte(order.total) && !['PAID', 'CLOSED'].includes(order.orderStatus)) {
       data.orderStatus = 'PAID';
       data.paidAt = new Date();
     }
-    await this.prisma.order.update({ where: { id: orderId }, data });
+    await db.order.update({ where: { id: orderId }, data });
     return amountPaid;
   }
 

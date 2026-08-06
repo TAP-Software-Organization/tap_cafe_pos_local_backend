@@ -64,7 +64,7 @@ export class CreateComboDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   categoryIds?: string[];
 
   @ApiProperty({ type: [ComboSlotDto], description: 'Full slot/option tree, created in one call' })

@@ -1,5 +1,5 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
-import { IsNumber, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsNumber, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
 export class CreateExtraDto {
   @ApiProperty({ maxLength: 50, description: 'Required base translation' })
@@ -23,4 +23,9 @@ export class CreateExtraDto {
   @IsOptional()
   @IsNumber()
   priceDelta?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  imageId?: string;
 }

@@ -8,11 +8,22 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
+  MaxLength,
   Min,
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { ComboSlotSelectionDto } from './combo-slot-selection.dto';
+
+/// A single line's quantity ceiling. Well above any real order, but low
+/// enough that unitPrice * quantity can never overflow the Decimal(10,2)
+/// money columns (max 99,999,999.99) and can't be used to spam huge rows.
+export const MAX_ITEM_QUANTITY = 999;
+/// Free-text note ceiling — bounds what ends up printed on a kitchen ticket
+/// (see escpos-printer.ts) and stored, including from the unauthenticated
+/// table tablet.
+export const MAX_NOTE_LENGTH = 500;
 
 export class AddItemDto {
   @ApiProperty({ enum: ['DISH', 'COMBO'] })
@@ -29,22 +40,24 @@ export class AddItemDto {
   @IsUUID()
   comboId?: string;
 
-  @ApiPropertyOptional({ default: 1 })
+  @ApiPropertyOptional({ default: 1, maximum: MAX_ITEM_QUANTITY })
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(MAX_ITEM_QUANTITY)
   quantity?: number;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()
   @IsString()
+  @MaxLength(MAX_NOTE_LENGTH)
   note?: string;
 
   @ApiPropertyOptional({ type: [String], description: 'DISH only — selected extras' })
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   extraIds?: string[];
 
   @ApiPropertyOptional({ type: [ComboSlotSelectionDto], description: 'COMBO only' })

@@ -52,7 +52,27 @@ export class TablesService {
         ...(query.hallId ? { hallId: query.hallId } : {}),
         ...(query.waiterId ? { waiterAssignments: { some: { waiterId: query.waiterId } } } : {}),
       },
-      include: { waiterAssignments: true },
+      include: {
+        waiterAssignments: true,
+        orders: {
+          where: { orderStatus: 'PENDING' },
+          select: { id: true },
+        },
+        tableCalls: {
+          where: { status: 'PENDING' },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: {
+            id: true,
+            tableId: true,
+            branchId: true,
+            status: true,
+            resolvedBy: true,
+            resolvedAt: true,
+            createdAt: true,
+          },
+        },
+      },
     });
     return tables.map((t) => this.toTableResponse(t));
   }
@@ -96,30 +116,23 @@ export class TablesService {
   // Waiter assignment
   // ---------------------------------------------------------------------
 
-  async assignWaiter(ctx: RequestContext, tableId: string, waiterId: string) {
+  async assignWaiters(ctx: RequestContext, tableId: string, waiterIds: string[]) {
     await this.findOwnedTable(tableId, ctx.branchId);
-
-    const waiterRole = await this.prisma.userRole.findFirst({
-      where: {
-        userId: waiterId,
-        branchId: ctx.branchId,
-        isActive: true,
-        role: { name: 'WAITER' },
-      },
-    });
-    if (!waiterRole) {
-      httpFail(400, 'Target user does not hold a WAITER role at this branch');
+    if (waiterIds.length) {
+      await this.requireWaitersAtBranch(ctx.branchId, waiterIds);
     }
 
-    const existing = await this.prisma.waiterTableAssignment.findUnique({
-      where: { tableId_waiterId: { tableId, waiterId } },
-    });
-    if (existing) {
-      httpFail(409, 'Waiter is already assigned to this table');
-    }
-
-    await this.prisma.waiterTableAssignment.create({
-      data: { tableId, waiterId, assignedBy: ctx.userId },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.waiterTableAssignment.deleteMany({ where: { tableId } });
+      if (waiterIds.length) {
+        await tx.waiterTableAssignment.createMany({
+          data: waiterIds.map((waiterId) => ({
+            tableId,
+            waiterId,
+            assignedBy: ctx.userId,
+          })),
+        });
+      }
     });
 
     const table = await this.prisma.diningTable.findUniqueOrThrow({
@@ -127,6 +140,36 @@ export class TablesService {
       include: { waiterAssignments: true },
     });
     return this.toTableResponse(table);
+  }
+
+  async assignTablesToWaiter(ctx: RequestContext, waiterId: string, tableIds: string[]) {
+    await this.requireWaitersAtBranch(ctx.branchId, [waiterId]);
+    for (const tableId of tableIds) {
+      await this.findOwnedTable(tableId, ctx.branchId);
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.waiterTableAssignment.deleteMany({ where: { waiterId } });
+      if (tableIds.length) {
+        await tx.waiterTableAssignment.createMany({
+          data: tableIds.map((tableId) => ({
+            tableId,
+            waiterId,
+            assignedBy: ctx.userId,
+          })),
+        });
+      }
+    });
+
+    if (tableIds.length === 0) {
+      return [];
+    }
+
+    const tables = await this.prisma.diningTable.findMany({
+      where: { id: { in: tableIds } },
+      include: { waiterAssignments: true },
+    });
+    return tables.map((t) => this.toTableResponse(t));
   }
 
   async unassignWaiter(ctx: RequestContext, tableId: string, waiterId: string) {
@@ -139,6 +182,23 @@ export class TablesService {
     }
     await this.prisma.waiterTableAssignment.delete({ where: { id: assignment.id } });
     return { unassigned: true };
+  }
+
+  private async requireWaitersAtBranch(branchId: string, waiterIds: string[]) {
+    const roles = await this.prisma.userRole.findMany({
+      where: {
+        userId: { in: waiterIds },
+        branchId,
+        isActive: true,
+        role: { name: 'WAITER' },
+      },
+      select: { userId: true },
+    });
+    const ok = new Set(roles.map((r) => r.userId));
+    const missing = waiterIds.filter((id) => !ok.has(id));
+    if (missing.length) {
+      httpFail(400, `User(s) do not hold a WAITER role at this branch: ${missing.join(', ')}`);
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -168,24 +228,30 @@ export class TablesService {
     return response;
   }
 
-  async resolveTableCall(
-    ctx: RequestContext,
-    id: string,
-    status: 'ACKNOWLEDGED' | 'RESOLVED',
-  ) {
-    const existing = await this.prisma.tableCall.findUnique({ where: { id } });
+  async resolveTableCall(ctx: RequestContext, id: string) {
+    const existing = await this.prisma.tableCall.findUnique({
+      where: { id },
+      include: { table: { include: { waiterAssignments: true } } },
+    });
     if (!existing || existing.branchId !== ctx.branchId) {
       throw new NotFoundException('Call not found');
+    }
+    if (existing.status === 'RESOLVED') {
+      httpFail(400, 'Call is already resolved');
     }
 
     const call = await this.prisma.tableCall.update({
       where: { id },
-      data:
-        status === 'RESOLVED'
-          ? { status, resolvedBy: ctx.userId, resolvedAt: new Date() }
-          : { status },
+      data: { status: 'RESOLVED', resolvedBy: ctx.userId, resolvedAt: new Date() },
     });
-    return { ...call, assignedWaiterIds: [] as string[] };
+
+    const assignedWaiterIds = existing.table.waiterAssignments.map((a) => a.waiterId);
+    const response = { ...call, assignedWaiterIds };
+    this.realtime.notifyWaiters(assignedWaiterIds, {
+      type: 'TABLE_CALL_RESOLVED',
+      call: response,
+    });
+    return response;
   }
 
   async listTableCalls(ctx: RequestContext, query: TableCallQueryDto) {
@@ -216,7 +282,27 @@ export class TablesService {
       this.prisma.hall.findMany({ where: { branchId: ctx.branchId, isActive: true } }),
       this.prisma.diningTable.findMany({
         where: { hall: { branchId: ctx.branchId, isActive: true } },
-        include: { waiterAssignments: true },
+        include: {
+          waiterAssignments: true,
+          orders: {
+            where: { orderStatus: 'PENDING' },
+            select: { id: true },
+          },
+          tableCalls: {
+            where: { status: 'PENDING' },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: {
+              id: true,
+              tableId: true,
+              branchId: true,
+              status: true,
+              resolvedBy: true,
+              resolvedAt: true,
+              createdAt: true,
+            },
+          },
+        },
       }),
     ]);
 
@@ -237,10 +323,27 @@ export class TablesService {
   // ---------------------------------------------------------------------
 
   private toTableResponse(
-    table: { waiterAssignments: { waiterId: string }[] } & Record<string, unknown>,
+    table: {
+      waiterAssignments: { waiterId: string }[];
+      orders?: { id: string }[];
+      tableCalls?: {
+        id: string;
+        tableId: string;
+        branchId: string;
+        status: string;
+        resolvedBy: string | null;
+        resolvedAt: Date | null;
+        createdAt: Date;
+      }[];
+    } & Record<string, unknown>,
   ) {
-    const { waiterAssignments, hall, ...rest } = table as any;
-    return { ...rest, assignedWaiterIds: waiterAssignments.map((a: any) => a.waiterId) };
+    const { waiterAssignments, orders, tableCalls, hall, ...rest } = table as any;
+    return {
+      ...rest,
+      assignedWaiterIds: waiterAssignments.map((a: any) => a.waiterId),
+      pendingOrdersCount: orders?.length ?? 0,
+      activeTableCall: tableCalls?.[0] ?? null,
+    };
   }
 
   private async findOwnedHall(id: string, branchId: string) {

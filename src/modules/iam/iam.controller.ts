@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   Post,
+  Patch,
   Put,
   UseGuards,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { CurrentContext } from '../../common/decorators/current-context.decorato
 import type { RequestContext } from '../../common/types/request-context';
 import { IamService } from './iam.service';
 import { InviteStaffDto } from './dto/invite-staff.dto';
+import { UpdateStaffDto } from './dto/update-staff.dto';
 import { UpsertOverrideDto } from './dto/upsert-override.dto';
 
 @ApiTags('iam')
@@ -40,6 +42,14 @@ export class IamController {
     return this.iamService.listRoles();
   }
 
+  @Get('staff')
+  @RequirePermission('iam.manage_users')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List staff assigned to this branch' })
+  listStaff(@CurrentContext() ctx: RequestContext) {
+    return this.iamService.listStaff(ctx);
+  }
+
   @Post('staff/invite')
   @RequirePermission('iam.manage_users')
   @ApiBearerAuth()
@@ -54,6 +64,20 @@ export class IamController {
   @ApiResponse({ status: 409, description: 'Phone already belongs to an existing account' })
   inviteStaff(@CurrentContext() ctx: RequestContext, @Body() dto: InviteStaffDto) {
     return this.iamService.inviteStaff(ctx, dto);
+  }
+
+  @Patch('staff/:userId')
+  @RequirePermission('iam.manage_users')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update a staff member (e.g. deactivate at this branch)' })
+  @ApiResponse({ status: 400, description: 'Cannot deactivate your own account' })
+  @ApiResponse({ status: 404, description: 'Staff member not found at this branch' })
+  updateStaff(
+    @CurrentContext() ctx: RequestContext,
+    @Param('userId') userId: string,
+    @Body() dto: UpdateStaffDto,
+  ) {
+    return this.iamService.updateStaff(ctx, userId, dto);
   }
 
   @Get('iam/users/:userId/permission-overrides')

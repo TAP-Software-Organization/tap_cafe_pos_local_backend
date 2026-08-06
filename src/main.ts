@@ -4,6 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { IoAdapter } from '@nestjs/platform-socket.io';
 import helmet from 'helmet';
 import compression from 'compression';
 import { AppModule } from './app.module';
@@ -11,10 +12,12 @@ import { AppModule } from './app.module';
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
+  // Ensure Socket.IO shares the same HTTP server (required for Nest gateways).
+  app.useWebSocketAdapter(new IoAdapter(app));
+
   // Serves public/images/{folderName}/{id}.{ext} at /images/... — the
-  // convention every Image row (Category/Dish/Combo.imageId) resolves
-  // through. No upload endpoint yet, so this is populated by the seed
-  // script for now; a real upload flow would write into the same folder.
+  // convention every Image row (Category/Dish/Combo/Extra.imageId) resolves
+  // through. Upload via POST /menu/images writes into the same folder tree.
   app.useStaticAssets(join(__dirname, '..', 'public'));
 
   // Default CSP blocks Swagger UI's inline scripts/styles, rendering
@@ -26,7 +29,16 @@ async function bootstrap() {
   // silently fail to upgrade and look like a dead/blank page. Other helmet
   // protections (X-Frame-Options, X-Content-Type-Options, ...) stay on.
   app.use(helmet({ contentSecurityPolicy: false, hsts: false }));
-  app.use(compression());
+  // compression() can break Engine.IO long-polling bodies for some clients;
+  // never compress the Socket.IO path.
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.url?.startsWith('/socket.io')) return false;
+        return compression.filter(req, res);
+      },
+    }),
+  );
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,

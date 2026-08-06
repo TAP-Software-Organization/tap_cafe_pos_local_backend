@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsInt, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { MAX_NOTE_LENGTH } from './add-item.dto';
 
 export class CreateOrderDto {
   @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY'] })
@@ -15,6 +16,7 @@ export class CreateOrderDto {
   @IsOptional()
   @IsInt()
   @Min(1)
+  @Max(1000)
   guestsCount?: number;
 
   @ApiPropertyOptional({ maxLength: 50 })
@@ -29,8 +31,9 @@ export class CreateOrderDto {
   @MaxLength(20)
   customerPhone?: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()
   @IsString()
+  @MaxLength(MAX_NOTE_LENGTH)
   note?: string;
 }
