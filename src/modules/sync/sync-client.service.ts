@@ -23,6 +23,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(SyncClientService.name);
   private stopped = false;
   private pushWake?: () => void;
+  private readonly inflight = new Set<AbortController>();
 
   constructor(
     private readonly engine: SyncEngineService,
@@ -48,6 +49,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   onModuleDestroy() {
     this.stopped = true;
     this.pushWake?.();
+    for (const c of this.inflight) c.abort();
   }
 
   /** Nudge the push loop to drain right now (called after local writes). */
@@ -65,6 +67,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
         if (!drainedAll) continue; // more pending → loop immediately
         await this.patchOnline(true);
       } catch (err: any) {
+        if (this.stopped) break;
         await this.patchOnline(false, `push: ${err?.message ?? err}`);
         await this.sleep(this.cfg.reconnectMs);
         continue;
@@ -99,9 +102,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     while (!this.stopped) {
       try {
         const cursor = await this.engine.getCursor();
+        const branchParam = this.cfg.branchId ? `&branch=${encodeURIComponent(this.cfg.branchId)}` : '';
         const res = await this.http<PullResponse>(
           'GET',
-          `/sync/pull?since=${cursor}&wait=${this.cfg.longPollSeconds}`,
+          `/sync/pull?since=${cursor}&wait=${this.cfg.longPollSeconds}${branchParam}`,
         );
         await this.patchOnline(true);
         if (res.entries.length > 0) {
@@ -115,6 +119,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
           if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
         }
       } catch (err: any) {
+        if (this.stopped) break;
         await this.patchOnline(false, `pull: ${err?.message ?? err}`);
         await this.sleep(this.cfg.reconnectMs);
       }
@@ -126,6 +131,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   // ---------------------------------------------------------------------
   private async http<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
     const controller = new AbortController();
+    this.inflight.add(controller);
     const timeoutMs = (this.cfg.longPollSeconds + 10) * 1000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -142,6 +148,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       return (await resp.json()) as T;
     } finally {
       clearTimeout(timer);
+      this.inflight.delete(controller);
     }
   }
 

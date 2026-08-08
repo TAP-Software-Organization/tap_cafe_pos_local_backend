@@ -62,6 +62,7 @@ export class SyncController {
     @Headers('authorization') auth: string,
     @Query('since') since = '0',
     @Query('wait') wait = '0',
+    @Query('branch') branch?: string,
   ): Promise<PullResponse> {
     this.assertToken(auth);
     const sinceId = BigInt(since);
@@ -72,7 +73,7 @@ export class SyncController {
     // deadline so remote-authored changes reach the client near-instantly.
     // eslint-disable-next-line no-constant-condition
     while (true) {
-      const entries = await this.engine.serve(sinceId);
+      const entries = await this.engine.serve(sinceId, undefined, branch);
       if (entries.length > 0 || Date.now() >= deadline) {
         const nextCursor = entries.length ? entries[entries.length - 1].id : sinceId;
         return { entries: entries.map(toWire), nextCursor: nextCursor.toString() };

@@ -19,6 +19,9 @@ export interface SyncConfig {
   remoteUrl?: string;
   /** Long-lived branch node credential presented on every sync request. */
   branchToken?: string;
+  /** This node's branch id. When set, the client only pulls remote changes
+   *  scoped to this branch (downstream isolation on a shared remote). */
+  branchId?: string;
   /** Max outbox rows shipped/applied per batch. */
   batchSize: number;
   /** Idle gap between upstream drains when the outbox is empty (ms). */
@@ -40,6 +43,7 @@ export function buildSyncConfig(config: ConfigService): SyncConfig {
     enabled: (config.get<string>('SYNC_ENABLED') ?? 'true') !== 'false',
     remoteUrl: config.get<string>('REMOTE_SYNC_URL')?.replace(/\/+$/, ''),
     branchToken: config.get<string>('BRANCH_SYNC_TOKEN'),
+    branchId: config.get<string>('SYNC_BRANCH_ID'),
     batchSize: Number(config.get<string>('SYNC_BATCH_SIZE') ?? 200),
     pushIntervalMs: Number(config.get<string>('SYNC_PUSH_INTERVAL_MS') ?? 500),
     longPollSeconds: Number(config.get<string>('SYNC_LONGPOLL_SECONDS') ?? 25),

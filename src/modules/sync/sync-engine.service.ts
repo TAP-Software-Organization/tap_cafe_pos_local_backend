@@ -44,17 +44,32 @@ export class SyncEngineService {
     return rows.map(this.mapRow);
   }
 
-  /** Changes this node authored after `sinceId`, oldest first — the pull feed. */
-  async serve(sinceId: bigint, limit = this.cfg.batchSize): Promise<OutboxEntry[]> {
+  /**
+   * Changes this node authored after `sinceId`, oldest first — the pull feed.
+   * When `branchId` is given, only rows scoped to that branch are served
+   * (downstream isolation on a shared multi-tenant remote). Branch-agnostic
+   * rows (no branch_id column, or DELETEs) are served to every branch — a
+   * DELETE the peer doesn't have is a harmless no-op there.
+   */
+  async serve(
+    sinceId: bigint,
+    limit = this.cfg.batchSize,
+    branchId?: string,
+  ): Promise<OutboxEntry[]> {
     const rows = await this.prisma.$queryRawUnsafe<any[]>(
       `SELECT id, table_name, row_pk, op, payload, row_version, origin, occurred_at
          FROM sync_outbox
         WHERE origin = $1 AND id > $2
+          AND ($4::text IS NULL
+               OR payload IS NULL
+               OR NOT (payload ? 'branch_id')
+               OR payload->>'branch_id' = $4)
         ORDER BY id ASC
         LIMIT $3`,
       this.selfNode,
       sinceId,
       limit,
+      branchId ?? null,
     );
     return rows.map(this.mapRow);
   }
