@@ -862,3 +862,79 @@ model OrderPromotion {
   @@index([promotionId])
   @@map("order_promotions")
 }
+
+// ===========================================================================
+// SYNC ENGINE (additive — remote replica sync)
+// ---------------------------------------------------------------------------
+// These tables + the CDC triggers in migration `*_add_sync_engine` implement a
+// transactional-outbox, last-write-wins bidirectional sync with the remote
+// backend. Domain tables are untouched; every write to a syncable table is
+// captured here in the SAME transaction by a generic trigger. See SYNC.md.
+// ===========================================================================
+
+/// Append-only change feed. One row per write to a syncable table, written in
+/// the same tx as the write by the `sync_capture()` trigger. Drained by the
+/// SyncModule and pushed to the peer; `synced_at` marks a row as shipped.
+model SyncOutbox {
+  id          BigInt    @id @default(autoincrement())
+  tableName   String    @map("table_name")
+  rowPk       String    @map("row_pk") // canonical jsonb text of the PK, e.g. {"id": "…"}
+  op          String    // INSERT | UPDATE | DELETE
+  payload     Json?     @db.JsonB // full row after write; null for DELETE
+  rowVersion  Int       @map("row_version")
+  origin      String    // 'local' (this node) | 'remote'
+  occurredAt  DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  syncedAt    DateTime? @map("synced_at") @db.Timestamptz(6)
+
+  @@index([syncedAt, id])
+  @@index([origin, id])
+  @@map("sync_outbox")
+}
+
+/// Per-row sync metadata, maintained by the trigger. `updated_at` is the LWW
+/// clock (authoring time — set to the peer's occurred_at when applying a remote
+/// write) and `row_version` a monotonic per-row counter for debugging/audit.
+model SyncRowState {
+  tableName  String   @map("table_name")
+  rowPk      String   @map("row_pk")
+  rowVersion Int      @default(0) @map("row_version")
+  updatedAt  DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  origin     String   @default("local")
+
+  @@id([tableName, rowPk])
+  @@map("sync_row_state")
+}
+
+/// Audit of every LWW collision — the losing version is never dropped silently.
+model SyncConflict {
+  id               BigInt   @id @default(autoincrement())
+  tableName        String   @map("table_name")
+  rowPk            String   @map("row_pk")
+  losingOrigin     String   @map("losing_origin")
+  losingOp         String   @map("losing_op")
+  losingPayload    Json?    @map("losing_payload") @db.JsonB
+  losingUpdatedAt  DateTime? @map("losing_updated_at") @db.Timestamptz(6)
+  winningUpdatedAt DateTime? @map("winning_updated_at") @db.Timestamptz(6)
+  detectedAt       DateTime @default(now()) @map("detected_at") @db.Timestamptz(6)
+  note             String?
+
+  @@index([tableName, rowPk])
+  @@map("sync_conflicts")
+}
+
+/// Singleton row holding the sync client's cursors + live connection status,
+/// so the UI can "show local backend syncs with remote".
+model SyncState {
+  id                String    @id @default("singleton")
+  lastPulledCursor  BigInt    @default(0) @map("last_pulled_cursor")
+  lastPushedId      BigInt    @default(0) @map("last_pushed_id")
+  online            Boolean   @default(false)
+  lastOnlineAt      DateTime? @map("last_online_at") @db.Timestamptz(6)
+  lastPushAt        DateTime? @map("last_push_at") @db.Timestamptz(6)
+  lastPullAt        DateTime? @map("last_pull_at") @db.Timestamptz(6)
+  pendingOutbox     Int       @default(0) @map("pending_outbox")
+  lastError         String?   @map("last_error")
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("sync_state")
+}

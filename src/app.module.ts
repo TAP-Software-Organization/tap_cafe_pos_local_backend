@@ -16,6 +16,7 @@ import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { PublicModule } from './modules/public/public.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
+import { SyncModule } from './modules/sync/sync.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { PromotionsModule } from './modules/promotions/promotions.module';
     PaymentsModule,
     PublicModule,
     PromotionsModule,
+    SyncModule,
   ],
   controllers: [AppController],
   providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],

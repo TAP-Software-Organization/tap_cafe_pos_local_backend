@@ -1,0 +1,92 @@
+/** A single change captured in sync_outbox. `id`/`occurredAt` are the cursor
+ *  and the last-write-wins clock respectively. */
+export interface OutboxEntry {
+  id: bigint;
+  tableName: string;
+  rowPk: string; // canonical jsonb text of the primary key
+  op: 'INSERT' | 'UPDATE' | 'DELETE';
+  payload: Record<string, unknown> | null;
+  rowVersion: number;
+  origin: string;
+  occurredAt: Date;
+}
+
+/** Wire form of an OutboxEntry (BigInt/Date are not JSON-native). */
+export interface WireEntry {
+  id: string;
+  tableName: string;
+  rowPk: string;
+  op: 'INSERT' | 'UPDATE' | 'DELETE';
+  payload: Record<string, unknown> | null;
+  rowVersion: number;
+  origin: string;
+  occurredAt: string; // ISO
+}
+
+export interface PushRequest {
+  node: string;
+  entries: WireEntry[];
+}
+
+export interface PushResponse {
+  applied: number;
+  conflicts: number;
+  /** Highest entry id the server durably applied — the client marks up to here synced. */
+  ackId: string;
+}
+
+export interface PullResponse {
+  entries: WireEntry[];
+  /** Cursor to pass as `since` on the next pull. */
+  nextCursor: string;
+}
+
+export interface ApplyResult {
+  applied: number;
+  conflicts: number;
+  /** Highest entry id successfully processed (advance the cursor to here). */
+  throughId: bigint;
+  error?: string;
+}
+
+export interface SyncStatus {
+  node: string;
+  peer: string;
+  role: string;
+  enabled: boolean;
+  online: boolean;
+  pendingOutbox: number;
+  lastPulledCursor: string;
+  lastPushedId: string;
+  lastOnlineAt: Date | null;
+  lastPushAt: Date | null;
+  lastPullAt: Date | null;
+  lastError: string | null;
+  conflicts: number;
+}
+
+export function toWire(e: OutboxEntry): WireEntry {
+  return {
+    id: e.id.toString(),
+    tableName: e.tableName,
+    rowPk: e.rowPk,
+    op: e.op,
+    payload: e.payload,
+    rowVersion: e.rowVersion,
+    origin: e.origin,
+    occurredAt: e.occurredAt.toISOString(),
+  };
+}
+
+export function fromWire(w: WireEntry): OutboxEntry {
+  return {
+    id: BigInt(w.id),
+    tableName: w.tableName,
+    rowPk: w.rowPk,
+    op: w.op,
+    payload: w.payload,
+    rowVersion: w.rowVersion,
+    origin: w.origin,
+    occurredAt: new Date(w.occurredAt),
+  };
+}

@@ -1,0 +1,253 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { SYNC_CONFIG } from './sync.config';
+import type { SyncConfig } from './sync.config';
+import type { ApplyResult, OutboxEntry, SyncStatus } from './sync.types';
+
+type Tx = Prisma.TransactionClient;
+
+/**
+ * Transport-agnostic core of the sync engine. Reads/writes the outbox and
+ * applies peer changes with last-write-wins + conflict logging. Both the
+ * client loops (local) and the server endpoints (remote) drive this same
+ * service, so the two sides can never diverge on apply semantics.
+ */
+@Injectable()
+export class SyncEngineService {
+  private readonly log = new Logger(SyncEngineService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
+  ) {}
+
+  get selfNode() {
+    return this.cfg.selfNode;
+  }
+
+  // ---------------------------------------------------------------------
+  // Outbox reads (our own authored changes)
+  // ---------------------------------------------------------------------
+
+  /** Unsynced changes this node authored, oldest first — the push queue. */
+  async pendingBatch(limit = this.cfg.batchSize): Promise<OutboxEntry[]> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT id, table_name, row_pk, op, payload, row_version, origin, occurred_at
+         FROM sync_outbox
+        WHERE origin = $1 AND synced_at IS NULL
+        ORDER BY id ASC
+        LIMIT $2`,
+      this.selfNode,
+      limit,
+    );
+    return rows.map(this.mapRow);
+  }
+
+  /** Changes this node authored after `sinceId`, oldest first — the pull feed. */
+  async serve(sinceId: bigint, limit = this.cfg.batchSize): Promise<OutboxEntry[]> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT id, table_name, row_pk, op, payload, row_version, origin, occurred_at
+         FROM sync_outbox
+        WHERE origin = $1 AND id > $2
+        ORDER BY id ASC
+        LIMIT $3`,
+      this.selfNode,
+      sinceId,
+      limit,
+    );
+    return rows.map(this.mapRow);
+  }
+
+  async markSynced(ids: bigint[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.prisma.$executeRawUnsafe(
+      `UPDATE sync_outbox SET synced_at = now() WHERE id = ANY($1::bigint[])`,
+      ids,
+    );
+  }
+
+  async pendingCount(): Promise<number> {
+    const r = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT count(*)::int AS n FROM sync_outbox WHERE origin = $1 AND synced_at IS NULL`,
+      this.selfNode,
+    );
+    return r[0]?.n ?? 0;
+  }
+
+  // ---------------------------------------------------------------------
+  // Applying a peer's changes (last-write-wins + conflict log)
+  // ---------------------------------------------------------------------
+
+  /**
+   * Apply a batch of incoming entries in order. Stops at the first entry that
+   * errors so ordering (and thus FK integrity) is preserved and it is retried
+   * next round. Returns how far it got so the caller can advance its cursor.
+   */
+  async apply(entries: OutboxEntry[], peerNode = this.cfg.peerNode): Promise<ApplyResult> {
+    let applied = 0;
+    let conflicts = 0;
+    let throughId = 0n;
+    for (const e of entries) {
+      try {
+        const res = await this.applyOne(e, peerNode);
+        if (res === 'applied') applied++;
+        else if (res === 'conflict') conflicts++;
+        throughId = e.id;
+      } catch (err: any) {
+        this.log.error(`apply failed at entry ${e.id} (${e.tableName}): ${err?.message}`);
+        return { applied, conflicts, throughId, error: err?.message ?? String(err) };
+      }
+    }
+    return { applied, conflicts, throughId };
+  }
+
+  private async applyOne(
+    e: OutboxEntry,
+    peerNode: string,
+  ): Promise<'applied' | 'conflict' | 'skipped'> {
+    return this.prisma.$transaction(async (tx) => {
+      const state = await tx.$queryRawUnsafe<any[]>(
+        `SELECT updated_at, origin FROM sync_row_state WHERE table_name = $1 AND row_pk = $2`,
+        e.tableName,
+        e.rowPk,
+      );
+      const s = state[0];
+
+      if (s) {
+        const localUpdated = new Date(s.updated_at).getTime();
+        const incoming = e.occurredAt.getTime();
+
+        if (incoming > localUpdated) {
+          // Incoming is newer → it wins. (If it overwrites a local edit that's
+          // normal LWW; the superseded value stays recoverable in our own
+          // outbox history.)
+          await this.write(tx, e, peerNode);
+          return 'applied';
+        }
+        // Incoming is older-or-equal.
+        if (s.origin === this.selfNode) {
+          // We have a newer LOCAL edit to the same row → genuine collision,
+          // local wins, never drop the loser silently.
+          await this.logConflict(tx, e, 'local-newer', new Date(s.updated_at));
+          return 'conflict';
+        }
+        // Older/equal duplicate of a peer change we already have → idempotent skip.
+        return 'skipped';
+      }
+
+      await this.write(tx, e, peerNode);
+      return 'applied';
+    });
+  }
+
+  /** Perform the actual domain write, tagged as originating from the peer so
+   *  the capture trigger does not echo it back. */
+  private async write(tx: Tx, e: OutboxEntry, peerNode: string): Promise<void> {
+    await tx.$executeRawUnsafe(`SELECT set_config('sync.origin', $1, true)`, peerNode);
+    await tx.$executeRawUnsafe(
+      `SELECT set_config('sync.updated_at', $1, true)`,
+      e.occurredAt.toISOString(),
+    );
+    if (e.op === 'DELETE') {
+      await tx.$executeRawUnsafe(`SELECT sync_apply_delete($1, $2::jsonb)`, e.tableName, e.rowPk);
+    } else {
+      await tx.$executeRawUnsafe(
+        `SELECT sync_apply_upsert($1, $2::jsonb)`,
+        e.tableName,
+        JSON.stringify(e.payload ?? {}),
+      );
+    }
+  }
+
+  private async logConflict(
+    tx: Tx,
+    e: OutboxEntry,
+    reason: string,
+    winningUpdatedAt: Date,
+  ): Promise<void> {
+    await tx.$executeRawUnsafe(
+      `INSERT INTO sync_conflicts
+         (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6::timestamptz, $7::timestamptz, $8)`,
+      e.tableName,
+      e.rowPk,
+      e.origin,
+      e.op,
+      e.payload ? JSON.stringify(e.payload) : null,
+      e.occurredAt.toISOString(),
+      winningUpdatedAt.toISOString(),
+      `${reason}: kept local, dropped incoming ${e.op}`,
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // Bootstrap + status
+  // ---------------------------------------------------------------------
+
+  /** Enqueue every existing row of syncable tables not yet tracked (initial
+   *  full sync of a pre-populated database). Returns rows enqueued. */
+  async bootstrap(): Promise<number> {
+    const r = await this.prisma.$queryRawUnsafe<any[]>(`SELECT sync_bootstrap() AS n`);
+    const n = Number(r[0]?.n ?? 0);
+    if (n > 0) this.log.log(`bootstrap: enqueued ${n} existing rows for initial sync`);
+    return n;
+  }
+
+  async getStatus(): Promise<SyncStatus> {
+    const [state] = await this.prisma.$queryRawUnsafe<any[]>(`SELECT * FROM sync_state WHERE id = 'singleton'`);
+    const pending = await this.pendingCount();
+    const [{ n: conflicts }] = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT count(*)::int AS n FROM sync_conflicts`,
+    );
+    return {
+      node: this.cfg.selfNode,
+      peer: this.cfg.peerNode,
+      role: this.cfg.role,
+      enabled: this.cfg.enabled,
+      online: state?.online ?? false,
+      pendingOutbox: pending,
+      lastPulledCursor: String(state?.last_pulled_cursor ?? 0),
+      lastPushedId: String(state?.last_pushed_id ?? 0),
+      lastOnlineAt: state?.last_online_at ?? null,
+      lastPushAt: state?.last_push_at ?? null,
+      lastPullAt: state?.last_pull_at ?? null,
+      lastError: state?.last_error ?? null,
+      conflicts,
+    };
+  }
+
+  async getCursor(): Promise<bigint> {
+    const [state] = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT last_pulled_cursor FROM sync_state WHERE id = 'singleton'`,
+    );
+    return BigInt(state?.last_pulled_cursor ?? 0);
+  }
+
+  async patchState(patch: Record<string, unknown>): Promise<void> {
+    const keys = Object.keys(patch).filter((k) => patch[k] !== undefined);
+    if (keys.length === 0) return;
+    const sets = keys.map((k, i) => `"${this.col(k)}" = $${i + 1}`).join(', ');
+    const values = keys.map((k) => patch[k]);
+    await this.prisma.$executeRawUnsafe(
+      `UPDATE sync_state SET ${sets}, updated_at = now() WHERE id = 'singleton'`,
+      ...values,
+    );
+  }
+
+  // camelCase → snake_case for the small, fixed set of sync_state columns.
+  private col(k: string): string {
+    return k.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase());
+  }
+
+  private mapRow = (r: any): OutboxEntry => ({
+    id: BigInt(r.id),
+    tableName: r.table_name,
+    rowPk: r.row_pk,
+    op: r.op,
+    payload: r.payload,
+    rowVersion: r.row_version,
+    origin: r.origin,
+    occurredAt: new Date(r.occurred_at),
+  });
+}
