@@ -57,14 +57,14 @@ to the server:
 
 ## Honest follow-ups (in SYNC.md too)
 
-1. **4 local-only tables** don't exist on the remote yet (the local schema
-   diverged there): `dish_categories`, `combo_categories`,
-   `order_item_combo_slot_option_extras`, `order_promotions`. The other 30 are
-   column-verified compatible. Create/map those 4 on the remote to sync them.
-2. **Deploying the big backend** to the server (Redis + services) is the real
+1. **Deploying the big backend** to the server (Redis + services) is the real
    prerequisite to flip sync on — I couldn't boot the full monorepo here, so I
    proved the transport with the identical code running as both roles locally.
-3. Minor: multi-branch downstream isolation hardening, outbox retention prune,
+2. Minor: multi-branch downstream isolation hardening, outbox retention prune,
    and a token-minting provisioning endpoint — all noted in SYNC.md.
+
+_(Update: all **34** tables now sync — the 4 tables where the local schema had
+diverged were created on the remote as mirror tables and are live with triggers,
+so there's full parity. Column-compatibility was verified for every table.)_
 
 Nothing was deleted or overwritten in your working trees. Sleep well 🙂

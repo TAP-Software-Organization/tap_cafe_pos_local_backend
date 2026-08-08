@@ -123,18 +123,13 @@ delivery, and an offline conflict (local wins, loser logged).
 
 ## Known follow-ups
 
-1. **4 local-only tables** (`dish_categories`, `combo_categories`,
-   `order_item_combo_slot_option_extras`, `order_promotions`) don't exist on the
-   remote yet — the local schema diverged from the remote's canonical model
-   there. Create them on the remote (or map them) to sync those. The other 30
-   tables are column-verified compatible.
-2. **Multi-branch downstream isolation.** Pull filtering by `SYNC_BRANCH_ID`
+1. **Multi-branch downstream isolation.** Pull filtering by `SYNC_BRANCH_ID`
    covers branch-scoped rows; branch-agnostic rows (tenants, and order-item
    children without a `branch_id` column) are served broadly. For a shared
    remote serving many cafes, the server should also verify the requested
    `branch` matches the token.
-3. **Outbox retention.** Synced rows accumulate; add a periodic prune of
+2. **Outbox retention.** Synced rows accumulate; add a periodic prune of
    `sync_outbox WHERE synced_at < now() - interval '7 days'`.
-4. **Provisioning.** Minting the branch sync token and the first-boot full
+3. **Provisioning.** Minting the branch sync token and the first-boot full
    sync (`sync_bootstrap()` runs automatically on client start) — wire a
    platform endpoint to issue tokens per branch.
