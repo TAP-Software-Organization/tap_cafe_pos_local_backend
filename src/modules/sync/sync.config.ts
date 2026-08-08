@@ -1,5 +1,3 @@
-import { ConfigService } from '@nestjs/config';
-
 /**
  * Runtime configuration for the sync engine. Built from env in the module, but
  * kept as a plain injectable value so tests can supply their own (e.g. to spin
@@ -34,19 +32,21 @@ export interface SyncConfig {
 
 export const SYNC_CONFIG = 'SYNC_CONFIG';
 
-export function buildSyncConfig(config: ConfigService): SyncConfig {
-  const role = (config.get<string>('SYNC_ROLE') ?? 'client') as 'client' | 'server';
+/** Build the sync config from environment variables (no ConfigModule needed,
+ *  so the module drops cleanly into either backend). */
+export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig {
+  const role = (env.SYNC_ROLE ?? 'client') as 'client' | 'server';
   return {
-    selfNode: config.get<string>('SYNC_NODE') ?? 'local',
-    peerNode: config.get<string>('SYNC_PEER') ?? 'remote',
+    selfNode: env.SYNC_NODE ?? 'local',
+    peerNode: env.SYNC_PEER ?? 'remote',
     role,
-    enabled: (config.get<string>('SYNC_ENABLED') ?? 'true') !== 'false',
-    remoteUrl: config.get<string>('REMOTE_SYNC_URL')?.replace(/\/+$/, ''),
-    branchToken: config.get<string>('BRANCH_SYNC_TOKEN'),
-    branchId: config.get<string>('SYNC_BRANCH_ID'),
-    batchSize: Number(config.get<string>('SYNC_BATCH_SIZE') ?? 200),
-    pushIntervalMs: Number(config.get<string>('SYNC_PUSH_INTERVAL_MS') ?? 500),
-    longPollSeconds: Number(config.get<string>('SYNC_LONGPOLL_SECONDS') ?? 25),
-    reconnectMs: Number(config.get<string>('SYNC_RECONNECT_MS') ?? 3000),
+    enabled: (env.SYNC_ENABLED ?? 'true') !== 'false',
+    remoteUrl: env.REMOTE_SYNC_URL?.replace(/\/+$/, ''),
+    branchToken: env.BRANCH_SYNC_TOKEN,
+    branchId: env.SYNC_BRANCH_ID,
+    batchSize: Number(env.SYNC_BATCH_SIZE ?? 200),
+    pushIntervalMs: Number(env.SYNC_PUSH_INTERVAL_MS ?? 500),
+    longPollSeconds: Number(env.SYNC_LONGPOLL_SECONDS ?? 25),
+    reconnectMs: Number(env.SYNC_RECONNECT_MS ?? 3000),
   };
 }

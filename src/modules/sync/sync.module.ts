@@ -1,5 +1,4 @@
 import { Module } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { SyncEngineService } from './sync-engine.service';
 import { SyncClientService } from './sync-client.service';
 import { SyncController } from './sync.controller';
@@ -15,8 +14,7 @@ import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
   providers: [
     {
       provide: SYNC_CONFIG,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) => buildSyncConfig(config),
+      useFactory: () => buildSyncConfig(),
     },
     SyncEngineService,
     SyncClientService,
