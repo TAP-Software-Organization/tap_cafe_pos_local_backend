@@ -723,7 +723,13 @@ export class OrdersService {
         }
 
         let discountTotal = round2(sumMoney(applied.map((a) => a.discountAmount)));
-        if (discountTotal.gt(subtotal)) discountTotal = subtotal; // never below zero
+        // Cap the total discount: never below zero, and never past the
+        // branch's max-discount-per-order guardrail (stops stacked promos
+        // gutting a bill).
+        const maxPct = branch.maxOrderDiscountPercent ?? 100;
+        const discountCap = round2(subtotal.mul(maxPct).div(100));
+        if (discountTotal.gt(discountCap)) discountTotal = discountCap;
+        if (discountTotal.gt(subtotal)) discountTotal = subtotal;
 
         const taxPercent = order.taxPercent ?? branch.serviceTaxPercent ?? 0;
         const taxable = subtotal.sub(discountTotal);

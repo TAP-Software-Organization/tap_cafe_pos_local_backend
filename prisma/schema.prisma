@@ -142,20 +142,24 @@ model Tenant {
 /// (rather than folded into a config file) so the schema stays byte-for-byte
 /// compatible with remote's Branch model for whenever sync starts.
 model Branch {
-  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId           String   @map("tenant_id") @db.Uuid
-  name               String   @db.VarChar(250)
-  address            String?  @db.VarChar(250)
-  latitude           Float?
-  longitude          Float?
-  phone              String?  @db.VarChar(20)
-  isActive           Boolean  @default(true) @map("is_active")
-  allowMixedPayments Boolean  @default(true) @map("allow_mixed_payments")
-  takeawayEnabled    Boolean  @default(true) @map("takeaway_enabled")
-  serviceTaxPercent  Float?   @map("service_tax_percent")
-  currency           String   @default("TMT") @db.VarChar(5)
-  timezone           String   @default("Asia/Ashgabat") @db.VarChar(50)
-  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId                String   @map("tenant_id") @db.Uuid
+  name                    String   @db.VarChar(250)
+  address                 String?  @db.VarChar(250)
+  latitude                Float?
+  longitude               Float?
+  phone                   String?  @db.VarChar(20)
+  isActive                Boolean  @default(true) @map("is_active")
+  allowMixedPayments      Boolean  @default(true) @map("allow_mixed_payments")
+  takeawayEnabled         Boolean  @default(true) @map("takeaway_enabled")
+  serviceTaxPercent       Float?   @map("service_tax_percent")
+  /// Upper bound on the total promotion discount per order, as a percent of
+  /// the order subtotal. 100 = no extra cap (discount still can't exceed the
+  /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
+  maxOrderDiscountPercent Int      @default(100) @map("max_order_discount_percent")
+  currency                String   @default("TMT") @db.VarChar(5)
+  timezone                String   @default("Asia/Ashgabat") @db.VarChar(50)
+  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   halls                   Hall[]
