@@ -18,7 +18,9 @@ import type { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
+import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
+import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
@@ -50,6 +52,31 @@ export class OrdersController {
     return this.ordersService.listPendingOrders(ctx, query);
   }
 
+  @Get('earnings')
+  @RequirePermission('orders.view')
+  @ApiOperation({
+    summary: "Service charge earned on the caller's own orders",
+    description:
+      'The branch adds a percentage to every bill and that is what the floor takes home; ' +
+      'there is no separate tip field. Settled orders only, scoped like the order list.',
+  })
+  earnings(@CurrentContext() ctx: RequestContext) {
+    return this.ordersService.earnings(ctx);
+  }
+
+  @Get('active')
+  @RequirePermission('orders.view')
+  @ApiOperation({
+    summary: "The table's single active order (PENDING/OPEN/in-service), or null",
+  })
+  async getActiveOrder(
+    @CurrentContext() ctx: RequestContext,
+    @Query('tableId') tableId: string,
+  ) {
+    // Wrapped so the client never has to decode a bare `null` body.
+    return { order: await this.ordersService.getActiveForTable(ctx, tableId) };
+  }
+
   @Get(':id')
   @RequirePermission('orders.view')
   @ApiOperation({ summary: 'Get one order with its items' })
@@ -59,14 +86,14 @@ export class OrdersController {
 
   @Post()
   @RequirePermission('orders.create')
-  @ApiOperation({ summary: 'Open a new DRAFT order — requires an open shift' })
+  @ApiOperation({ summary: 'Open a new OPEN order — requires an open shift' })
   createOrder(@CurrentContext() ctx: RequestContext, @Body() dto: CreateOrderDto) {
     return this.ordersService.createOrder(ctx, dto);
   }
 
   @Post(':id/items')
   @RequirePermission('orders.create')
-  @ApiOperation({ summary: 'Add a dish or combo to an order (PENDING/DRAFT/OPEN only)' })
+  @ApiOperation({ summary: 'Add a dish or combo to an order (PENDING/OPEN only)' })
   addItem(
     @CurrentContext() ctx: RequestContext,
     @Param('id') id: string,
@@ -100,6 +127,29 @@ export class OrdersController {
     return this.ordersService.removeItem(ctx, id, itemId);
   }
 
+  @Patch(':id/items/:itemId/served')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'Mark an order line served to the guest (or undo it)' })
+  setItemServed(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: SetItemServedDto,
+  ) {
+    return this.ordersService.setItemServed(ctx, id, itemId, dto);
+  }
+
+  @Post(':id/items/batch')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'Add several items at once — a waiter\'s tray, in one request' })
+  addItems(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: AddItemsDto,
+  ) {
+    return this.ordersService.addItems(ctx, id, dto);
+  }
+
   @Post(':id/send-to-kitchen')
   @RequirePermission('orders.create')
   @ApiOperation({ summary: 'Lock the order and notify the kitchen' })
@@ -112,6 +162,18 @@ export class OrdersController {
   @ApiOperation({ summary: 'Claim a PENDING order submitted from the table tablet — moves it to OPEN' })
   acceptOrder(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.ordersService.acceptOrder(ctx, id);
+  }
+
+  @Post(':id/bill')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: "Print the guest's bill and record that it was asked for",
+    description:
+      'First of the two moves that close an order: the bill comes out, then the guest pays. ' +
+      'Printing is best-effort — a branch with no receipt printer still gets the request recorded.',
+  })
+  requestBill(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.ordersService.requestBill(ctx, id);
   }
 
   @Post(':id/cancel')

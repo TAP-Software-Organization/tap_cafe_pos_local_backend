@@ -48,7 +48,7 @@ export class ShiftsService {
     const unfinishedOrders = await this.prisma.order.count({
       where: {
         shiftId: shift!.id,
-        orderStatus: { notIn: ['PAID', 'CLOSED', 'CANCELLED'] },
+        orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
       },
     });
     if (unfinishedOrders > 0) {

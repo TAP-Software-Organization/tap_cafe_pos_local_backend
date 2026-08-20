@@ -30,9 +30,14 @@ export class RealtimeGateway implements OnGatewayConnection {
       (typeof client.handshake.query?.token === 'string'
         ? client.handshake.query.token
         : undefined);
+    // The table tablet has no user to authenticate — it is a fixture bolted to
+    // the wall, same as the public menu routes it already calls. Without a
+    // token it may subscribe to one room and one only: the floor's table
+    // statuses, which are free/occupied/reserved and nothing else. No order,
+    // no customer, no money passes through it.
     if (!token) {
-      this.logger.warn('WebSocket connection rejected — missing token');
-      client.disconnect();
+      await client.join(PUBLIC_TABLES_ROOM);
+      this.logger.log(`Tablet connected to table statuses id=${client.id}`);
       return;
     }
     try {
@@ -57,4 +62,19 @@ export class RealtimeGateway implements OnGatewayConnection {
   notifyWaiters(waiterIds: string[], payload: { type: string; [key: string]: unknown }): void {
     this.notifyUsers(waiterIds, payload);
   }
+
+  /// Tell every unauthenticated tablet that a table changed hands.
+  ///
+  /// Deliberately just an id and a status: anyone on the cafe's wi-fi can open
+  /// this room, so it carries nothing that is not already visible by looking
+  /// at the room.
+  notifyTableStatus(tableId: string, status: string): void {
+    this.server
+      .to(PUBLIC_TABLES_ROOM)
+      .emit('table-status', { tableId, status });
+  }
 }
+
+/// One room for the whole floor: a local install serves exactly one branch, so
+/// there is nothing to partition by.
+const PUBLIC_TABLES_ROOM = 'public:tables';

@@ -1,7 +1,7 @@
 {
   "name": "cafe-pos-local-backend",
   "version": "0.1.0",
-  "description": "Cafe POS local backend — single-process NestJS + Prisma + PostgreSQL, runs on in-cafe hardware, no internet dependency, no sync yet",
+  "description": "Cafe POS local backend \u2014 single-process NestJS + Prisma + PostgreSQL, runs on in-cafe hardware, no internet dependency, no sync yet",
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
@@ -15,12 +15,13 @@
     "test": "jest",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
-    "test:e2e": "jest --config ./test/jest-e2e.json",
+    "test:e2e": "jest --config ./test/jest-e2e.json --runInBand",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "prisma:studio": "prisma studio",
-    "seed": "ts-node prisma/seed.ts"
+    "seed": "ts-node prisma/seed.ts",
+    "test:all": "npm run test && npm run test:e2e"
   },
   "prisma": {
     "seed": "ts-node prisma/seed.ts"

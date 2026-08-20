@@ -1,0 +1,177 @@
+import request from 'supertest';
+import { AutoPrintService } from '../src/modules/kitchen/auto-print.service';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// Kitchen tickets go out on their own, a pause after the last dish is added.
+/// The quiet period is a wall-clock timer, so these drive `flush` directly
+/// rather than waiting thirty seconds per assertion — what matters is what a
+/// flush does, not that setTimeout works.
+describe('auto-printing kitchen tickets', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let token: string;
+  let autoPrint: AutoPrintService;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    token = fixture.tokenFor(world.cashierCtx);
+    autoPrint = fixture.app.get(AutoPrintService);
+  });
+
+  const item = (quantity = 1) => ({
+    itemType: 'DISH',
+    dishId: world.dishId,
+    quantity,
+  });
+
+  async function openOrder(): Promise<string> {
+    const res = await request(fixture.app.getHttpServer())
+      .post('/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ orderType: 'DINE_IN', tableId: world.assignedTableId, items: [item()] })
+      .expect(201);
+    return res.body.id;
+  }
+
+  const reload = (id: string) =>
+    fixture.prisma.order.findUniqueOrThrow({
+      where: { id },
+      include: { items: true },
+    });
+
+  it('leaves a new order OPEN until the ticket goes out', async () => {
+    const orderId = await openOrder();
+
+    const order = await reload(orderId);
+    expect(order.orderStatus).toBe('OPEN');
+    expect(order.items[0].printedAt).toBeNull();
+  });
+
+  it('moves the order to SENT_TO_KITCHEN once everything is printed', async () => {
+    const orderId = await openOrder();
+
+    await autoPrint.flush(orderId);
+
+    const order = await reload(orderId);
+    expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(order.sentAt).not.toBeNull();
+    expect(order.items.every((i) => i.printedAt !== null)).toBe(true);
+  });
+
+  it('prints only what the kitchen has not seen', async () => {
+    const orderId = await openOrder();
+    await autoPrint.flush(orderId);
+    const firstStamp = (await reload(orderId)).items[0].printedAt;
+
+    // A guest orders more onto an order the kitchen already has.
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${orderId}/items`)
+      .set('Authorization', `Bearer ${token}`)
+      .send(item(2))
+      .expect(201);
+    await autoPrint.flush(orderId);
+
+    const order = await reload(orderId);
+    const stamps = order.items.map((i) => i.printedAt?.getTime());
+    expect(order.items).toHaveLength(2);
+    // The first dish keeps its original stamp — it was not reprinted.
+    expect(stamps[0]).toBe(firstStamp?.getTime());
+    expect(stamps[1]).not.toBe(firstStamp?.getTime());
+  });
+
+  it('still lets items be added after the order reached the kitchen', async () => {
+    // Otherwise the follow-up order the whole feature is built around could
+    // never be taken.
+    const orderId = await openOrder();
+    await autoPrint.flush(orderId);
+
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${orderId}/items`)
+      .set('Authorization', `Bearer ${token}`)
+      .send(item())
+      .expect(201);
+  });
+
+  it('leaves a guest order alone until a waiter accepts it', async () => {
+    const pending = await fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        shiftId: world.shiftId,
+        tableId: world.otherTableId,
+        orderNumber: 999,
+        orderType: 'DINE_IN',
+        orderStatus: 'PENDING',
+        items: {
+          create: [
+            {
+              itemType: 'DISH',
+              dishId: world.dishId,
+              nameSnapshot: 'Latte',
+              priceSnapshot: 10,
+              quantity: 1,
+              unitPrice: 10,
+              totalPrice: 10,
+              kitchenStationId: world.stationId,
+            },
+          ],
+        },
+      },
+    });
+
+    await autoPrint.flush(pending.id);
+
+    const after = await reload(pending.id);
+    expect(after.orderStatus).toBe('PENDING');
+    expect(after.items[0].printedAt).toBeNull();
+  });
+
+  it('does nothing for a cancelled order', async () => {
+    const orderId = await openOrder();
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${orderId}/cancel`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'test' })
+      .expect(201);
+
+    await autoPrint.flush(orderId);
+
+    const order = await reload(orderId);
+    expect(order.orderStatus).toBe('CANCELLED');
+    expect(order.items[0].printedAt).toBeNull();
+  });
+
+  it('treats a station with no printer as nothing to print', async () => {
+    // Otherwise a cafe that has not wired a printer yet would have every order
+    // stuck in a retry loop, alarming the cashier for ever.
+    const orderId = await openOrder();
+    const station = await fixture.prisma.kitchenStation.findUniqueOrThrow({
+      where: { id: world.stationId },
+    });
+    expect(station.printerIp).toBeNull();
+
+    await autoPrint.flush(orderId);
+
+    expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
+  });
+
+  it('keeps retrying and does not advance the order when the printer is unreachable', async () => {
+    await fixture.prisma.kitchenStation.update({
+      where: { id: world.stationId },
+      // Nothing listens here; the socket refuses immediately.
+      data: { printerIp: '127.0.0.1', printerPort: 9 },
+    });
+    const orderId = await openOrder();
+
+    await autoPrint.flush(orderId);
+
+    const order = await reload(orderId);
+    expect(order.orderStatus).toBe('OPEN');
+    expect(order.items[0].printedAt).toBeNull();
+  });
+});

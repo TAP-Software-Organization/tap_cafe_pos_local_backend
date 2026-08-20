@@ -4,14 +4,20 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
+import { OrdersService } from '../orders/orders.service';
+import { TablesService } from '../tables/tables.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
-const TERMINAL_STATUSES = ['PAID', 'CLOSED', 'CANCELLED'];
+const TERMINAL_STATUSES = ['CLOSED', 'CANCELLED'];
 
 @Injectable()
 export class PaymentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly tables: TablesService,
+    private readonly orders: OrdersService,
+  ) {}
 
   async listPayments(ctx: RequestContext, orderId: string) {
     await this.findOwnedOrder(orderId, ctx.branchId);
@@ -35,6 +41,7 @@ export class PaymentsService {
       changeAmount = round2(money(dto.givenAmount).sub(dto.amount));
     }
 
+    let settled: { closedNow: boolean; tableId: string | null } | undefined;
     await this.prisma.$transaction(
       async (tx) => {
         await tx.orderPayment.create({
@@ -53,12 +60,22 @@ export class PaymentsService {
             capturedAt: new Date(),
           },
         });
-        await this.syncAmountPaid(orderId, tx);
+        settled = await this.syncAmountPaid(orderId, tx);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
 
-    return this.findOwnedOrder(orderId, ctx.branchId);
+    // Outside the transaction, so the order really is closed by the time the
+    // table is checked for live orders.
+    if (settled?.closedNow) {
+      await this.tables.releaseIfNoActiveOrders(settled.tableId);
+    }
+
+    const updated = await this.findOwnedOrder(orderId, ctx.branchId);
+    // Every device showing this table needs to hear it: the order is closed
+    // and the table is free again.
+    await this.orders.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
   }
 
   async voidPayment(ctx: RequestContext, paymentId: string) {
@@ -67,7 +84,11 @@ export class PaymentsService {
       httpFail(400, 'Only a captured payment can be voided');
     }
     const order = await this.prisma.order.findUniqueOrThrow({ where: { id: payment.orderId } });
-    if (order.orderStatus === 'CLOSED') {
+    // Settling the bill now closes the order outright, so "closed" no longer
+    // means "finished with". A cashier who keys the wrong amount must still be
+    // able to take it back; only an order closed without any money behind it
+    // (paidAt never set) is genuinely done.
+    if (order.orderStatus === 'CLOSED' && order.paidAt === null) {
       httpFail(400, 'Cannot void a payment on a closed order — issue a refund instead');
     }
 
@@ -76,15 +97,23 @@ export class PaymentsService {
       data: { status: 'VOIDED', voidedAt: new Date() },
     });
 
-    const amountPaid = await this.syncAmountPaid(payment.orderId);
-    if (order.orderStatus === 'PAID' && amountPaid.lt(order.total)) {
-      // Voiding a payment that had completed the sale reopens it for
-      // payment — the order isn't un-cooked, just un-paid.
+    const { amountPaid } = await this.syncAmountPaid(payment.orderId);
+    const stillCovered = amountPaid.gte(order.total);
+    if (order.orderStatus === 'CLOSED' && !stillCovered) {
+      // Voiding the payment that settled the bill puts the order back in
+      // service — it isn't un-cooked, just un-paid — and the guests are
+      // evidently still at their table.
       await this.prisma.order.update({
         where: { id: payment.orderId },
-        data: { orderStatus: 'READY', paidAt: null },
+        data: { orderStatus: 'READY', paidAt: null, closedAt: null },
       });
+      await this.tables.markOccupied(order.tableId);
     }
+
+    const reopened = await this.prisma.order.findUniqueOrThrow({
+      where: { id: payment.orderId },
+    });
+    await this.orders.notifyOrderChanged(reopened, 'ORDER_UPDATED', reopened);
 
     return this.prisma.orderPayment.findUniqueOrThrow({ where: { id: paymentId } });
   }
@@ -136,13 +165,16 @@ export class PaymentsService {
 
   async closeOrder(ctx: RequestContext, orderId: string) {
     const order = await this.findOwnedOrder(orderId, ctx.branchId);
-    if (order.orderStatus !== 'PAID') {
-      httpFail(400, 'Order must be fully PAID before it can be closed');
+    if (TERMINAL_STATUSES.includes(order.orderStatus)) {
+      httpFail(400, 'Order is already closed or cancelled');
     }
-    return this.prisma.order.update({
+    const closed = await this.prisma.order.update({
       where: { id: orderId },
       data: { orderStatus: 'CLOSED', closedAt: new Date() },
     });
+    await this.tables.releaseIfNoActiveOrders(order.tableId);
+    await this.orders.notifyOrderChanged(closed, 'ORDER_UPDATED', closed);
+    return closed;
   }
 
   // ---------------------------------------------------------------------
@@ -152,7 +184,7 @@ export class PaymentsService {
   private async syncAmountPaid(
     orderId: string,
     db: Prisma.TransactionClient = this.prisma,
-  ): Promise<Money> {
+  ): Promise<{ amountPaid: Money; closedNow: boolean; tableId: string | null }> {
     const [captured, refunded] = await Promise.all([
       db.orderPayment.aggregate({
         where: { orderId, status: 'CAPTURED' },
@@ -169,12 +201,23 @@ export class PaymentsService {
 
     const order = await db.order.findUniqueOrThrow({ where: { id: orderId } });
     const data: Record<string, unknown> = { amountPaid };
-    if (amountPaid.gte(order.total) && !['PAID', 'CLOSED'].includes(order.orderStatus)) {
-      data.orderStatus = 'PAID';
+    // Taking the last of the money finishes the order. There is no separate
+    // "paid but still open" step: the cashier presses pay once, and the table
+    // is free the moment the bill is settled.
+    const nowClosed =
+      amountPaid.gte(order.total) && order.orderStatus !== 'CLOSED';
+    if (nowClosed) {
+      data.orderStatus = 'CLOSED';
       data.paidAt = new Date();
+      data.closedAt = new Date();
     }
     await db.order.update({ where: { id: orderId }, data });
-    return amountPaid;
+
+    // Freeing the table is left to the caller, on purpose: this usually runs
+    // inside a transaction, and releaseIfNoActiveOrders counts live orders
+    // through its own connection — from out there the order still looks open,
+    // so the table would stay occupied after the bill was settled.
+    return { amountPaid, closedNow: nowClosed, tableId: order.tableId };
   }
 
   private async findOwnedOrder(id: string, branchId: string) {

@@ -33,6 +33,25 @@ npm run start:dev
 
 `GET /health` — liveness check. `GET /docs` — Swagger UI.
 
+## Tests
+
+```bash
+npm run test       # unit tests — pure functions, no database
+npm run test:e2e   # integration tests — boots the app against Postgres
+npm run test:all
+```
+
+The integration tests run against a database of their own (`pos_local_test`),
+created and migrated automatically on the first run; the dev database is never
+touched. They boot the real `AppModule` with the same validation pipe as
+`main.ts`, so what they exercise is what a client actually gets. Docker is not
+required — any reachable Postgres will do.
+
+Each test truncates every table and builds the small world it needs
+(`test/seed-fixture.ts`) rather than reusing `prisma/seed.ts`: that file is a
+growing demo fixture, and a test that breaks when someone adds a promotion to
+it teaches nothing.
+
 ## Project layout
 
 ```

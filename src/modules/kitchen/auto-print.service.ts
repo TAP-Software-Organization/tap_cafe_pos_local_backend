@@ -1,0 +1,198 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { KitchenService } from './kitchen.service';
+
+/// How long the order has to sit still before its ticket goes out. A waiter
+/// taps dishes in one after another; without the pause the kitchen would get a
+/// separate slip per dish.
+const QUIET_PERIOD_MS = 30_000;
+
+/// A printer that is merely unplugged for a moment should not cost the kitchen
+/// the order, so a failed ticket is retried before anyone is told.
+const RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
+
+/// Backstop for anything the in-memory timers lost — a restart mid-pause, or a
+/// retry schedule that never got to run.
+const SWEEP_INTERVAL_MS = 120_000;
+
+/// Sends kitchen tickets on its own: a short pause after the last dish is
+/// added, everything not yet printed goes out and the order moves to
+/// SENT_TO_KITCHEN. Nobody presses a button.
+///
+/// Timers live in this process only, which is fine here — the README's whole
+/// premise is a single NestJS process on one in-cafe box — but a restart
+/// during the pause would strand an order, so [sweep] re-finds them.
+@Injectable()
+export class AutoPrintService implements OnModuleInit {
+  private readonly logger = new Logger(AutoPrintService.name);
+  private readonly pending = new Map<string, NodeJS.Timeout>();
+  private readonly attempts = new Map<string, number>();
+
+  /// Orders whose retries ran out and whose staff have already been told.
+  /// Without this the sweeper picks them straight back up and raises the same
+  /// alarm every couple of minutes for as long as the printer stays down.
+  private readonly alerted = new Set<string>();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly kitchen: KitchenService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
+
+  onModuleInit(): void {
+    setInterval(() => {
+      void this.sweep();
+    }, SWEEP_INTERVAL_MS).unref();
+  }
+
+  /// Restart the quiet period for an order. Called every time its contents
+  /// change, so a waiter still adding dishes keeps pushing the ticket back.
+  schedule(orderId: string, delayMs: number = QUIET_PERIOD_MS): void {
+    // Fresh activity on the order is a reason to try again, and to let staff
+    // be told again if it still cannot print.
+    this.alerted.delete(orderId);
+
+    const existing = this.pending.get(orderId);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(() => {
+      this.pending.delete(orderId);
+      void this.flush(orderId);
+    }, delayMs);
+    timer.unref();
+    this.pending.set(orderId, timer);
+  }
+
+  /// Print everything on this order the kitchen has not seen yet.
+  async flush(orderId: string): Promise<void> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        items: {
+          where: { printedAt: null },
+          include: { extras: true, comboSlots: { include: { options: true } } },
+          orderBy: { sortOrder: 'asc' },
+        },
+      },
+    });
+
+    // Nothing to do for an order that was cancelled, closed, or whose items
+    // were all printed by an earlier run.
+    if (!order || order.items.length === 0) return;
+    if (['CANCELLED', 'CLOSED'].includes(order.orderStatus)) return;
+    // A guest's order is not the kitchen's problem until a waiter takes it.
+    if (order.orderStatus === 'PENDING') return;
+
+    const printedItemIds = await this.kitchen.printTicketsFor(order, order.items);
+
+    if (printedItemIds.length > 0) {
+      await this.prisma.orderItem.updateMany({
+        where: { id: { in: printedItemIds } },
+        data: { printedAt: new Date() },
+      });
+    }
+
+    const everythingPrinted = printedItemIds.length === order.items.length;
+
+    if (everythingPrinted) {
+      this.attempts.delete(orderId);
+      this.alerted.delete(orderId);
+      if (order.orderStatus === 'OPEN') {
+        await this.prisma.order.update({
+          where: { id: orderId },
+          data: { orderStatus: 'SENT_TO_KITCHEN', sentAt: new Date() },
+        });
+        this.logger.log(`Order #${order.orderNumber} printed — now SENT_TO_KITCHEN`);
+      }
+      return;
+    }
+
+    await this.handleFailure(orderId, order.orderNumber);
+  }
+
+  /// Retry on a widening delay, then tell the cashier's screen. The order stays
+  /// where it is — a ticket that never printed must not look like it did.
+  private async handleFailure(orderId: string, orderNumber: number): Promise<void> {
+    const attempt = (this.attempts.get(orderId) ?? 0) + 1;
+    this.attempts.set(orderId, attempt);
+
+    const delay = RETRY_DELAYS_MS[attempt - 1];
+    if (delay !== undefined) {
+      this.logger.warn(
+        `Order #${orderNumber}: ticket did not print, retry ${attempt} in ${delay / 1000}s`,
+      );
+      // Deliberately not schedule(): that resets the attempt count's companion
+      // state, and this is a continuation of the same failed run.
+      const timer = setTimeout(() => {
+        this.pending.delete(orderId);
+        void this.flush(orderId);
+      }, delay);
+      timer.unref();
+      this.pending.set(orderId, timer);
+      return;
+    }
+
+    this.logger.error(`Order #${orderNumber}: giving up on printing, alerting staff`);
+    this.alerted.add(orderId);
+    await this.alertStaff(orderId, orderNumber);
+  }
+
+  private async alertStaff(orderId: string, orderNumber: number): Promise<void> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: { branchId: true, tableId: true },
+    });
+    if (!order) return;
+
+    const deskStaffIds = (
+      await this.prisma.userRole.findMany({
+        where: {
+          branchId: order.branchId,
+          isActive: true,
+          role: { isActive: true, name: { in: ['CASHIER', 'BRANCH_ADMIN'] } },
+          user: { isActive: true },
+        },
+        select: { userId: true },
+      })
+    ).map((r) => r.userId);
+
+    const waiterIds = order.tableId
+      ? (
+          await this.prisma.waiterTableAssignment.findMany({
+            where: { tableId: order.tableId },
+            select: { waiterId: true },
+          })
+        ).map((a) => a.waiterId)
+      : [];
+
+    const recipients = [...new Set([...deskStaffIds, ...waiterIds])];
+    if (recipients.length === 0) return;
+
+    this.realtime.notifyUsers(recipients, {
+      type: 'KITCHEN_PRINT_FAILED',
+      orderId,
+      orderNumber,
+    });
+  }
+
+  /// Picks up orders whose ticket never went out — a restart during the quiet
+  /// period, or a retry that was scheduled and then lost.
+  private async sweep(): Promise<void> {
+    const stranded = await this.prisma.order.findMany({
+      where: {
+        orderStatus: { in: ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'] },
+        items: { some: { printedAt: null } },
+      },
+      select: { id: true },
+    });
+
+    for (const order of stranded) {
+      if (this.pending.has(order.id)) continue;
+      // Already given up on and reported — leave it alone until something
+      // changes, or the cashier gets the same alarm every sweep.
+      if (this.alerted.has(order.id)) continue;
+      this.schedule(order.id, 0);
+    }
+  }
+}

@@ -9,6 +9,43 @@ import { CreateTableDto } from './dto/create-table.dto';
 import { UpdateTableDto } from './dto/update-table.dto';
 import { TableQueryDto } from './dto/table-query.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
+import { SetTableStatusDto, TableStatusValue } from './dto/set-table-status.dto';
+
+const ACTIVE_ORDER_STATUSES_EXCLUDED = ['CLOSED', 'CANCELLED'] as const;
+
+/// Splits a name into digit and non-digit runs so "Table 2" sorts before
+/// "Table 10". A plain string sort puts 10 first, which is exactly the
+/// numbering complaint. Non-numeric runs compare case- and accent-insensitively
+/// so mixed names ("Bar 2", "Терраса 3") still land somewhere sensible.
+const NAME_CHUNKS = /(\d+|\D+)/g;
+
+export function compareNatural(a: string, b: string): number {
+  const left = a.match(NAME_CHUNKS) ?? [];
+  const right = b.match(NAME_CHUNKS) ?? [];
+  const shared = Math.min(left.length, right.length);
+
+  for (let i = 0; i < shared; i++) {
+    const l = left[i];
+    const r = right[i];
+    const bothNumeric = /^\d/.test(l) && /^\d/.test(r);
+    const cmp = bothNumeric
+      ? Number(l) - Number(r)
+      : l.localeCompare(r, undefined, { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+  }
+  return left.length - right.length;
+}
+
+/// Postgres returns rows in whatever order the heap holds them when a query has
+/// no ORDER BY, and an UPDATE physically moves the row — which is why the floor
+/// plan reshuffled every time a table's status changed. Every list below goes
+/// through here, and ties break on id so the order is stable request to request.
+export function sortByName<T extends { id: string; name: string }>(rows: T[]): T[] {
+  return [...rows].sort(
+    (a, b) => compareNatural(a.name, b.name) || a.id.localeCompare(b.id),
+  );
+}
+
 
 @Injectable()
 export class TablesService {
@@ -21,8 +58,8 @@ export class TablesService {
   // Halls
   // ---------------------------------------------------------------------
 
-  listHalls(ctx: RequestContext) {
-    return this.prisma.hall.findMany({ where: { branchId: ctx.branchId } });
+  async listHalls(ctx: RequestContext) {
+    return sortByName(await this.prisma.hall.findMany({ where: { branchId: ctx.branchId } }));
   }
 
   createHall(ctx: RequestContext, dto: CreateHallDto) {
@@ -53,6 +90,9 @@ export class TablesService {
         ...(query.waiterId ? { waiterAssignments: { some: { waiterId: query.waiterId } } } : {}),
       },
       include: {
+        // Only so a hall's tables stay contiguous when every hall is listed at
+        // once; toTableResponse drops `hall` from the payload again.
+        hall: { select: { name: true } },
         waiterAssignments: true,
         orders: {
           where: { orderStatus: 'PENDING' },
@@ -74,7 +114,14 @@ export class TablesService {
         },
       },
     });
-    return tables.map((t) => this.toTableResponse(t));
+    return tables
+      .sort(
+        (a, b) =>
+          compareNatural(a.hall.name, b.hall.name) ||
+          compareNatural(a.name, b.name) ||
+          a.id.localeCompare(b.id),
+      )
+      .map((t) => this.toTableResponse(t));
   }
 
   async createTable(ctx: RequestContext, dto: CreateTableDto) {
@@ -110,6 +157,73 @@ export class TablesService {
   async deleteTable(ctx: RequestContext, id: string) {
     await this.findOwnedTable(id, ctx.branchId);
     return this.prisma.diningTable.delete({ where: { id } });
+  }
+
+  /// Manual floor status. Waiters may only change tables they are assigned to;
+  /// BRANCH_ADMIN / CASHIER (and anyone else with tables.set_status who isn't
+  /// a WAITER) can change any table in the branch.
+  async setTableStatus(ctx: RequestContext, id: string, dto: SetTableStatusDto) {
+    await this.findOwnedTable(id, ctx.branchId);
+    await this.assertWaiterAssignedOrDeskStaff(ctx, id);
+
+    const table = await this.prisma.diningTable.update({
+      where: { id },
+      data: { status: dto.status },
+      include: {
+        waiterAssignments: true,
+        orders: {
+          where: { orderStatus: 'PENDING' },
+          select: { id: true },
+        },
+        tableCalls: {
+          where: { status: 'PENDING' },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: {
+            id: true,
+            tableId: true,
+            branchId: true,
+            status: true,
+            resolvedBy: true,
+            resolvedAt: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    this.realtime.notifyTableStatus(id, dto.status);
+    return this.toTableResponse(table);
+  }
+
+  /// Called from order create — a live order means the table is in use.
+  async markOccupied(tableId: string | null | undefined): Promise<void> {
+    if (!tableId) return;
+    await this.prisma.diningTable.update({
+      where: { id: tableId },
+      data: { status: 'OCCUPIED' satisfies TableStatusValue },
+    });
+    this.realtime.notifyTableStatus(tableId, 'OCCUPIED');
+  }
+
+  /// Called after cancel/close — update the table only when no live order remains.
+  async releaseIfNoActiveOrders(
+    tableId: string | null | undefined,
+    status: 'FREE' = 'FREE',
+  ): Promise<void> {
+    if (!tableId) return;
+    const active = await this.prisma.order.count({
+      where: {
+        tableId,
+        orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] },
+      },
+    });
+    if (active === 0) {
+      await this.prisma.diningTable.update({
+        where: { id: tableId },
+        data: { status: status satisfies TableStatusValue },
+      });
+      this.realtime.notifyTableStatus(tableId, status);
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -307,14 +421,17 @@ export class TablesService {
     ]);
 
     const tablesByHall = new Map<string, ReturnType<typeof this.toTableResponse>[]>();
-    for (const table of tables) {
+    for (const table of sortByName(tables)) {
       const response = this.toTableResponse(table);
       if (!tablesByHall.has(table.hallId)) tablesByHall.set(table.hallId, []);
       tablesByHall.get(table.hallId)!.push(response);
     }
 
     return {
-      halls: halls.map((hall) => ({ ...hall, tables: tablesByHall.get(hall.id) ?? [] })),
+      halls: sortByName(halls).map((hall) => ({
+        ...hall,
+        tables: tablesByHall.get(hall.id) ?? [],
+      })),
     };
   }
 
@@ -372,6 +489,21 @@ export class TablesService {
     });
     if (!table || table.hall.branchId !== branchId) {
       httpFail(400, `parentTableId ${id} does not belong to this branch`);
+    }
+  }
+
+  private async assertWaiterAssignedOrDeskStaff(
+    ctx: RequestContext,
+    tableId: string,
+  ): Promise<void> {
+    const role = await this.prisma.role.findUnique({ where: { id: ctx.roleId } });
+    if (role?.name !== 'WAITER') return;
+
+    const assignment = await this.prisma.waiterTableAssignment.findUnique({
+      where: { tableId_waiterId: { tableId, waiterId: ctx.userId } },
+    });
+    if (!assignment) {
+      httpFail(403, 'You are not assigned to this table');
     }
   }
 }

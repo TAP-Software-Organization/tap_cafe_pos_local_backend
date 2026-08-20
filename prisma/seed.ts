@@ -80,6 +80,19 @@ const IDS = {
   paymentClosed: '41000000-0000-4000-8000-000000000004',
 
   tableCall: '42000000-0000-4000-8000-000000000001',
+
+  promoHotDrinks20: '35000000-0000-4000-8000-000000000001',
+  promoHotDrinks20Target: '35000000-0000-4000-8000-000000000011',
+  promoOrder10: '35000000-0000-4000-8000-000000000002',
+  promoBurger5Off: '35000000-0000-4000-8000-000000000003',
+  promoBurger5OffTarget: '35000000-0000-4000-8000-000000000013',
+  promoCappuccinoFixed: '35000000-0000-4000-8000-000000000004',
+  promoCappuccinoFixedTarget: '35000000-0000-4000-8000-000000000014',
+  promoBuy2GetDessert: '35000000-0000-4000-8000-000000000005',
+  promoBuy2GetDessertBuy: '35000000-0000-4000-8000-000000000015',
+  promoBuy2GetDessertGet: '35000000-0000-4000-8000-000000000016',
+  promoHappyHourLatte: '35000000-0000-4000-8000-000000000006',
+  promoHappyHourLatteTarget: '35000000-0000-4000-8000-000000000017',
 } as const;
 
 const PERMISSIONS: { name: string; groupName: string }[] = [
@@ -94,6 +107,7 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'menu.set_active', groupName: 'menu' },
   { name: 'tables.view', groupName: 'tables' },
   { name: 'tables.manage', groupName: 'tables' },
+  { name: 'tables.set_status', groupName: 'tables' },
   { name: 'shifts.open', groupName: 'shifts' },
   { name: 'shifts.close', groupName: 'shifts' },
   { name: 'kitchen.view', groupName: 'kitchen' },
@@ -103,6 +117,7 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'promotions.manage', groupName: 'promotions' },
   { name: 'gift_cards.manage', groupName: 'gift_cards' },
   { name: 'customers.manage', groupName: 'customers' },
+  { name: 'settings.manage', groupName: 'settings' },
   { name: 'reports.view', groupName: 'reports' },
   { name: 'audit.view', groupName: 'audit' },
   { name: 'iam.manage_users', groupName: 'iam' },
@@ -119,9 +134,10 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'shifts.close',
     'menu.view',
     'menu.set_active',
+    'tables.set_status',
     'customers.manage',
   ],
-  WAITER: ['orders.create', 'orders.view', 'menu.view', 'tables.view'],
+  WAITER: ['orders.create', 'orders.view', 'menu.view', 'tables.view', 'tables.set_status'],
   KITCHEN: ['kitchen.view', 'kitchen.update_status', 'orders.view'],
 };
 
@@ -149,6 +165,63 @@ async function ensure<T>(
   const existing = await delegate.findUnique({ where: { id } });
   if (existing) return existing;
   return delegate.create({ data: { id, ...data } });
+}
+
+/// Orders below are inserted straight through Prisma, which bypasses
+/// TablesService.markOccupied / releaseIfNoActiveOrders — the pair that keeps
+/// `tables.status` in step with the orders on a table. Without this pass a
+/// freshly seeded floor plan opens showing Table 1 as free while an OPEN order
+/// sits on it. Same rule as the service: anything not CLOSED/CANCELLED counts
+/// as live. A manual RESERVED/DIRTY is left alone — only a stale OCCUPIED is
+/// cleared — so re-running the seed does not wipe floor state set by hand.
+async function syncTableStatuses(branchId: string) {
+  const tables = await prisma.diningTable.findMany({
+    where: { hall: { branchId } },
+    select: { id: true, status: true },
+  });
+
+  for (const table of tables) {
+    const liveOrders = await prisma.order.count({
+      where: {
+        tableId: table.id,
+        orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
+      },
+    });
+
+    const next =
+      liveOrders > 0 ? 'OCCUPIED' : table.status === 'OCCUPIED' ? 'FREE' : table.status;
+
+    if (next !== table.status) {
+      await prisma.diningTable.update({ where: { id: table.id }, data: { status: next } });
+    }
+  }
+}
+
+/// Orders below are inserted with explicit numbers, which leaves
+/// `shifts.last_order_number` behind — the counter the app allocates from. On a
+/// fresh database the migration seeds that counter from an empty orders table,
+/// so without this the first order created through the API asks for number 1,
+/// collides with the seeded one on the (shift_id, order_number) unique index,
+/// and the request 500s.
+async function syncShiftOrderCounters(branchId: string) {
+  const shifts = await prisma.shift.findMany({
+    where: { branchId },
+    select: { id: true, lastOrderNumber: true },
+  });
+
+  for (const shift of shifts) {
+    const highest = await prisma.order.aggregate({
+      where: { shiftId: shift.id },
+      _max: { orderNumber: true },
+    });
+    const used = highest._max.orderNumber ?? 0;
+    if (used > shift.lastOrderNumber) {
+      await prisma.shift.update({
+        where: { id: shift.id },
+        data: { lastOrderNumber: used },
+      });
+    }
+  }
 }
 
 async function ensureDishCategory(dishId: string, categoryId: string) {
@@ -754,6 +827,129 @@ async function main() {
     capturedAt: new Date(),
   });
 
+  // -------------------------------------------------------------------
+  // Promotions — one example of each engine type for local UI / order tests
+  // -------------------------------------------------------------------
+
+  // 20% off everything in Hot Drinks
+  await ensure(prisma.promotion, IDS.promoHotDrinks20, {
+    branchId: branch.id,
+    nameEn: 'Hot Drinks -20%',
+    nameRu: 'Горячие напитки -20%',
+    nameTm: 'Yssy içgiler -20%',
+    type: 'PERCENT_OFF',
+    scope: 'ITEMS',
+    percent: 20,
+    priority: 20,
+    isActive: true,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoHotDrinks20Target, {
+    promotionId: IDS.promoHotDrinks20,
+    role: 'APPLIES',
+    categoryId: IDS.catHotDrinks,
+  });
+
+  // 10% off the whole order when subtotal ≥ 50
+  await ensure(prisma.promotion, IDS.promoOrder10, {
+    branchId: branch.id,
+    nameEn: 'Order -10% (min 50)',
+    nameRu: 'Заказ -10% (от 50)',
+    nameTm: 'Sargyt -10% (50+)',
+    type: 'PERCENT_OFF',
+    scope: 'ORDER',
+    percent: 10,
+    minOrderAmount: 50,
+    priority: 5,
+    isActive: true,
+  });
+
+  // 5.00 off Cheeseburger
+  await ensure(prisma.promotion, IDS.promoBurger5Off, {
+    branchId: branch.id,
+    nameEn: 'Burger -5',
+    nameRu: 'Бургер -5',
+    nameTm: 'Burger -5',
+    type: 'FIXED_OFF',
+    scope: 'ITEMS',
+    amount: 5,
+    priority: 15,
+    isActive: true,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoBurger5OffTarget, {
+    promotionId: IDS.promoBurger5Off,
+    role: 'APPLIES',
+    dishId: IDS.dishCheeseburger,
+  });
+
+  // Cappuccino at a fixed promotional price
+  await ensure(prisma.promotion, IDS.promoCappuccinoFixed, {
+    branchId: branch.id,
+    nameEn: 'Cappuccino for 12',
+    nameRu: 'Капучино за 12',
+    nameTm: 'Kapuçeino 12',
+    type: 'FIXED_PRICE',
+    scope: 'ITEMS',
+    amount: 12,
+    priority: 25,
+    isActive: true,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoCappuccinoFixedTarget, {
+    promotionId: IDS.promoCappuccinoFixed,
+    role: 'APPLIES',
+    dishId: IDS.dishCappuccino,
+  });
+
+  // Buy 2 hot drinks → get Chocolate Cake free
+  await ensure(prisma.promotion, IDS.promoBuy2GetDessert, {
+    branchId: branch.id,
+    nameEn: 'Buy 2 drinks, cake free',
+    nameRu: '2 напитка — торт бесплатно',
+    nameTm: '2 içgi — tort mugt',
+    type: 'BUY_X_GET_Y',
+    scope: 'ITEMS',
+    maxRewardSets: 1,
+    priority: 30,
+    isActive: true,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoBuy2GetDessertBuy, {
+    promotionId: IDS.promoBuy2GetDessert,
+    role: 'BUY',
+    categoryId: IDS.catHotDrinks,
+    quantity: 2,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoBuy2GetDessertGet, {
+    promotionId: IDS.promoBuy2GetDessert,
+    role: 'GET',
+    dishId: IDS.dishChocolateCake,
+    quantity: 1,
+    discountPercent: 100,
+  });
+
+  // Happy hour: Latte -15% weekdays 15:00–18:00
+  await ensure(prisma.promotion, IDS.promoHappyHourLatte, {
+    branchId: branch.id,
+    nameEn: 'Happy Hour Latte -15%',
+    nameRu: 'Happy Hour Латте -15%',
+    nameTm: 'Happy Hour Latte -15%',
+    type: 'PERCENT_OFF',
+    scope: 'ITEMS',
+    percent: 15,
+    daysOfWeek: [1, 2, 3, 4, 5],
+    timeFromMinutes: 15 * 60,
+    timeToMinutes: 18 * 60,
+    priority: 40,
+    isExclusive: true,
+    isActive: true,
+  });
+  await ensure(prisma.promotionTarget, IDS.promoHappyHourLatteTarget, {
+    promotionId: IDS.promoHappyHourLatte,
+    role: 'APPLIES',
+    dishId: IDS.dishLatte,
+  });
+
+  await syncTableStatuses(branch.id);
+  await syncShiftOrderCounters(branch.id);
+
   // eslint-disable-next-line no-console
   console.log('Seeded:', {
     tenant: tenant.name,
@@ -776,6 +972,15 @@ async function main() {
     images: 13,
     shift: 'OPEN',
     orders: { open: 1, pending: 1, closed: 1 },
+    nextOrderNumber:
+      (await prisma.shift.findFirst({
+        where: { branchId: branch.id, status: 'OPEN' },
+        select: { lastOrderNumber: true },
+      }))!.lastOrderNumber + 1,
+    tableStatuses: await prisma.diningTable
+      .groupBy({ by: ['status'], _count: true })
+      .then((rows) => Object.fromEntries(rows.map((r) => [r.status, r._count]))),
+    promotions: 6,
   });
 }
 

@@ -51,14 +51,12 @@ enum OrderType {
 
 enum OrderStatus {
   PENDING
-  DRAFT
   OPEN
   SENT_TO_KITCHEN
   COOKING
   READY
   OUT_FOR_DELIVERY
   DELIVERED
-  PAID
   CLOSED
   CANCELLED
 }
@@ -116,6 +114,12 @@ enum TableCallStatus {
   RESOLVED
 }
 
+enum TableStatus {
+  FREE
+  OCCUPIED
+  RESERVED
+}
+
 // ---------------------------------------------------------------------------
 // IAM
 // ---------------------------------------------------------------------------
@@ -159,6 +163,10 @@ model Branch {
   maxOrderDiscountPercent Int      @default(100) @map("max_order_discount_percent")
   currency                String   @default("TMT") @db.VarChar(5)
   timezone                String   @default("Asia/Ashgabat") @db.VarChar(50)
+  /// Where receipts print. Kitchen tickets go to a station's own printer;
+  /// the bill belongs at the counter.
+  receiptPrinterIp        String?  @map("receipt_printer_ip") @db.VarChar(45)
+  receiptPrinterPort      Int      @default(9100) @map("receipt_printer_port")
   createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -329,11 +337,15 @@ model Hall {
 }
 
 model DiningTable {
-  id            String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  hallId        String  @map("hall_id") @db.Uuid
-  name          String  @db.VarChar(50)
-  parentTableId String? @map("parent_table_id") @db.Uuid
-  maxPeople     Int     @default(4) @map("max_people")
+  id            String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  hallId        String      @map("hall_id") @db.Uuid
+  name          String      @db.VarChar(50)
+  parentTableId String?     @map("parent_table_id") @db.Uuid
+  maxPeople     Int         @default(4) @map("max_people")
+  /// Floor status — FREE by default. Auto-set to OCCUPIED when an order is
+  /// created for the table; auto-cleared to FREE when the last active order
+  /// closes/cancels. Waiters can override manually (RESERVED).
+  status        TableStatus @default(FREE)
 
   hall              Hall                    @relation(fields: [hallId], references: [id], onDelete: Cascade)
   parentTable       DiningTable?            @relation("TableParent", fields: [parentTableId], references: [id], onDelete: SetNull)
@@ -594,16 +606,20 @@ model KitchenStation {
 // ---------------------------------------------------------------------------
 
 model Shift {
-  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId    String      @map("branch_id") @db.Uuid
-  openedBy    String      @map("opened_by") @db.Uuid
-  closedBy    String?     @map("closed_by") @db.Uuid
-  openedAt    DateTime    @default(now()) @map("opened_at") @db.Timestamptz(6)
-  closedAt    DateTime?   @map("closed_at") @db.Timestamptz(6)
-  openingCash Decimal     @map("opening_cash") @db.Decimal(10, 2)
-  closingCash Decimal?    @map("closing_cash") @db.Decimal(10, 2)
-  status      ShiftStatus @default(OPEN)
-  notes       String?     @db.Text
+  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId        String      @map("branch_id") @db.Uuid
+  openedBy        String      @map("opened_by") @db.Uuid
+  closedBy        String?     @map("closed_by") @db.Uuid
+  openedAt        DateTime    @default(now()) @map("opened_at") @db.Timestamptz(6)
+  closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
+  openingCash     Decimal     @map("opening_cash") @db.Decimal(10, 2)
+  closingCash     Decimal?    @map("closing_cash") @db.Decimal(10, 2)
+  status          ShiftStatus @default(OPEN)
+  notes           String?     @db.Text
+  /// Last order number handed out in this shift. Incremented in the same
+  /// transaction that creates the order, so concurrent creates serialise on
+  /// this row instead of both reading the same count.
+  lastOrderNumber Int         @default(0) @map("last_order_number")
 
   branch        Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
   openedByUser  User           @relation("ShiftOpenedBy", fields: [openedBy], references: [id], onDelete: Restrict)
@@ -622,7 +638,7 @@ model Order {
   tableId         String?     @map("table_id") @db.Uuid
   orderNumber     Int         @map("order_number")
   orderType       OrderType   @map("order_type")
-  orderStatus     OrderStatus @default(DRAFT) @map("order_status")
+  orderStatus     OrderStatus @default(OPEN) @map("order_status")
   guestsCount     Int?        @map("guests_count")
   customerName    String?     @map("customer_name") @db.VarChar(50)
   customerPhone   String?     @map("customer_phone") @db.VarChar(20)
@@ -635,14 +651,18 @@ model Order {
   note            String?     @db.Text
   cancelledReason String?     @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
-  /// customer isn't a User. servedBy is set to the accepting waiter's id
-  /// once such an order moves PENDING -> OPEN.
+  /// customer isn't a User. servedBy is the waiter handling the order: the
+  /// creating waiter for staff-made orders, or the accepting waiter once a
+  /// tablet order moves PENDING -> OPEN.
   createdBy       String?     @map("created_by") @db.Uuid
   servedBy        String?     @map("served_by") @db.Uuid
   cancelledBy     String?     @map("cancelled_by") @db.Uuid
   createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
   sentAt          DateTime?   @map("sent_at") @db.Timestamptz(6)
   readyAt         DateTime?   @map("ready_at") @db.Timestamptz(6)
+  /// When the guest asked for the bill. Set by POST /orders/:id/bill, which
+  /// also prints the receipt. Null means nobody has asked yet.
+  billRequestedAt DateTime?   @map("bill_requested_at") @db.Timestamptz(6)
   paidAt          DateTime?   @map("paid_at") @db.Timestamptz(6)
   closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
   cancelledAt     DateTime?   @map("cancelled_at") @db.Timestamptz(6)
@@ -659,6 +679,9 @@ model Order {
   payments        OrderPayment[]
   orderPromotions OrderPromotion[]
 
+  /// Order numbers restart each shift and must not repeat inside one — the
+  /// kitchen and the receipt call an order by this number.
+  @@unique([shiftId, orderNumber], map: "orders_shift_order_number")
   @@map("orders")
 }
 
@@ -677,7 +700,20 @@ model OrderItem {
   totalPrice       Decimal           @map("total_price") @db.Decimal(10, 2)
   note             String?           @db.VarChar(250)
   kitchenStatus    KitchenItemStatus @default(PENDING) @map("kitchen_status")
+  /// Whether the waiter has delivered this line to the guest — separate from
+  /// the kitchen cook status. Lets the floor see what's out and what's still
+  /// pending delivery.
+  served           Boolean           @default(false)
+  servedAt         DateTime?         @map("served_at") @db.Timestamptz(6)
   sortOrder        Int               @default(0) @map("sort_order")
+  /// Stamped when the order was accepted, on everything it held at that
+  /// moment. Waiters may not change or remove a stamped item — it is what the
+  /// guest asked for. NULL = added after acceptance, still editable.
+  lockedAt         DateTime?         @map("locked_at") @db.Timestamptz(6)
+  /// When this item was put on a kitchen ticket. NULL = not printed yet, which
+  /// is what the auto-printer picks up — so a follow-up order prints only the
+  /// dishes the kitchen has not seen.
+  printedAt        DateTime?         @map("printed_at") @db.Timestamptz(6)
   createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
 
   order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)

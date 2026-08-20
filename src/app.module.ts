@@ -10,6 +10,7 @@ import { AuthModule } from './modules/auth/auth.module';
 import { IamModule } from './modules/iam/iam.module';
 import { MenuModule } from './modules/menu/menu.module';
 import { TablesModule } from './modules/tables/tables.module';
+import { SettingsModule } from './modules/settings/settings.module';
 import { ShiftsModule } from './modules/shifts/shifts.module';
 import { OrdersModule } from './modules/orders/orders.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
@@ -27,6 +28,7 @@ import { PromotionsModule } from './modules/promotions/promotions.module';
     IamModule,
     MenuModule,
     TablesModule,
+    SettingsModule,
     ShiftsModule,
     OrdersModule,
     KitchenModule,

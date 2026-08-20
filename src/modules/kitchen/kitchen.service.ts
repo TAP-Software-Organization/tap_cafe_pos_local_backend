@@ -22,6 +22,18 @@ type OrderWithItems = {
   }[];
 };
 
+/// What printTicketsFor needs off an order item — narrower than the Prisma
+/// row so callers can pass a trimmed query.
+export interface TicketItem {
+  id: string;
+  kitchenStationId: string | null;
+  nameSnapshot: string;
+  quantity: number;
+  note: string | null;
+  extras: { nameSnapshot: string }[];
+  comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
+}
+
 @Injectable()
 export class KitchenService {
   private readonly logger = new Logger(KitchenService.name);
@@ -129,6 +141,82 @@ export class KitchenService {
   // SENT_TO_KITCHEN. Non-blocking: a printer being offline never stops the
   // order transition, it just gets logged.
   // ---------------------------------------------------------------------
+
+  /// Print the given items, grouped by the station each is routed to, and
+  /// return the ids that actually made it out. The caller stamps those as
+  /// printed; whatever is missing gets retried.
+  ///
+  /// Two cases count as "nothing to print" rather than a failure, or the order
+  /// would sit in a retry loop forever: an item routed to no station at all
+  /// (a drink the kitchen never sees), and a station with no printer
+  /// configured. Both are logged.
+  async printTicketsFor(
+    order: { id: string; orderNumber: number; tableId: string | null },
+    items: TicketItem[],
+  ): Promise<string[]> {
+    if (items.length === 0) return [];
+
+    const unrouted = items.filter((i) => !i.kitchenStationId);
+    const routed = items.filter((i) => i.kitchenStationId);
+    if (unrouted.length > 0) {
+      this.logger.log(
+        `Order #${order.orderNumber}: ${unrouted.length} item(s) route to no station — nothing to print`,
+      );
+    }
+    const printedIds = unrouted.map((i) => i.id);
+    if (routed.length === 0) return printedIds;
+
+    const stationIds = [...new Set(routed.map((i) => i.kitchenStationId!))];
+    const stations = await this.prisma.kitchenStation.findMany({
+      where: { id: { in: stationIds } },
+    });
+    const table = order.tableId
+      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      : null;
+
+    for (const station of stations) {
+      const stationItems = routed.filter((i) => i.kitchenStationId === station.id);
+
+      if (!station.printerIp) {
+        this.logger.warn(
+          `Station "${station.name}" has no printerIp — ${stationItems.length} item(s) not printed`,
+        );
+        printedIds.push(...stationItems.map((i) => i.id));
+        continue;
+      }
+
+      const ticket = buildTicket({
+        stationName: station.name,
+        orderNumber: order.orderNumber,
+        tableLabel: table?.name,
+        items: stationItems.map((i) => ({
+          name: i.nameSnapshot,
+          quantity: i.quantity,
+          note: i.note,
+          details: [
+            ...i.extras.map((e) => `+ ${e.nameSnapshot}`),
+            ...i.comboSlots.flatMap((s) =>
+              s.options.map((o) => `${s.nameSnapshot}: ${o.nameSnapshot}`),
+            ),
+          ],
+        })),
+      });
+
+      const result = await sendTicket(station.printerIp, station.printerPort, ticket);
+      if (result.success) {
+        this.logger.log(
+          `Printed ${stationItems.length} item(s) of order #${order.orderNumber} to "${station.name}"`,
+        );
+        printedIds.push(...stationItems.map((i) => i.id));
+      } else {
+        this.logger.warn(
+          `Order #${order.orderNumber} to "${station.name}" failed: ${result.error}`,
+        );
+      }
+    }
+
+    return printedIds;
+  }
 
   async printOrderTickets(order: OrderWithItems): Promise<void> {
     const stationIds = [...new Set(order.items.map((i) => i.kitchenStationId).filter(Boolean))] as string[];
