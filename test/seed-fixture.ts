@@ -15,6 +15,10 @@ export interface TestWorld {
   assignedTableId: string;
   otherTableId: string;
   dishId: string;
+  extraId: string;
+  altDishId: string;
+  comboId: string;
+  comboSlotId: string;
   stationId: string;
 }
 
@@ -101,6 +105,53 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
   });
   await prisma.dishCategory.create({ data: { dishId: dish.id, categoryId: category.id } });
 
+  // One extra offered on the dish, so specs can change a line's composition.
+  const extra = await prisma.extra.create({
+    data: {
+      branchId: branch.id,
+      nameEn: 'Oat milk',
+      nameRu: 'Овсяное молоко',
+      nameTm: 'Süýt',
+      priceDelta: 3,
+    },
+  });
+  await prisma.dishExtra.create({ data: { dishId: dish.id, extraId: extra.id } });
+
+  // A second dish, so a combo slot has something to switch between.
+  const altDish = await prisma.dish.create({
+    data: {
+      branchId: branch.id,
+      nameEn: 'Espresso',
+      nameRu: 'Эспрессо',
+      nameTm: 'Espresso',
+      price: 8,
+      kitchenStationId: station.id,
+    },
+  });
+  await prisma.dishCategory.create({
+    data: { dishId: altDish.id, categoryId: category.id },
+  });
+
+  // One combo with one single-pick slot offering both dishes.
+  const combo = await prisma.combo.create({
+    data: {
+      branchId: branch.id,
+      nameEn: 'Morning set',
+      nameRu: 'Утренний сет',
+      nameTm: 'Ertirlik toplumy',
+      basePrice: 12,
+    },
+  });
+  const comboSlot = await prisma.comboSlot.create({
+    data: { comboId: combo.id, nameEn: 'Drink', quantity: 1 },
+  });
+  await prisma.comboSlotOption.createMany({
+    data: [
+      { comboSlotId: comboSlot.id, dishId: dish.id, isDefault: true },
+      { comboSlotId: comboSlot.id, dishId: altDish.id, priceDelta: 2 },
+    ],
+  });
+
   const shift = await prisma.shift.create({
     data: { branchId: branch.id, openedBy: cashier.id, openingCash: 0, status: 'OPEN' },
   });
@@ -125,6 +176,10 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     assignedTableId: assigned.id,
     otherTableId: other.id,
     dishId: dish.id,
+    extraId: extra.id,
+    altDishId: altDish.id,
+    comboId: combo.id,
+    comboSlotId: comboSlot.id,
     stationId: station.id,
   };
 }

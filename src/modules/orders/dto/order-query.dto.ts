@@ -1,6 +1,16 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsIn, IsISO8601, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import {
+  IsIn,
+  IsISO8601,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 const ORDER_STATUSES = [
   // PENDING was missing, so the one status worth filtering on server-side —
@@ -34,6 +44,14 @@ export class OrderQueryDto {
   @IsString()
   @MaxLength(80)
   search?: string;
+
+  @ApiPropertyOptional({
+    description: 'Only orders on this table. The console lists a table\'s bills, ' +
+      'and matching on the table name instead would make "Table 1" catch "Table 11".',
+  })
+  @IsOptional()
+  @IsUUID()
+  tableId?: string;
 
   @ApiPropertyOptional({ description: 'Orders created at or after this instant' })
   @IsOptional()

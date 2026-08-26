@@ -20,6 +20,7 @@ import { CreateOrderDto } from './dto/create-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
+import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { OrderQueryDto } from './dto/order-query.dto';
@@ -127,6 +128,48 @@ export class OrdersController {
     return this.ordersService.removeItem(ctx, id, itemId);
   }
 
+  @Post(':id/items/:itemId/cancel-request')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Waiter: the guest refused this line — asks a cashier to take it off',
+    description:
+      'Prints a stop ticket to the line\'s station immediately. The line stays on ' +
+      'the bill until a cashier settles it with POST .../cancel.',
+  })
+  requestItemCancel(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: RequestItemCancelDto,
+  ) {
+    return this.ordersService.requestItemCancel(ctx, id, itemId, dto);
+  }
+
+  @Delete(':id/items/:itemId/cancel-request')
+  @RequirePermission('orders.cancel')
+  @ApiOperation({ summary: 'Cashier: turn down a refusal — the dish stands and is billed' })
+  rejectItemCancel(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+  ) {
+    return this.ordersService.rejectItemCancel(ctx, id, itemId);
+  }
+
+  @Post(':id/items/:itemId/cancel')
+  @RequirePermission('orders.cancel')
+  @ApiOperation({
+    summary: 'Cashier: take a refused line off the order and decide who pays',
+  })
+  settleItemCancel(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Param('itemId') itemId: string,
+    @Body() dto: SettleItemCancelDto,
+  ) {
+    return this.ordersService.settleItemCancel(ctx, id, itemId, dto);
+  }
+
   @Patch(':id/items/:itemId/served')
   @RequirePermission('orders.create')
   @ApiOperation({ summary: 'Mark an order line served to the guest (or undo it)' })
@@ -162,6 +205,16 @@ export class OrdersController {
   @ApiOperation({ summary: 'Claim a PENDING order submitted from the table tablet — moves it to OPEN' })
   acceptOrder(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.ordersService.acceptOrder(ctx, id);
+  }
+
+  @Post(':id/accept-items')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary:
+      'Accept the items a guest added to an already-accepted order — sends them to the kitchen',
+  })
+  acceptPendingItems(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.ordersService.acceptPendingItems(ctx, id);
   }
 
   @Post(':id/bill')

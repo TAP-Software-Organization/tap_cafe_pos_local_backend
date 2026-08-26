@@ -134,6 +134,9 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'shifts.close',
     'menu.view',
     'menu.set_active',
+    // The orders tab opens on the floor grid, so a cashier has to be able to
+    // see the tables before they can see any bills. Waiters already had this.
+    'tables.view',
     'tables.set_status',
     'customers.manage',
   ],

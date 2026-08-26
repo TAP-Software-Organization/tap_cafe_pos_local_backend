@@ -6,6 +6,7 @@ import {
   IsArray,
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
@@ -29,9 +30,9 @@ export class CreateOrderDto {
   @Type(() => AddItemDto)
   items!: AddItemDto[];
 
-  @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY'] })
-  @IsIn(['DINE_IN', 'TAKEAWAY'])
-  orderType!: 'DINE_IN' | 'TAKEAWAY';
+  @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY'] })
+  @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])
+  orderType!: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
 
   @ApiPropertyOptional({ description: 'Required for DINE_IN' })
   @IsOptional()
@@ -56,6 +57,19 @@ export class CreateOrderDto {
   @IsString()
   @MaxLength(20)
   customerPhone?: string;
+
+  @ApiPropertyOptional({ description: 'Required for DELIVERY', maxLength: 255 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  deliveryAddress?: string;
+
+  @ApiPropertyOptional({ description: 'Charged on top of the items, DELIVERY only' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(10000)
+  deliveryFee?: number;
 
   @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()

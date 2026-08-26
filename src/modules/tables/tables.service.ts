@@ -10,6 +10,8 @@ import { UpdateTableDto } from './dto/update-table.dto';
 import { TableQueryDto } from './dto/table-query.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
 import { SetTableStatusDto, TableStatusValue } from './dto/set-table-status.dto';
+import { ZERO } from '../../common/utils/money';
+import { Prisma } from '@prisma/client';
 
 const ACTIVE_ORDER_STATUSES_EXCLUDED = ['CLOSED', 'CANCELLED'] as const;
 
@@ -46,6 +48,14 @@ export function sortByName<T extends { id: string; name: string }>(rows: T[]): T
   );
 }
 
+
+/// Every order a table still owes something on. Counting only PENDING told
+/// the floor which tables needed a waiter but not which ones had a live bill,
+/// which is what a cashier picking a table needs to see.
+const LIVE_ORDERS_FOR_TABLE = {
+  where: { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
+  select: { id: true, orderStatus: true, total: true },
+} satisfies Prisma.DiningTable$ordersArgs;
 
 @Injectable()
 export class TablesService {
@@ -94,10 +104,7 @@ export class TablesService {
         // once; toTableResponse drops `hall` from the payload again.
         hall: { select: { name: true } },
         waiterAssignments: true,
-        orders: {
-          where: { orderStatus: 'PENDING' },
-          select: { id: true },
-        },
+        orders: LIVE_ORDERS_FOR_TABLE,
         tableCalls: {
           where: { status: 'PENDING' },
           orderBy: { createdAt: 'desc' },
@@ -171,10 +178,7 @@ export class TablesService {
       data: { status: dto.status },
       include: {
         waiterAssignments: true,
-        orders: {
-          where: { orderStatus: 'PENDING' },
-          select: { id: true },
-        },
+        orders: LIVE_ORDERS_FOR_TABLE,
         tableCalls: {
           where: { status: 'PENDING' },
           orderBy: { createdAt: 'desc' },
@@ -398,10 +402,7 @@ export class TablesService {
         where: { hall: { branchId: ctx.branchId, isActive: true } },
         include: {
           waiterAssignments: true,
-          orders: {
-            where: { orderStatus: 'PENDING' },
-            select: { id: true },
-          },
+          orders: LIVE_ORDERS_FOR_TABLE,
           tableCalls: {
             where: { status: 'PENDING' },
             orderBy: { createdAt: 'desc' },
@@ -442,7 +443,7 @@ export class TablesService {
   private toTableResponse(
     table: {
       waiterAssignments: { waiterId: string }[];
-      orders?: { id: string }[];
+      orders?: { id: string; orderStatus: string; total: unknown }[];
       tableCalls?: {
         id: string;
         tableId: string;
@@ -455,10 +456,16 @@ export class TablesService {
     } & Record<string, unknown>,
   ) {
     const { waiterAssignments, orders, tableCalls, hall, ...rest } = table as any;
+    const live = (orders ?? []) as { orderStatus: string; total: unknown }[];
     return {
       ...rest,
       assignedWaiterIds: waiterAssignments.map((a: any) => a.waiterId),
-      pendingOrdersCount: orders?.length ?? 0,
+      // Unchanged meaning: how many orders are still waiting to be accepted.
+      pendingOrdersCount: live.filter((o) => o.orderStatus === 'PENDING').length,
+      openOrdersCount: live.length,
+      dueTotal: live
+        .reduce((sum, o) => sum.add(o.total as never), ZERO)
+        .toFixed(2),
       activeTableCall: tableCalls?.[0] ?? null,
     };
   }

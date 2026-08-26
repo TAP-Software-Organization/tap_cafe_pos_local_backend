@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
+import { isBillable, orderItemStatus } from './order-item-status';
 import {
   computeAppliedPromotions,
   EnginePromotion,
@@ -18,6 +19,7 @@ import { CreateOrderDto } from './dto/create-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
+import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
@@ -65,6 +67,32 @@ const ORDER_INCLUDE = {
   // making every client load and join the table list itself.
   table: { select: { id: true, name: true } },
 } satisfies Prisma.OrderInclude;
+
+/// Attaches the derived per-line status and whether the line is still billed.
+///
+/// Both are computed from columns the client already receives, but working
+/// them out is a precedence question with a right answer — leaving it to three
+/// separate apps is how they come to disagree.
+function withItemStatus<T extends { items: OrderItemRow[] }>(order: T): T {
+  return {
+    ...order,
+    items: order.items.map((item) => ({
+      ...item,
+      status: orderItemStatus(item),
+      billed: isBillable(item),
+    })),
+  };
+}
+
+type OrderItemRow = {
+  lockedAt: Date | null;
+  printedAt: Date | null;
+  kitchenStatus: string;
+  served: boolean;
+  cancelRequestedAt: Date | null;
+  cancelledAt: Date | null;
+  chargeGuest: boolean;
+};
 
 /// True when a P2002 came from the named unique constraint. Both order-create
 /// paths treat a P2002 as "another request won the table's single active-order
@@ -118,6 +146,7 @@ export class OrdersService {
       branchId: ctx.branchId,
       ...waiterScope,
       ...(query.status ? { orderStatus: query.status } : {}),
+      ...(query.tableId ? { tableId: query.tableId } : {}),
       ...(Object.keys(createdAt).length > 0 ? { createdAt } : {}),
       ...(search
         ? {
@@ -156,7 +185,13 @@ export class OrdersService {
       take: limit,
     });
 
-    return { items, total, page: safePage, limit, totalPages };
+    return {
+      items: items.map(withItemStatus),
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+    };
   }
 
   /// A waiter sees their own section, not the whole branch: the tables they
@@ -280,6 +315,10 @@ export class OrdersService {
       httpFail(400, 'No open shift — open a shift before creating orders');
     }
 
+    if (dto.orderType === 'DELIVERY' && !dto.deliveryAddress?.trim()) {
+      httpFail(400, 'deliveryAddress is required for a DELIVERY order');
+    }
+
     if (dto.orderType === 'DINE_IN') {
       if (!dto.tableId) {
         httpFail(400, 'tableId is required for a DINE_IN order');
@@ -323,6 +362,11 @@ export class OrdersService {
             guestsCount: dto.guestsCount,
             customerName: dto.customerName,
             customerPhone: dto.customerPhone,
+            // Only carried on a delivery; a dine-in order with an address
+            // would just be confusing on the ticket.
+            deliveryAddress:
+              dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
+            deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
             note: dto.note,
             createdBy: ctx.userId,
             servedBy: ctx.userId,
@@ -330,12 +374,14 @@ export class OrdersService {
           include: ORDER_INCLUDE,
         });
       });
+      // An order staff opened is theirs already — it lands OPEN, not PENDING.
+      const acceptedAt = this.staffAcceptanceStamp(created);
       for (const item of dto.items) {
         const quantity = item.quantity ?? 1;
         if (item.itemType === 'DISH') {
-          await this.addDishItem(ctx.branchId, created.id, item, quantity);
+          await this.addDishItem(ctx.branchId, created.id, item, quantity, acceptedAt);
         } else {
-          await this.addComboItem(ctx.branchId, created.id, item, quantity);
+          await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt);
         }
       }
       await this.recomputeTotals(created.id);
@@ -374,11 +420,15 @@ export class OrdersService {
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
     await this.assertCanEditOrder(ctx, order);
 
+    // Staff put it on the ticket themselves, so there is nobody left to
+    // confirm it — unless the order has not been accepted at all yet, in
+    // which case acceptOrder stamps the whole thing at once.
+    const acceptedAt = this.staffAcceptanceStamp(order);
     const quantity = dto.quantity ?? 1;
     if (dto.itemType === 'DISH') {
-      await this.addDishItem(ctx.branchId, order.id, dto, quantity);
+      await this.addDishItem(ctx.branchId, order.id, dto, quantity, acceptedAt);
     } else {
-      await this.addComboItem(ctx.branchId, order.id, dto, quantity);
+      await this.addComboItem(ctx.branchId, order.id, dto, quantity, acceptedAt);
     }
 
     await this.recomputeTotals(order.id);
@@ -396,12 +446,13 @@ export class OrdersService {
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
     await this.assertCanEditOrder(ctx, order);
 
+    const acceptedAt = this.staffAcceptanceStamp(order);
     for (const item of dto.items) {
       const quantity = item.quantity ?? 1;
       if (item.itemType === 'DISH') {
-        await this.addDishItem(ctx.branchId, order.id, item, quantity);
+        await this.addDishItem(ctx.branchId, order.id, item, quantity, acceptedAt);
       } else {
-        await this.addComboItem(ctx.branchId, order.id, item, quantity);
+        await this.addComboItem(ctx.branchId, order.id, item, quantity, acceptedAt);
       }
     }
 
@@ -414,12 +465,27 @@ export class OrdersService {
 
   async updateItem(ctx: RequestContext, orderId: string, itemId: string, dto: UpdateItemDto) {
     const order = await this.findOwned(orderId, ctx.branchId);
-    this.requireStatus(order, EDITABLE_STATUSES, 'Order is not open for editing');
+    // A guest changes their mind after the ticket has printed more often than
+    // before it. assertMayEditItems below still keeps a waiter out once the
+    // order is accepted — past that point a change goes through a cashier.
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for changes');
     await this.assertCanEditOrder(ctx, order);
 
     const item = order.items.find((i) => i.id === itemId);
     if (!item) throw new NotFoundException('Order item not found');
     await this.assertMayEditItems(ctx, order);
+    if (item.cancelledAt) httpFail(400, 'This line was cancelled — it cannot be changed');
+
+    // Once the kitchen has the line, the only quantity change that makes
+    // sense is downwards. Asking for more is a new ticket, not a rewritten
+    // one: a cook holding paper for two and handed paper for three has no way
+    // to know one is already made.
+    if (item.printedAt && dto.quantity !== undefined && dto.quantity > item.quantity) {
+      httpFail(
+        400,
+        'The kitchen already has this line — add a separate line for the extra portions',
+      );
+    }
 
     if (dto.extraIds !== undefined && item.itemType !== 'DISH') {
       httpFail(400, 'extraIds can only be set on DISH items');
@@ -509,6 +575,23 @@ export class OrdersService {
 
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
+
+    // The kitchen is holding paper that no longer matches. Send an amendment
+    // rather than clearing printedAt — that would make the auto-printer treat
+    // the line as brand new and print the whole thing again.
+    if (item.printedAt) {
+      const after = updated.items.find((i) => i.id === itemId);
+      if (after) {
+        await this.kitchen.printAmendTicket(order, item, {
+          quantity: after.quantity,
+          nameSnapshot: after.nameSnapshot,
+          note: after.note,
+          extras: after.extras,
+          comboSlots: after.comboSlots,
+        });
+      }
+    }
+
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -525,6 +608,126 @@ export class OrdersService {
     await this.prisma.orderItem.delete({ where: { id: itemId } });
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// A waiter asks for a line to come off, because the guest refused it.
+  ///
+  /// The kitchen is told straight away — stopping a cook is an operations
+  /// question — but the money does not move until a cashier settles it in
+  /// [settleItemCancel]. Until then the line is still on the bill.
+  async requestItemCancel(
+    ctx: RequestContext,
+    orderId: string,
+    itemId: string,
+    dto: RequestItemCancelDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(
+      order,
+      APPENDABLE_STATUSES,
+      'Order is closed — nothing left to cancel',
+    );
+    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    const item = order.items.find((i) => i.id === itemId);
+    if (!item) throw new NotFoundException('Order item not found');
+    if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
+    if (item.cancelRequestedAt) {
+      httpFail(400, 'This line is already waiting for a cashier');
+    }
+
+    await this.prisma.orderItem.update({
+      where: { id: itemId },
+      data: {
+        cancelRequestedAt: new Date(),
+        cancelRequestedBy: ctx.userId,
+        cancelReason: dto.reason,
+        cancelNote: dto.note,
+      },
+    });
+
+    // Only worth a ticket if the kitchen ever saw it.
+    if (item.printedAt) {
+      await this.kitchen.printCancelTicket(order, item, dto.reason, dto.note);
+    }
+
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// A cashier settles a refusal: the line comes off the order, and they say
+  /// whether the guest still pays for it.
+  async settleItemCancel(
+    ctx: RequestContext,
+    orderId: string,
+    itemId: string,
+    dto: SettleItemCancelDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(
+      order,
+      APPENDABLE_STATUSES,
+      'Order is closed — nothing left to cancel',
+    );
+
+    const item = order.items.find((i) => i.id === itemId);
+    if (!item) throw new NotFoundException('Order item not found');
+    if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
+
+    await this.prisma.orderItem.update({
+      where: { id: itemId },
+      data: {
+        cancelledAt: new Date(),
+        cancelledBy: ctx.userId,
+        chargeGuest: dto.chargeGuest,
+        cancelReason: dto.reason ?? item.cancelReason ?? 'OTHER',
+        cancelNote: dto.note ?? item.cancelNote,
+      },
+    });
+
+    // A cashier can take a line off without a waiter having asked; the
+    // kitchen still needs telling.
+    if (item.printedAt && !item.cancelRequestedAt) {
+      await this.kitchen.printCancelTicket(
+        order,
+        item,
+        dto.reason ?? 'OTHER',
+        dto.note,
+      );
+    }
+
+    await this.recomputeTotals(orderId);
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// A cashier turns down a refusal — the guest pays and the dish stands.
+  ///
+  /// The stop ticket has already gone to the kitchen by this point, so this
+  /// clears the request rather than undoing it; whoever decided has to tell
+  /// the kitchen to carry on.
+  async rejectItemCancel(ctx: RequestContext, orderId: string, itemId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    const item = order.items.find((i) => i.id === itemId);
+    if (!item) throw new NotFoundException('Order item not found');
+    if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
+    if (!item.cancelRequestedAt) httpFail(400, 'Nothing was requested for this line');
+
+    await this.prisma.orderItem.update({
+      where: { id: itemId },
+      data: {
+        cancelRequestedAt: null,
+        cancelRequestedBy: null,
+        cancelReason: null,
+        cancelNote: null,
+      },
+    });
+
+    const updated = await this.findOwned(orderId, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -598,7 +801,9 @@ export class OrdersService {
       branchName: branch.name,
       orderNumber: order.orderNumber,
       tableLabel: table?.name,
-      items: order.items.map((i) => ({
+      // A written-off dish is not on the bill, so it is not on the paper
+      // either — a guest reading a line they are not paying for would ask.
+      items: order.items.filter(isBillable).map((i) => ({
         name: i.nameSnapshot,
         quantity: i.quantity,
         unitPrice: i.unitPrice.toFixed(2),
@@ -610,6 +815,8 @@ export class OrdersService {
           ),
         ],
       })),
+      deliveryAddress: order.deliveryAddress,
+      deliveryFee: order.deliveryFee.toFixed(2),
       subtotal: order.subtotal.toFixed(2),
       discountTotal: order.discountTotal.toFixed(2),
       serviceCharge: order.taxTotal.toFixed(2),
@@ -670,6 +877,18 @@ export class OrdersService {
     return cancelled;
   }
 
+  /// When a member of staff adds an item, whether it counts as already
+  /// accepted.
+  ///
+  /// On an order the kitchen already has, yes — the person adding it is the
+  /// person who would otherwise confirm it. On an order still waiting to be
+  /// accepted, no: acceptOrder stamps every item in one go, and stamping
+  /// early would leave the waiter's own additions locked for editing before
+  /// they had accepted anything.
+  private staffAcceptanceStamp(order: { orderStatus: string }): Date | null {
+    return order.orderStatus === 'PENDING' ? null : new Date();
+  }
+
   async acceptOrder(ctx: RequestContext, orderId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, ['PENDING'], 'Only a PENDING order can be accepted');
@@ -691,8 +910,40 @@ export class OrdersService {
     });
     // Accepting is what makes a guest's order the kitchen's business.
     this.autoPrint.schedule(accepted.id);
-    await this.notifyOrderChanged(accepted, 'ORDER_UPDATED', accepted);
-    return accepted;
+    const decorated = withItemStatus(accepted);
+    await this.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
+    return decorated;
+  }
+
+  /// Accepts the items a guest added to an order that was already accepted.
+  ///
+  /// The order's own status is left alone on purpose: the first half of the
+  /// ticket really is with the kitchen, and pushing the whole order back to
+  /// PENDING would say otherwise. Only the new lines change hands.
+  async acceptPendingItems(ctx: RequestContext, orderId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(
+      order,
+      APPENDABLE_STATUSES,
+      'Order is closed — nothing left to accept',
+    );
+    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    const waiting = order.items.filter((item) => item.lockedAt === null);
+    if (waiting.length === 0) {
+      httpFail(400, 'This order has no items waiting to be accepted');
+    }
+
+    await this.prisma.orderItem.updateMany({
+      where: { id: { in: waiting.map((item) => item.id) } },
+      data: { lockedAt: new Date() },
+    });
+
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    // Now, and only now, the kitchen may have them.
+    this.autoPrint.schedule(orderId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
   }
 
   // ---------------------------------------------------------------------
@@ -763,9 +1014,9 @@ export class OrdersService {
     for (const item of dto.items) {
       const quantity = item.quantity ?? 1;
       if (item.itemType === 'DISH') {
-        await this.addDishItem(branchId, orderId, item, quantity);
+        await this.addDishItem(branchId, orderId, item, quantity, null);
       } else {
-        await this.addComboItem(branchId, orderId, item, quantity);
+        await this.addComboItem(branchId, orderId, item, quantity, null);
       }
     }
 
@@ -773,9 +1024,9 @@ export class OrdersService {
     const created = await this.findOwned(orderId, branchId);
     await this.tables.markOccupied(table.id);
 
-    // A dessert ordered onto an order the kitchen already has still needs a
-    // ticket. A brand-new order does not — flush() leaves PENDING alone until
-    // a waiter accepts it.
+    // Not for the guest's own items — those wait for a waiter to accept them.
+    // This is here for the case where the order already had accepted items
+    // whose ticket had not gone out yet; flush() picks only accepted lines.
     this.autoPrint.schedule(orderId);
 
     // Its own type, not ORDER_UPDATED: that one also fires on the waiter's own
@@ -794,7 +1045,13 @@ export class OrdersService {
   // Item builders
   // ---------------------------------------------------------------------
 
-  private async addDishItem(branchId: string, orderId: string, dto: AddItemDto, quantity: number) {
+  private async addDishItem(
+    branchId: string,
+    orderId: string,
+    dto: AddItemDto,
+    quantity: number,
+    acceptedAt: Date | null,
+  ) {
     if (!dto.dishId) httpFail(400, 'dishId is required for a DISH item');
     const dish = await this.prisma.dish.findUnique({ where: { id: dto.dishId } });
     if (!dish || dish.branchId !== branchId || dish.deletedAt) {
@@ -810,6 +1067,7 @@ export class OrdersService {
     await this.prisma.orderItem.create({
       data: {
         orderId,
+        lockedAt: acceptedAt,
         itemType: 'DISH',
         dishId: dish!.id,
         kitchenStationId: dish!.kitchenStationId,
@@ -831,7 +1089,13 @@ export class OrdersService {
     });
   }
 
-  private async addComboItem(branchId: string, orderId: string, dto: AddItemDto, quantity: number) {
+  private async addComboItem(
+    branchId: string,
+    orderId: string,
+    dto: AddItemDto,
+    quantity: number,
+    acceptedAt: Date | null,
+  ) {
     if (!dto.comboId) httpFail(400, 'comboId is required for a COMBO item');
     const { slotBuilds, unitPrice, basePrice, nameEn, imageId } = await this.buildComboSlots(
       branchId,
@@ -842,6 +1106,7 @@ export class OrdersService {
     await this.prisma.orderItem.create({
       data: {
         orderId,
+        lockedAt: acceptedAt,
         itemType: 'COMBO',
         comboId: dto.comboId,
         nameSnapshot: nameEn,
@@ -1004,12 +1269,17 @@ export class OrdersService {
         });
         const branch = await tx.branch.findUniqueOrThrow({ where: { id: order.branchId } });
 
-        const subtotal = round2(sumMoney(order.items.map((i) => i.totalPrice)));
+        // A refused line only leaves the bill once a cashier has written it
+        // off; one they decided the guest still pays for stays. Before this
+        // existed every line was summed, so a cancelled dish was still
+        // charged for.
+        const billable = order.items.filter(isBillable);
+        const subtotal = round2(sumMoney(billable.map((i) => i.totalPrice)));
 
         // Category membership for each line — promotions target dishes,
         // combos, or the categories they belong to.
-        const dishIds = order.items.filter((i) => i.dishId).map((i) => i.dishId!);
-        const comboIds = order.items.filter((i) => i.comboId).map((i) => i.comboId!);
+        const dishIds = billable.filter((i) => i.dishId).map((i) => i.dishId!);
+        const comboIds = billable.filter((i) => i.comboId).map((i) => i.comboId!);
         const [dishCats, comboCats] = await Promise.all([
           dishIds.length
             ? tx.dishCategory.findMany({ where: { dishId: { in: dishIds } } })
@@ -1031,7 +1301,7 @@ export class OrdersService {
           ).add(cc.categoryId);
         }
 
-        const lines: PromoLine[] = order.items.map((i) => ({
+        const lines: PromoLine[] = billable.map((i) => ({
           itemId: i.id,
           itemType: i.itemType,
           dishId: i.dishId,
@@ -1122,7 +1392,10 @@ export class OrdersService {
         const serviceChargeApplied = taxPercent > 0 ? taxPercent : null;
         const taxable = subtotal.sub(discountTotal);
         const taxTotal = round2(taxable.mul(taxPercent).div(100));
-        const total = round2(subtotal.sub(discountTotal).add(taxTotal));
+        // Delivery is charged on top and is not discountable — a promotion
+        // takes money off the food, not off the courier.
+        const deliveryFee = order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
+        const total = round2(subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee));
 
         // A bill already printed is void the moment the total moves — a guest
         // who orders a dessert after asking for the bill must not be charged
@@ -1235,7 +1508,7 @@ export class OrdersService {
     if (!order || order.branchId !== branchId) {
       throw new NotFoundException('Order not found');
     }
-    return order;
+    return withItemStatus(order);
   }
 
   private async isWaiterRole(roleId: string): Promise<boolean> {

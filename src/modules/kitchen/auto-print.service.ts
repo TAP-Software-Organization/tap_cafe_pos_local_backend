@@ -70,7 +70,10 @@ export class AutoPrintService implements OnModuleInit {
       where: { id: orderId },
       include: {
         items: {
-          where: { printedAt: null },
+          // Unprinted *and* accepted. A guest who adds a dessert to an order
+          // the kitchen already has does not get to send it themselves — a
+          // waiter accepts it first, and that is what stamps lockedAt.
+          where: { printedAt: null, lockedAt: { not: null } },
           include: { extras: true, comboSlots: { include: { options: true } } },
           orderBy: { sortOrder: 'asc' },
         },
@@ -182,7 +185,10 @@ export class AutoPrintService implements OnModuleInit {
     const stranded = await this.prisma.order.findMany({
       where: {
         orderStatus: { in: ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'] },
-        items: { some: { printedAt: null } },
+        // Items still waiting on a waiter are not stranded tickets; without
+        // the lockedAt clause the sweep would re-pick them every two minutes
+        // for as long as the guest's addition sat unaccepted.
+        items: { some: { printedAt: null, lockedAt: { not: null } } },
       },
       select: { id: true },
     });

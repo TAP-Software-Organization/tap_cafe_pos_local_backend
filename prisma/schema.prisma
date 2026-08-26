@@ -84,6 +84,17 @@ enum OrderItemType {
   COMBO
 }
 
+/// Why a line was taken off the order. A short list rather than free text so
+/// the shift report can group by it; [OrderItem.cancelNote] carries the rest.
+enum OrderItemCancelReason {
+  GUEST_CHANGED_MIND
+  TOO_SLOW
+  WRONG_ITEM
+  QUALITY
+  OUT_OF_STOCK
+  OTHER
+}
+
 enum KitchenItemStatus {
   PENDING
   COOKING
@@ -642,6 +653,12 @@ model Order {
   guestsCount     Int?        @map("guests_count")
   customerName    String?     @map("customer_name") @db.VarChar(50)
   customerPhone   String?     @map("customer_phone") @db.VarChar(20)
+  /// Where a DELIVERY order is going. Required for DELIVERY, null otherwise —
+  /// a courier needs somewhere to take it.
+  deliveryAddress String?     @map("delivery_address") @db.VarChar(255)
+  /// What the guest is charged for the delivery itself. Counted into the
+  /// total alongside the service charge.
+  deliveryFee     Decimal     @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   subtotal        Decimal     @default(0) @db.Decimal(10, 2)
   discountTotal   Decimal     @default(0) @map("discount_total") @db.Decimal(10, 2)
   taxPercent      Float?      @map("tax_percent")
@@ -714,6 +731,21 @@ model OrderItem {
   /// is what the auto-printer picks up — so a follow-up order prints only the
   /// dishes the kitchen has not seen.
   printedAt        DateTime?         @map("printed_at") @db.Timestamptz(6)
+  /// A guest refused this line and a waiter asked for it to come off. The
+  /// kitchen is told at this point — stopping the cook is an operations
+  /// question, not a money one — but the bill does not move until a cashier
+  /// settles it below.
+  cancelRequestedAt DateTime?        @map("cancel_requested_at") @db.Timestamptz(6)
+  cancelRequestedBy String?          @map("cancel_requested_by") @db.Uuid
+  /// Set when a cashier settled the refusal. Until then the line is still
+  /// live and still billed.
+  cancelledAt      DateTime?         @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy      String?           @map("cancelled_by") @db.Uuid
+  cancelReason     OrderItemCancelReason? @map("cancel_reason")
+  cancelNote       String?           @map("cancel_note") @db.VarChar(250)
+  /// The cashier's call: does the guest still pay for a dish that was made
+  /// and refused. A cancelled line only leaves the total when this is false.
+  chargeGuest      Boolean           @default(false) @map("charge_guest")
   createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
 
   order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
