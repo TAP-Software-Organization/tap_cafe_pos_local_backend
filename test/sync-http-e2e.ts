@@ -16,6 +16,7 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaModule } from '../src/common/prisma/prisma.module';
 import { SyncModule } from '../src/modules/sync/sync.module';
 import { SyncEngineService } from '../src/modules/sync/sync-engine.service';
+import { SyncNotifyService } from '../src/modules/sync/sync-notify.service';
 import { SyncClientService } from '../src/modules/sync/sync-client.service';
 import type { SyncConfig } from '../src/modules/sync/sync.config';
 
@@ -99,9 +100,13 @@ async function main() {
     pushIntervalMs: 250,
     longPollSeconds: 2,
     reconnectMs: 500,
+    transport: 'http',
+    socketCatchUpMs: 60000,
+    databaseUrl: LOCAL_URL,
   };
   const clientEngine = new SyncEngineService(local as any, clientCfg);
-  const client = new SyncClientService(clientEngine, clientCfg);
+  const clientNotify = new SyncNotifyService();
+  const client = new SyncClientService(clientEngine, clientNotify, clientCfg);
   await client.onModuleInit(); // starts push + pull loops
 
   console.log('\n=== A. write on LOCAL auto-pushes to REMOTE over HTTP ===');
@@ -126,7 +131,8 @@ async function main() {
   check('client reports online', status.online === true, JSON.stringify({ online: status.online, err: status.lastError }));
 
   // teardown
-  client.onModuleDestroy();
+  await client.onModuleDestroy();
+  await clientNotify.onModuleDestroy();
   await sleep(500);
   await local.$disconnect();
   await remote.$disconnect();

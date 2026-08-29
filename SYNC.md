@@ -27,14 +27,30 @@ a script, or psql are all captured, and the outbox row is durable across a crash
 or an offline window.
 
 ### 2. Ship (the SyncModule)
-- **Push (upstream):** the local backend drains its outbox and `POST`s batches to
-  the remote `/sync/push` the instant there's anything to send. On ack it marks
-  rows `synced_at`. Offline → the queue simply persists and drains on reconnect.
-- **Pull (downstream):** the local backend **long-polls** the remote
-  `/sync/pull?since=<cursor>` so remote-authored changes (owner-dashboard edits,
-  online/QR/delivery orders) arrive within milliseconds.
-- Local **dials out** for both directions — the cafe box is behind NAT, the
-  remote can't reach in. Auth is a long-lived **branch sync token**.
+Local **dials out** — the cafe box is behind NAT and the remote can't reach in.
+Auth is a long-lived **branch sync token**. Two transports sit behind one
+interface; the engine below is identical either way.
+
+**Socket (default).** One Socket.IO connection on `/sync` carries both
+directions. The client emits `sync:push`; the server emits `sync:changes` the
+moment its own database says there is something for that branch. Neither side
+polls.
+
+Both ends consume the `pg_notify('sync_outbox', <node>)` the capture trigger has
+always fired, so a write wakes replication directly instead of waiting for a
+tick. That preserves what made a DB trigger the right place to capture: a write
+from a script, a migration or psql wakes the loop exactly like a write from the
+app. The remaining timers (`SYNC_PUSH_INTERVAL_MS`, `SYNC_SOCKET_CATCHUP_MS`)
+are backstops that repair a missed delivery, not the mechanism — the socket e2e
+sets them to 5s and 30s and still sees propagation in ~170ms, which is what
+proves it.
+
+**HTTP long-poll (`SYNC_TRANSPORT=http`).** `POST /sync/push` and a held-open
+`GET /sync/pull?since=<cursor>`. Kept because some networks break WebSocket
+upgrades while passing ordinary POSTs, and a cafe that cannot sync is a cafe
+whose owner sees stale numbers. Socket.IO negotiates its own fallback on top.
+
+Offline in either mode → the queue persists and drains on reconnect.
 
 ### 3. Apply (last-write-wins + conflict log)
 Incoming changes are applied via in-DB functions (`sync_apply_upsert` /
@@ -83,7 +99,9 @@ Set these on the **local backend** (client):
 | `REMOTE_SYNC_URL` | — | remote base URL, e.g. `https://api.shuglabilim.com/api` |
 | `BRANCH_SYNC_TOKEN` | — | shared branch node credential |
 | `SYNC_BRANCH_ID` | — | this branch's id; scopes the downstream pull on a shared remote |
-| `SYNC_PUSH_INTERVAL_MS` | `500` | idle gap between upstream drains |
+| `SYNC_TRANSPORT` | `socket` | `socket` or `http` |
+| `SYNC_PUSH_INTERVAL_MS` | `500` | backstop gap between upstream drains |
+| `SYNC_SOCKET_CATCHUP_MS` | `60000` | backstop catch-up on the socket transport |
 | `SYNC_LONGPOLL_SECONDS` | `25` | how long the pull is held open |
 | `SYNC_BATCH_SIZE` | `200` | rows per batch |
 
@@ -112,12 +130,19 @@ npm test                 # fast unit specs (wire encoding, config)
 npm run test:sync        # both DB integration proofs (needs local Postgres)
 npm run test:sync:roundtrip   # bidirectional round-trip across two DBs
 npm run test:sync:http        # real HTTP transport (push + long-poll pull)
+npm run test:sync:socket      # real socket transport, incl. an outage
 ```
 
-The integration proofs create throwaway `sync_test_*` / `sync_http_*` databases,
-migrate them, and drop them afterwards. They cover: insert/update/delete both
-directions, composite-PK joins, echo suppression, automatic push, long-poll
-delivery, and an offline conflict (local wins, loser logged).
+The integration proofs create throwaway `sync_test_*` / `sync_http_*` /
+`sync_ws_*` databases, migrate them, and drop them afterwards. They cover:
+insert/update/delete both directions, composite-PK joins, echo suppression,
+automatic push, long-poll delivery, socket fan-out, and an offline conflict
+(local wins, loser logged).
+
+The socket proof additionally kills the server mid-run, writes on **both** sides
+while it is down, brings it back and asserts each side received the other's
+work — the case that actually matters in a cafe, and the one a happy-path test
+would miss.
 
 ---
 

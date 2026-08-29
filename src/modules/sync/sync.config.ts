@@ -41,6 +41,13 @@ export interface SyncConfig {
    * reconnect — it is not how changes normally arrive.
    */
   socketCatchUpMs: number;
+  /**
+   * Connection string the LISTEN session uses. Defaults to DATABASE_URL, but is
+   * explicit because a process can host two engines pointing at two databases —
+   * the round-trip tests do exactly that, and reading the env there would make
+   * both listen to whichever one was set last.
+   */
+  databaseUrl?: string;
 }
 
 export const SYNC_CONFIG = 'SYNC_CONFIG';
@@ -63,5 +70,6 @@ export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfi
     reconnectMs: Number(env.SYNC_RECONNECT_MS ?? 3000),
     transport: (env.SYNC_TRANSPORT ?? 'socket') as 'socket' | 'http',
     socketCatchUpMs: Number(env.SYNC_SOCKET_CATCHUP_MS ?? 60000),
+    databaseUrl: env.DATABASE_URL,
   };
 }

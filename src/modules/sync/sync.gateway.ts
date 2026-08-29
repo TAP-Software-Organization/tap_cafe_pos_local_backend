@@ -43,7 +43,7 @@ export class SyncGateway implements OnModuleInit, OnGatewayConnection, OnGateway
     // Every write this node authors becomes a nudge to the branches that care.
     // Reading the outbox is what decides *which* branches — the notification
     // itself only says that something happened.
-    await this.notify.start().catch(() => false);
+    await this.notify.start(this.cfg.databaseUrl).catch(() => false);
     this.notify.on((node) => {
       if (node === this.cfg.selfNode) void this.fanOut();
     });

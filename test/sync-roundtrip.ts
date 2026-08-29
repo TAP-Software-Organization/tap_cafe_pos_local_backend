@@ -42,6 +42,10 @@ const cfg = (selfNode: string, peerNode: string): SyncConfig => ({
   pushIntervalMs: 500,
   longPollSeconds: 1,
   reconnectMs: 1000,
+  // This test drives the engine directly, with no transport and no loops
+  // running, so these only need to satisfy the type.
+  transport: 'socket',
+  socketCatchUpMs: 60000,
 });
 
 async function main() {

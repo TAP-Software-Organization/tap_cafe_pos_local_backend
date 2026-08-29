@@ -54,7 +54,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Drain the instant a local write lands, rather than on the next tick of a
     // timer. Writes the peer authored arrive tagged with the peer's node and
     // must not wake the push loop — they are not ours to ship back.
-    await this.notify.start().catch(() => false);
+    await this.notify.start(this.cfg.databaseUrl).catch(() => false);
     this.notify.on((node) => {
       if (node === this.cfg.selfNode) this.kick();
     });
