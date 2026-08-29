@@ -1,32 +1,40 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { SyncEngineService } from './sync-engine.service';
+import { SyncNotifyService } from './sync-notify.service';
+import { HttpSyncTransport } from './sync-http.transport';
+import { SocketSyncTransport } from './sync-socket.transport';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
+import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
-import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import type { PullResponse, WireEntry } from './sync.types';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
- * remote (the cafe box is behind NAT, remote can't reach in) and keeps two
- * loops alive for as long as the process lives:
+ * remote (the cafe box is behind NAT, remote can't reach in) and keeps
+ * replication alive for as long as the process lives:
  *
- *   - push: drains the local outbox to the remote the moment there's anything
- *     to send (≈immediate), and just keeps the durable queue when offline.
- *   - pull: long-polls the remote so remote-authored changes arrive instantly.
+ *   - upstream: drains the local outbox the moment the database says there is
+ *     something to send, and just keeps the durable queue when offline.
+ *   - downstream: over the socket the remote pushes changes as they happen;
+ *     over HTTP the client long-polls. Either way they arrive automatically.
  *
- * Everything is automatic — no user action triggers a sync. When the link
- * drops, both loops back off and retry; nothing is lost because the outbox is
- * written in the same transaction as each domain write.
+ * Nothing here knows how bytes travel — that is {@link SyncTransport} — and
+ * nothing here decides who wins a conflict, which is the engine's job. This
+ * class only sequences the two.
  */
 @Injectable()
 export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(SyncClientService.name);
   private stopped = false;
   private pushWake?: () => void;
-  private readonly inflight = new Set<AbortController>();
+  private transport?: SyncTransport;
+  /** Serialises applies so a socket burst cannot interleave with a catch-up. */
+  private applying: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly engine: SyncEngineService,
+    private readonly notify: SyncNotifyService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -39,20 +47,44 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       this.log.warn('sync client not started: REMOTE_SYNC_URL / BRANCH_SYNC_TOKEN not set');
       return;
     }
+
     // Initial full sync of any pre-existing rows, then run forever.
     await this.engine.bootstrap().catch((e) => this.log.error(`bootstrap: ${e.message}`));
-    this.log.log(`sync client → ${this.cfg.remoteUrl} (node=${this.cfg.selfNode})`);
+
+    // Drain the instant a local write lands, rather than on the next tick of a
+    // timer. Writes the peer authored arrive tagged with the peer's node and
+    // must not wake the push loop — they are not ours to ship back.
+    await this.notify.start().catch(() => false);
+    this.notify.on((node) => {
+      if (node === this.cfg.selfNode) this.kick();
+    });
+
+    this.transport = this.cfg.transport === 'http'
+      ? new HttpSyncTransport(this.cfg)
+      : new SocketSyncTransport(this.cfg);
+
+    this.transport.onChanges((res) => this.enqueueApply(res));
+    this.transport.onReconnect(() => {
+      this.kick();
+      void this.catchUp();
+    });
+
+    await this.transport.start();
+    this.log.log(
+      `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode})`,
+    );
+
     void this.pushLoop();
     void this.pullLoop();
   }
 
-  onModuleDestroy() {
+  async onModuleDestroy() {
     this.stopped = true;
     this.pushWake?.();
-    for (const c of this.inflight) c.abort();
+    this.transport?.stop();
   }
 
-  /** Nudge the push loop to drain right now (called after local writes). */
+  /** Nudge the push loop to drain right now. */
   kick() {
     this.pushWake?.();
   }
@@ -72,6 +104,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
         await this.sleep(this.cfg.reconnectMs);
         continue;
       }
+      // The wait is now a safety net rather than the mechanism: a local write
+      // wakes this through the database notification long before it elapses.
       await this.waitForWork(this.cfg.pushIntervalMs);
     }
   }
@@ -80,11 +114,11 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   private async pushOnce(): Promise<boolean> {
     const batch = await this.engine.pendingBatch();
     if (batch.length === 0) return true;
-    const res = await this.http<PushResponse>('POST', '/sync/push', {
-      node: this.cfg.selfNode,
-      entries: batch.map(toWire),
-    });
+    if (!this.transport) return true;
+
+    const res = await this.transport.push(this.cfg.selfNode, batch.map(toWire));
     const ackId = BigInt(res.ackId);
+    // Mark only through what the peer acknowledged; anything beyond is retried.
     const acked = batch.filter((e) => e.id <= ackId).map((e) => e.id);
     await this.engine.markSynced(acked);
     await this.engine.patchState({
@@ -96,62 +130,63 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   // ---------------------------------------------------------------------
-  // Downstream: long-poll remote → apply locally
+  // Downstream: peer changes → apply locally
   // ---------------------------------------------------------------------
   private async pullLoop() {
+    // HTTP has to ask repeatedly; the socket is told. Both still run a loop,
+    // because the socket one is the backstop that repairs a missed push.
+    const idleMs = this.transport?.name === 'socket' ? this.cfg.socketCatchUpMs : 0;
+
     while (!this.stopped) {
       try {
-        const cursor = await this.engine.getCursor();
-        const branchParam = this.cfg.branchId ? `&branch=${encodeURIComponent(this.cfg.branchId)}` : '';
-        const res = await this.http<PullResponse>(
-          'GET',
-          `/sync/pull?since=${cursor}&wait=${this.cfg.longPollSeconds}${branchParam}`,
-        );
+        await this.catchUp();
         await this.patchOnline(true);
-        if (res.entries.length > 0) {
-          const entries = res.entries.map(fromWire);
-          const applied = await this.engine.apply(entries);
-          const next = applied.error ? applied.throughId : BigInt(res.nextCursor);
-          await this.engine.patchState({
-            lastPulledCursor: next,
-            lastPullAt: new Date(),
-          });
-          if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
-        }
       } catch (err: any) {
         if (this.stopped) break;
         await this.patchOnline(false, `pull: ${err?.message ?? err}`);
         await this.sleep(this.cfg.reconnectMs);
+        continue;
       }
+      if (idleMs) await this.sleep(idleMs);
     }
+  }
+
+  /** Fetch and apply everything the peer has after our cursor. */
+  private async catchUp(): Promise<void> {
+    if (!this.transport) return;
+    const cursor = await this.engine.getCursor();
+    const res = await this.transport.pull(cursor.toString(), this.cfg.branchId);
+    await this.enqueueApply(res);
+  }
+
+  /**
+   * Apply one delivery, one at a time.
+   *
+   * Applies must not overlap: two concurrent batches could advance the cursor
+   * past changes the other has not written yet, and the gap would never be
+   * re-read.
+   */
+  private enqueueApply(res: PullResponse): Promise<void> {
+    this.applying = this.applying.then(() => this.applyIncoming(res)).catch((e) => {
+      this.log.warn(`apply: ${e?.message ?? e}`);
+    });
+    return this.applying;
+  }
+
+  private async applyIncoming(res: PullResponse): Promise<void> {
+    if (!res?.entries?.length) return;
+    const entries = res.entries.map(fromWire);
+    const applied = await this.engine.apply(entries);
+    // On a partial failure, only advance as far as actually landed, so the
+    // rest is re-delivered rather than skipped.
+    const next = applied.error ? applied.throughId : BigInt(res.nextCursor);
+    await this.engine.patchState({ lastPulledCursor: next, lastPullAt: new Date() });
+    if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
   }
 
   // ---------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------
-  private async http<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-    const controller = new AbortController();
-    this.inflight.add(controller);
-    const timeoutMs = (this.cfg.longPollSeconds + 10) * 1000;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(`${this.cfg.remoteUrl}${path}`, {
-        method,
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.cfg.branchToken}`,
-        },
-        body: body ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
-      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
-      return (await resp.json()) as T;
-    } finally {
-      clearTimeout(timer);
-      this.inflight.delete(controller);
-    }
-  }
-
   private async patchOnline(online: boolean, error?: string) {
     await this.engine
       .patchState({

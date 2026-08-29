@@ -1,0 +1,44 @@
+import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+
+/**
+ * How the client talks to its peer.
+ *
+ * The replication logic — capture, last-write-wins, conflict logging, echo
+ * suppression — is transport-agnostic and lives in the engine. Only the wire
+ * sits behind this interface, so HTTP and the socket are interchangeable and a
+ * cafe on a network that mangles WebSockets can fall back without touching a
+ * line of sync logic.
+ */
+export interface SyncTransport {
+  readonly name: 'http' | 'socket';
+
+  /** Open the connection. Resolves once usable, or throws if it cannot. */
+  start(): Promise<void>;
+  stop(): void;
+
+  /** True when the peer is reachable right now. */
+  connected(): boolean;
+
+  /** Ship a batch upstream; resolves with what the peer durably applied. */
+  push(node: string, entries: WireEntry[]): Promise<PushResponse>;
+
+  /**
+   * Ask for changes after `since`.
+   *
+   * HTTP holds the request open (long-poll). The socket returns immediately —
+   * it does not need to wait, because the peer pushes new work through
+   * {@link onChanges} the moment it exists.
+   */
+  pull(since: string, branchId?: string): Promise<PullResponse>;
+
+  /**
+   * Register a handler for changes the peer pushes unprompted.
+   *
+   * Only the socket transport ever calls it; HTTP leaves it unused, which is
+   * what keeps the client loop identical across both.
+   */
+  onChanges(handler: (res: PullResponse) => void | Promise<void>): void;
+
+  /** Fires when the link comes back, so the client can drain a backlog. */
+  onReconnect(handler: () => void): void;
+}

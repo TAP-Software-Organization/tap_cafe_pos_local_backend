@@ -28,6 +28,19 @@ export interface SyncConfig {
   longPollSeconds: number;
   /** Backoff after a failed round-trip, before retrying (ms). */
   reconnectMs: number;
+  /**
+   * How the client reaches the peer. 'socket' is bidirectional and event
+   * driven; 'http' is the long-poll fallback for networks that break WebSocket
+   * upgrades. Socket.IO already negotiates its own fallback, so this is an
+   * escape hatch rather than the first line of defence.
+   */
+  transport: 'socket' | 'http';
+  /**
+   * Safety catch-up interval on the socket transport (ms). The remote pushes
+   * changes as they happen, so this only repairs a delivery missed across a
+   * reconnect — it is not how changes normally arrive.
+   */
+  socketCatchUpMs: number;
 }
 
 export const SYNC_CONFIG = 'SYNC_CONFIG';
@@ -48,5 +61,7 @@ export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfi
     pushIntervalMs: Number(env.SYNC_PUSH_INTERVAL_MS ?? 500),
     longPollSeconds: Number(env.SYNC_LONGPOLL_SECONDS ?? 25),
     reconnectMs: Number(env.SYNC_RECONNECT_MS ?? 3000),
+    transport: (env.SYNC_TRANSPORT ?? 'socket') as 'socket' | 'http',
+    socketCatchUpMs: Number(env.SYNC_SOCKET_CATCHUP_MS ?? 60000),
   };
 }

@@ -1,0 +1,116 @@
+import { Logger } from '@nestjs/common';
+import { io, type Socket } from 'socket.io-client';
+import type { SyncConfig } from './sync.config';
+import type { SyncTransport } from './sync-transport';
+import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+
+/**
+ * One socket carrying both directions.
+ *
+ * The cafe still dials out — it is behind NAT and nothing can reach in — but
+ * once the socket is up it is genuinely bidirectional: the local backend emits
+ * pushes, and the remote emits `sync:changes` the instant its own database
+ * says there is something for this branch. Neither side polls.
+ *
+ * That replaces a long-poll that cost, per branch, a connection re-established
+ * every 25 seconds and a 400ms server-side wait loop — multiplied by every cafe
+ * on the estate.
+ *
+ * Socket.IO negotiates HTTP long-polling by itself where WebSocket is blocked,
+ * so this is not a bet on clean networks.
+ */
+export class SocketSyncTransport implements SyncTransport {
+  readonly name = 'socket' as const;
+  private readonly log = new Logger(SocketSyncTransport.name);
+  private socket?: Socket;
+  private changeHandler?: (res: PullResponse) => void | Promise<void>;
+  private reconnectHandler?: () => void;
+  private everConnected = false;
+
+  constructor(private readonly cfg: SyncConfig) {}
+
+  start(): Promise<void> {
+    const url = `${this.cfg.remoteUrl}`.replace(/\/api\/?$/, '');
+    const socket = io(`${url}/sync`, {
+      transports: ['websocket', 'polling'],
+      auth: {
+        node: this.cfg.selfNode,
+        token: this.cfg.branchToken,
+        branchId: this.cfg.branchId,
+      },
+      reconnection: true,
+      reconnectionDelay: this.cfg.reconnectMs,
+      reconnectionDelayMax: 30000,
+      timeout: 20000,
+    });
+    this.socket = socket;
+
+    socket.on('connect', () => {
+      this.log.log(`sync socket connected (${socket.io.engine.transport.name})`);
+      // A reconnect means the peer may have moved on while we were away, and
+      // our own outbox may have piled up — the client drains and catches up.
+      if (this.everConnected) this.reconnectHandler?.();
+      this.everConnected = true;
+    });
+    socket.on('disconnect', (why) => this.log.warn(`sync socket disconnected (${why})`));
+    socket.on('connect_error', (e) => this.log.warn(`sync socket: ${e.message}`));
+
+    socket.on('sync:changes', (res: PullResponse) => {
+      void this.changeHandler?.(res);
+    });
+
+    // Resolve on the first connection, but never reject: the transport retries
+    // forever on its own, and a cafe that boots with no internet must still
+    // come up and keep capturing writes.
+    return new Promise((resolve) => {
+      socket.once('connect', () => resolve());
+      setTimeout(resolve, 1000);
+    });
+  }
+
+  stop(): void {
+    this.socket?.removeAllListeners();
+    this.socket?.close();
+    this.socket = undefined;
+  }
+
+  connected(): boolean {
+    return !!this.socket?.connected;
+  }
+
+  push(node: string, entries: WireEntry[]): Promise<PushResponse> {
+    return this.request<PushResponse>('sync:push', { node, entries });
+  }
+
+  /**
+   * Catch-up read, used on connect and after an outage.
+   *
+   * Unlike HTTP this returns immediately with whatever is already there —
+   * waiting would be pointless when the peer pushes new work as it happens.
+   */
+  pull(since: string, branchId?: string): Promise<PullResponse> {
+    return this.request<PullResponse>('sync:pull', { since, branchId });
+  }
+
+  onChanges(handler: (res: PullResponse) => void | Promise<void>): void {
+    this.changeHandler = handler;
+  }
+
+  onReconnect(handler: () => void): void {
+    this.reconnectHandler = handler;
+  }
+
+  /** Emit with an ack, surfacing a peer-side error as a rejection. */
+  private request<T>(event: string, payload: unknown): Promise<T> {
+    const socket = this.socket;
+    if (!socket?.connected) return Promise.reject(new Error('sync socket not connected'));
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${event} timed out`)), 30000);
+      socket.emit(event, payload, (res: any) => {
+        clearTimeout(timer);
+        if (res && res.error) reject(new Error(res.error));
+        else resolve(res as T);
+      });
+    });
+  }
+}
