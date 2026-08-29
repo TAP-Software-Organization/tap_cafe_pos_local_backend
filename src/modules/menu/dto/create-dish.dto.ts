@@ -53,6 +53,27 @@ export class CreateDishDto {
   @MaxLength(250)
   descriptionTm?: string;
 
+  @ApiPropertyOptional({
+    maxLength: 500,
+    description: 'Free text — what is in the dish. Shown to guests and waiters.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsEn?: string;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsTm?: string;
+
   @ApiProperty({ type: [String], description: 'At least one category this dish appears under' })
   @IsArray()
   @ArrayMinSize(1)

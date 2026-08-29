@@ -7,6 +7,7 @@
 ///
 ///   npx ts-node prisma/demo-menu.ts
 import { PrismaClient } from '@prisma/client';
+import { INGREDIENTS } from './dish-ingredients';
 
 const prisma = new PrismaClient();
 
@@ -167,6 +168,11 @@ async function main(): Promise<void> {
         nameEn: dish.en,
         nameRu: dish.ru,
         nameTm: dish.tm,
+        // Kept next door rather than on DishSeed: the same table backfills a
+        // menu that is already live, where this file must not be run.
+        ingredientsEn: INGREDIENTS[dish.en]?.en,
+        ingredientsRu: INGREDIENTS[dish.en]?.ru,
+        ingredientsTm: INGREDIENTS[dish.en]?.tm,
         price: dish.price,
         kitchenStationId: stationId(dish.station),
         isNew: dish.isNew ?? false,

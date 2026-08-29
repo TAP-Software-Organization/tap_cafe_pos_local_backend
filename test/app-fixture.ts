@@ -24,6 +24,11 @@ export class AppFixture {
       new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true }),
     );
     await this.app.init();
+    // Listen once, on a port the OS picks. Without this supertest opens and
+    // closes the server around every single request, and the socket.io
+    // gateway riding on the same HTTP server turns that churn into the
+    // occasional "socket hang up" on whichever endpoint emits an event.
+    await this.app.listen(0);
 
     this.jwt = this.app.get(JwtService);
     this.prisma = new PrismaClient();

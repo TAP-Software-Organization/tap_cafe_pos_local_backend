@@ -303,4 +303,50 @@ describe('changing a line after it reached the kitchen', () => {
       expect(after[0].options).toHaveLength(1);
     });
   });
+
+  describe('a dish already on the table', () => {
+    it('cannot be changed', async () => {
+      // There is nothing left to change about a plate the guest is holding.
+      const { id, itemId } = await sentOrder();
+      await request(server())
+        .patch(`/orders/${id}/items/${itemId}/served`)
+        .set('Authorization', `Bearer ${waiterToken}`)
+        .send({ served: true })
+        .expect(200);
+
+      const res = await patch(id, itemId, { quantity: 1 }, cashierToken).expect(400);
+      expect(res.body.message).toContain('served');
+    });
+
+    it('can still be refused', async () => {
+      // Refusing is not editing: a guest sends back what they were given.
+      const { id, itemId } = await sentOrder();
+      await request(server())
+        .patch(`/orders/${id}/items/${itemId}/served`)
+        .set('Authorization', `Bearer ${waiterToken}`)
+        .send({ served: true })
+        .expect(200);
+
+      await request(server())
+        .post(`/orders/${id}/items/${itemId}/cancel-request`)
+        .set('Authorization', `Bearer ${waiterToken}`)
+        .send({ reason: 'QUALITY' })
+        .expect(201);
+    });
+
+    it('becomes changeable again if it is un-served', async () => {
+      const { id, itemId } = await sentOrder();
+      const served = (v: boolean) =>
+        request(server())
+          .patch(`/orders/${id}/items/${itemId}/served`)
+          .set('Authorization', `Bearer ${waiterToken}`)
+          .send({ served: v })
+          .expect(200);
+
+      await served(true);
+      await patch(id, itemId, { quantity: 1 }, cashierToken).expect(400);
+      await served(false);
+      await patch(id, itemId, { quantity: 1 }, cashierToken).expect(200);
+    });
+  });
 });

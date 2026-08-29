@@ -17,6 +17,7 @@ import { CurrentContext } from '../../common/decorators/current-context.decorato
 import type { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
@@ -225,8 +226,12 @@ export class OrdersController {
       'First of the two moves that close an order: the bill comes out, then the guest pays. ' +
       'Printing is best-effort — a branch with no receipt printer still gets the request recorded.',
   })
-  requestBill(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
-    return this.ordersService.requestBill(ctx, id);
+  requestBill(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: RequestBillDto,
+  ) {
+    return this.ordersService.requestBill(ctx, id, dto);
   }
 
   @Post(':id/cancel')

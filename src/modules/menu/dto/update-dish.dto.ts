@@ -55,6 +55,27 @@ export class UpdateDishDto {
   @MaxLength(250)
   descriptionTm?: string;
 
+  @ApiPropertyOptional({
+    maxLength: 500,
+    description: 'Free text — what is in the dish. Shown to guests and waiters.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsEn?: string;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ingredientsTm?: string;
+
   @ApiPropertyOptional({ type: [String], description: 'Replace-all — categories this dish appears under (min 1)' })
   @IsOptional()
   @IsArray()

@@ -7,6 +7,7 @@ import { CurrentContext } from '../../common/decorators/current-context.decorato
 import type { RequestContext } from '../../common/types/request-context';
 import { PaymentsService } from './payments.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
+import { CloseOrderDto } from './dto/close-order.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
 @ApiTags('payments')
@@ -54,8 +55,17 @@ export class PaymentsController {
 
   @Post('orders/:id/close')
   @RequirePermission('payments.capture')
-  @ApiOperation({ summary: 'Close a fully-paid order' })
-  closeOrder(@CurrentContext() ctx: RequestContext, @Param('id') orderId: string) {
-    return this.paymentsService.closeOrder(ctx, orderId);
+  @ApiOperation({
+    summary: 'Close an order',
+    description:
+      'A fully-paid bill closes with no body. A short one needs writeOffReason — ' +
+      'the difference is recorded against the order as a write-off.',
+  })
+  closeOrder(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') orderId: string,
+    @Body() dto: CloseOrderDto,
+  ) {
+    return this.paymentsService.closeOrder(ctx, orderId, dto);
   }
 }

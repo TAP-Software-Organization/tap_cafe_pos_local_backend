@@ -461,6 +461,12 @@ model Dish {
   descriptionEn    String?   @map("description_en") @db.VarChar(250)
   descriptionRu    String?   @map("description_ru") @db.VarChar(250)
   descriptionTm    String?   @map("description_tm") @db.VarChar(250)
+  /// What is in the dish, as free text the kitchen types in. Per language
+  /// like every other dish copy: a guest reading the Turkmen menu should not
+  /// be handed an ingredient list in Russian.
+  ingredientsEn    String?   @map("ingredients_en") @db.VarChar(500)
+  ingredientsRu    String?   @map("ingredients_ru") @db.VarChar(500)
+  ingredientsTm    String?   @map("ingredients_tm") @db.VarChar(500)
   price            Decimal   @db.Decimal(10, 2)
   isActive         Boolean   @default(true) @map("is_active")
   isNew            Boolean   @default(false) @map("is_new")
@@ -665,6 +671,17 @@ model Order {
   taxTotal        Decimal     @default(0) @map("tax_total") @db.Decimal(10, 2)
   total           Decimal     @default(0) @db.Decimal(10, 2)
   amountPaid      Decimal     @default(0) @map("amount_paid") @db.Decimal(10, 2)
+
+  /// What the branch decided not to collect, and why.
+  ///
+  /// A bill can be closed short — the owner ate on the house, a guest walked
+  /// out, a complaint was settled by waiving the food. That has to be a
+  /// deliberate, named act rather than a silently closed order: the shortfall
+  /// is money the shift will never see, and somebody has to own it.
+  writeOffAmount  Decimal     @default(0) @map("write_off_amount") @db.Decimal(10, 2)
+  writeOffReason  String?     @map("write_off_reason") @db.VarChar(250)
+  writeOffBy      String?     @map("write_off_by") @db.Uuid
+  writeOffAt      DateTime?   @map("write_off_at") @db.Timestamptz(6)
   note            String?     @db.Text
   cancelledReason String?     @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
@@ -680,6 +697,14 @@ model Order {
   /// When the guest asked for the bill. Set by POST /orders/:id/bill, which
   /// also prints the receipt. Null means nobody has asked yet.
   billRequestedAt DateTime?   @map("bill_requested_at") @db.Timestamptz(6)
+
+  /// What the last printed bill asked for.
+  ///
+  /// Usually the whole order, but a table splitting the bill gets a paper for
+  /// part of it — the cashier picks which dishes go on this one. Kept so the
+  /// payment screen offers that figure instead of the whole remainder, and
+  /// cleared with [billRequestedAt] the moment the order's total moves.
+  billAmount      Decimal?    @map("bill_amount") @db.Decimal(10, 2)
   paidAt          DateTime?   @map("paid_at") @db.Timestamptz(6)
   closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
   cancelledAt     DateTime?   @map("cancelled_at") @db.Timestamptz(6)
@@ -722,6 +747,22 @@ model OrderItem {
   /// pending delivery.
   served           Boolean           @default(false)
   servedAt         DateTime?         @map("served_at") @db.Timestamptz(6)
+  /// Which trip to the table this line belongs to.
+  ///
+  /// A guest orders a burger and a mojito, eats, then orders cake and tea.
+  /// That is two rounds, and every screen that lists the order shows them as
+  /// two groups — the waiter carries them separately and the bill is split
+  /// along them more often than along anything else. Everything submitted
+  /// together shares a number.
+  roundNumber      Int       @default(1) @map("round_number")
+  /// How many of this line have already been put on a printed bill.
+  ///
+  /// A table splitting the bill pays for the first round, then asks for the
+  /// rest. This is what the picker leaves ticked the second time, so the
+  /// cashier does not have to remember what was already on paper. It moves no
+  /// money — the order keeps one running total.
+  billedQuantity   Int       @default(0) @map("billed_quantity")
+
   sortOrder        Int               @default(0) @map("sort_order")
   /// Stamped when the order was accepted, on everything it held at that
   /// moment. Waiters may not change or remove a stamped item — it is what the

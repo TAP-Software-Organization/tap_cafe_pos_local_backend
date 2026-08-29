@@ -7,6 +7,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from '../orders/orders.service';
 import { TablesService } from '../tables/tables.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
+import { CloseOrderDto } from './dto/close-order.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
 const TERMINAL_STATUSES = ['CLOSED', 'CANCELLED'];
@@ -31,6 +32,15 @@ export class PaymentsService {
     const order = await this.findOwnedOrder(orderId, ctx.branchId);
     if (TERMINAL_STATUSES.includes(order.orderStatus)) {
       httpFail(400, 'Order is already paid, closed, or cancelled');
+    }
+
+    // A bill can be settled in several goes — half cash, half card — so each
+    // capture is checked against what is still owed rather than the total.
+    // Without this the shift would report more money taken than was charged.
+    const remaining = round2(money(order.total).sub(order.amountPaid));
+    if (remaining.lte(0)) httpFail(400, 'This order is already paid in full');
+    if (money(dto.amount).gt(remaining)) {
+      httpFail(400, `Payment exceeds the ${remaining.toFixed(2)} still owed`);
     }
 
     let changeAmount = ZERO;
@@ -163,14 +173,49 @@ export class PaymentsService {
     );
   }
 
-  async closeOrder(ctx: RequestContext, orderId: string) {
+  /// Closes a bill, whether or not the money all came in.
+  ///
+  /// A short close used to be silent: the order went CLOSED with `amountPaid`
+  /// under the total and nothing recorded why, so the difference simply
+  /// vanished between the till and the books. Now the shortfall is written
+  /// off by name — it needs a reason, it remembers who gave it, and the
+  /// amount is kept on the order rather than inferred later by subtracting.
+  async closeOrder(ctx: RequestContext, orderId: string, dto: CloseOrderDto = {}) {
     const order = await this.findOwnedOrder(orderId, ctx.branchId);
     if (TERMINAL_STATUSES.includes(order.orderStatus)) {
       httpFail(400, 'Order is already closed or cancelled');
     }
+
+    const shortfall = round2(money(order.total).sub(order.amountPaid));
+    const isShort = shortfall.gt(0);
+    const reason = dto.writeOffReason?.trim();
+
+    if (isShort && !reason) {
+      httpFail(
+        400,
+        `This bill is ${shortfall.toFixed(2)} short — say why it is being written off`,
+      );
+    }
+    if (!isShort && reason) {
+      // Nothing is owed, so there is nothing to write off. Recording a reason
+      // anyway would put a phantom loss in the books.
+      httpFail(400, 'This bill is paid in full — there is nothing to write off');
+    }
+
     const closed = await this.prisma.order.update({
       where: { id: orderId },
-      data: { orderStatus: 'CLOSED', closedAt: new Date() },
+      data: {
+        orderStatus: 'CLOSED',
+        closedAt: new Date(),
+        ...(isShort
+          ? {
+              writeOffAmount: shortfall,
+              writeOffReason: reason,
+              writeOffBy: ctx.userId,
+              writeOffAt: new Date(),
+            }
+          : {}),
+      },
     });
     await this.tables.releaseIfNoActiveOrders(order.tableId);
     await this.orders.notifyOrderChanged(closed, 'ORDER_UPDATED', closed);

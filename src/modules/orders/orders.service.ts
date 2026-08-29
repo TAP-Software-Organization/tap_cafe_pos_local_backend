@@ -15,6 +15,7 @@ import { buildReceipt, sendTicket } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { TablesService } from '../tables/tables.service';
+import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
@@ -59,7 +60,15 @@ const ORDER_INCLUDE = {
         },
       },
     },
-    orderBy: { sortOrder: 'asc' as const },
+    // Ties broken by when the line was taken, then by id: several dishes
+    // sent together share a sort order, and without a tiebreak the database
+    // is free to hand them back in a different order every time — which
+    // reshuffles the round groups on screen between refreshes.
+    orderBy: [
+      { sortOrder: 'asc' as const },
+      { createdAt: 'asc' as const },
+      { id: 'asc' as const },
+    ],
   },
   orderPromotions: true,
   // Clients list orders without the floor plan in hand — an order card that
@@ -376,12 +385,12 @@ export class OrdersService {
       });
       // An order staff opened is theirs already — it lands OPEN, not PENDING.
       const acceptedAt = this.staffAcceptanceStamp(created);
-      for (const item of dto.items) {
+      for (const [index, item] of dto.items.entries()) {
         const quantity = item.quantity ?? 1;
         if (item.itemType === 'DISH') {
-          await this.addDishItem(ctx.branchId, created.id, item, quantity, acceptedAt);
+          await this.addDishItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index);
         } else {
-          await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt);
+          await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index);
         }
       }
       await this.recomputeTotals(created.id);
@@ -424,11 +433,29 @@ export class OrdersService {
     // confirm it — unless the order has not been accepted at all yet, in
     // which case acceptOrder stamps the whole thing at once.
     const acceptedAt = this.staffAcceptanceStamp(order);
+    const round = await this.nextRound(order.id);
+    const sort = await this.nextSort(order.id);
     const quantity = dto.quantity ?? 1;
     if (dto.itemType === 'DISH') {
-      await this.addDishItem(ctx.branchId, order.id, dto, quantity, acceptedAt);
+      await this.addDishItem(
+        ctx.branchId,
+        order.id,
+        dto,
+        quantity,
+        acceptedAt,
+        round,
+        sort,
+      );
     } else {
-      await this.addComboItem(ctx.branchId, order.id, dto, quantity, acceptedAt);
+      await this.addComboItem(
+        ctx.branchId,
+        order.id,
+        dto,
+        quantity,
+        acceptedAt,
+        round,
+        sort,
+      );
     }
 
     await this.recomputeTotals(order.id);
@@ -447,12 +474,32 @@ export class OrdersService {
     await this.assertCanEditOrder(ctx, order);
 
     const acceptedAt = this.staffAcceptanceStamp(order);
-    for (const item of dto.items) {
+    // One number for the whole submission: a waiter adding three dishes at
+    // once made one trip to the table, not three.
+    const round = await this.nextRound(order.id);
+    const sort = await this.nextSort(order.id);
+    for (const [index, item] of dto.items.entries()) {
       const quantity = item.quantity ?? 1;
       if (item.itemType === 'DISH') {
-        await this.addDishItem(ctx.branchId, order.id, item, quantity, acceptedAt);
+        await this.addDishItem(
+          ctx.branchId,
+          order.id,
+          item,
+          quantity,
+          acceptedAt,
+          round,
+          sort + index,
+        );
       } else {
-        await this.addComboItem(ctx.branchId, order.id, item, quantity, acceptedAt);
+        await this.addComboItem(
+          ctx.branchId,
+          order.id,
+          item,
+          quantity,
+          acceptedAt,
+          round,
+          sort + index,
+        );
       }
     }
 
@@ -475,6 +522,12 @@ export class OrdersService {
     if (!item) throw new NotFoundException('Order item not found');
     await this.assertMayEditItems(ctx, order);
     if (item.cancelledAt) httpFail(400, 'This line was cancelled — it cannot be changed');
+    // Once it is on the table there is nothing left to change about it. The
+    // guest can still refuse it, which is a different thing and goes through
+    // the cancellation flow.
+    if (item.served) {
+      httpFail(400, 'This line was already served — it can only be refused');
+    }
 
     // Once the kitchen has the line, the only quantity change that makes
     // sense is downwards. Asking for more is a new ticket, not a rewritten
@@ -592,7 +645,10 @@ export class OrdersService {
       }
     }
 
-    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    await this.notifyOrderChanged(updated, 'ORDER_ITEM_CHANGED', {
+      ...updated,
+      changedItemName: item.nameSnapshot,
+    });
     return updated;
   }
 
@@ -654,7 +710,10 @@ export class OrdersService {
     }
 
     const updated = await this.findOwned(orderId, ctx.branchId);
-    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCEL_REQUESTED', {
+      ...updated,
+      changedItemName: item.nameSnapshot,
+    });
     return updated;
   }
 
@@ -701,7 +760,10 @@ export class OrdersService {
 
     await this.recomputeTotals(orderId);
     const updated = await this.findOwned(orderId, ctx.branchId);
-    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCELLED', {
+      ...updated,
+      changedItemName: item.nameSnapshot,
+    });
     return updated;
   }
 
@@ -781,7 +843,84 @@ export class OrdersService {
   /// Printing is best-effort, exactly like a kitchen ticket: a branch with no
   /// receipt printer wired up still gets the request recorded, so the demo (or
   /// a cafe whose printer is out of paper) is not stuck.
-  async requestBill(ctx: RequestContext, orderId: string) {
+  /// Which lines go on this bill, and what it comes to.
+  ///
+  /// Omitting the selection bills the whole order, which is what most bills
+  /// are. A table splitting it sends the lines one party is paying for; the
+  /// rest stays on the order for the next paper.
+  ///
+  /// The discount is shared out in proportion rather than recomputed: a
+  /// promotion attaches to the order as a whole, and re-running the engine on
+  /// a subset could hand a table more off than the order ever earned. Service
+  /// is charged on this bill's own food, and delivery only when the whole
+  /// order is on the paper — half a delivery is not a thing.
+  private selectBillLines(
+    order: Awaited<ReturnType<OrdersService['findOwned']>>,
+    lines: BillLineDto[] | undefined,
+  ) {
+    const billable = order.items.filter(isBillable);
+    const byId = new Map(billable.map((i) => [i.id, i]));
+
+    const chosen: { item: (typeof billable)[number]; quantity: number }[] = [];
+    if (!lines || lines.length === 0) {
+      for (const item of billable) chosen.push({ item, quantity: item.quantity });
+    } else {
+      const seen = new Set<string>();
+      for (const line of lines) {
+        const item = byId.get(line.itemId);
+        if (!item) {
+          httpFail(400, 'That dish is not on this order, or is not being charged for');
+        }
+        if (seen.has(line.itemId)) {
+          httpFail(400, 'The same dish is on this bill twice');
+        }
+        seen.add(line.itemId);
+        if (line.quantity > item!.quantity) {
+          httpFail(
+            400,
+            `Only ${item!.quantity} of "${item!.nameSnapshot}" are on the order`,
+          );
+        }
+        chosen.push({ item: item!, quantity: line.quantity });
+      }
+    }
+
+    if (chosen.length === 0) httpFail(400, 'There is nothing to bill for');
+
+    const subtotal = round2(
+      sumMoney(chosen.map((c) => round2(money(c.item.unitPrice).mul(c.quantity)))),
+    );
+
+    const orderSubtotal = money(order.subtotal);
+    const share = orderSubtotal.gt(0) ? subtotal.div(orderSubtotal) : ZERO;
+    const whole = subtotal.equals(orderSubtotal);
+    const discountTotal = whole
+      ? money(order.discountTotal)
+      : round2(money(order.discountTotal).mul(share));
+
+    const taxPercent = order.taxPercent ?? 0;
+    const serviceCharge = round2(
+      subtotal.sub(discountTotal).mul(taxPercent).div(100),
+    );
+    const deliveryFee =
+      whole && order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
+
+    return {
+      lines: chosen,
+      subtotal,
+      discountTotal,
+      serviceCharge,
+      deliveryFee,
+      total: round2(subtotal.sub(discountTotal).add(serviceCharge).add(deliveryFee)),
+      isWholeOrder: whole,
+    };
+  }
+
+  async requestBill(
+    ctx: RequestContext,
+    orderId: string,
+    dto: RequestBillDto = {},
+  ) {
     const order = await this.findOwned(orderId, ctx.branchId);
     if (['CLOSED', 'CANCELLED'].includes(order.orderStatus)) {
       httpFail(400, 'This order is already closed');
@@ -789,6 +928,8 @@ export class OrdersService {
     if (order.items.length === 0) {
       httpFail(400, 'There is nothing to bill for');
     }
+
+    const selection = this.selectBillLines(order, dto.lines);
 
     const [branch, table] = await Promise.all([
       this.prisma.branch.findUniqueOrThrow({ where: { id: ctx.branchId } }),
@@ -803,11 +944,11 @@ export class OrdersService {
       tableLabel: table?.name,
       // A written-off dish is not on the bill, so it is not on the paper
       // either — a guest reading a line they are not paying for would ask.
-      items: order.items.filter(isBillable).map((i) => ({
+      items: selection.lines.map(({ item: i, quantity }) => ({
         name: i.nameSnapshot,
-        quantity: i.quantity,
+        quantity,
         unitPrice: i.unitPrice.toFixed(2),
-        totalPrice: i.totalPrice.toFixed(2),
+        totalPrice: round2(money(i.unitPrice).mul(quantity)).toFixed(2),
         details: [
           ...i.extras.map((e) => `+ ${e.nameSnapshot}`),
           ...i.comboSlots.flatMap((slot) =>
@@ -816,12 +957,12 @@ export class OrdersService {
         ],
       })),
       deliveryAddress: order.deliveryAddress,
-      deliveryFee: order.deliveryFee.toFixed(2),
-      subtotal: order.subtotal.toFixed(2),
-      discountTotal: order.discountTotal.toFixed(2),
-      serviceCharge: order.taxTotal.toFixed(2),
+      deliveryFee: selection.deliveryFee.toFixed(2),
+      subtotal: selection.subtotal.toFixed(2),
+      discountTotal: selection.discountTotal.toFixed(2),
+      serviceCharge: selection.serviceCharge.toFixed(2),
       serviceChargePercent: order.taxPercent ?? 0,
-      total: order.total.toFixed(2),
+      total: selection.total.toFixed(2),
       currency: 'TMT',
     });
 
@@ -842,12 +983,31 @@ export class OrdersService {
       );
     }
 
-    const updated = await this.prisma.order.update({
-      where: { id: order.id },
-      // Keep the first request's time: it is when the guest asked, and
-      // reprinting does not change that.
-      data: { billRequestedAt: order.billRequestedAt ?? new Date() },
-      include: ORDER_INCLUDE,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Remember what went on this paper, so asking for the rest afterwards
+      // opens with the rest already ticked. Capped at the line: a reprint of
+      // something already billed marks it billed, never more than it is.
+      for (const { item, quantity } of selection.lines) {
+        const billed = Math.min(item.quantity, item.billedQuantity + quantity);
+        if (billed !== item.billedQuantity) {
+          await tx.orderItem.update({
+            where: { id: item.id },
+            data: { billedQuantity: billed },
+          });
+        }
+      }
+      return tx.order.update({
+        where: { id: order.id },
+        data: {
+          // Keep the first request's time: it is when the guest asked, and
+          // reprinting does not change that.
+          billRequestedAt: order.billRequestedAt ?? new Date(),
+          // The figure does move on a reprint, though — the cashier may have
+          // picked different dishes this time.
+          billAmount: selection.total,
+        },
+        include: ORDER_INCLUDE,
+      });
     });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
@@ -1011,12 +1171,14 @@ export class OrdersService {
       }
     }
 
-    for (const item of dto.items) {
+    const round = await this.nextRound(orderId);
+    const sort = await this.nextSort(orderId);
+    for (const [index, item] of dto.items.entries()) {
       const quantity = item.quantity ?? 1;
       if (item.itemType === 'DISH') {
-        await this.addDishItem(branchId, orderId, item, quantity, null);
+        await this.addDishItem(branchId, orderId, item, quantity, null, round, sort + index);
       } else {
-        await this.addComboItem(branchId, orderId, item, quantity, null);
+        await this.addComboItem(branchId, orderId, item, quantity, null, round, sort + index);
       }
     }
 
@@ -1045,12 +1207,38 @@ export class OrdersService {
   // Item builders
   // ---------------------------------------------------------------------
 
+  /// The round a new submission belongs to.
+  ///
+  /// One past whatever is already on the order, so everything sent together
+  /// shares a number and a later trip to the table gets its own.
+  private async nextRound(
+    orderId: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<number> {
+    const highest = await db.orderItem.aggregate({
+      where: { orderId },
+      _max: { roundNumber: true },
+    });
+    return (highest._max.roundNumber ?? 0) + 1;
+  }
+
+  /// Where the next submission's first line sits on the order.
+  ///
+  /// Lines are shown in this order, and rows in a table have no order of
+  /// their own — without a number of its own a follow-up dish can come back
+  /// above the one it followed.
+  private async nextSort(orderId: string): Promise<number> {
+    return this.prisma.orderItem.count({ where: { orderId } });
+  }
+
   private async addDishItem(
     branchId: string,
     orderId: string,
     dto: AddItemDto,
     quantity: number,
     acceptedAt: Date | null,
+    roundNumber = 1,
+    sortOrder = 0,
   ) {
     if (!dto.dishId) httpFail(400, 'dishId is required for a DISH item');
     const dish = await this.prisma.dish.findUnique({ where: { id: dto.dishId } });
@@ -1067,6 +1255,8 @@ export class OrdersService {
     await this.prisma.orderItem.create({
       data: {
         orderId,
+        roundNumber,
+        sortOrder,
         lockedAt: acceptedAt,
         itemType: 'DISH',
         dishId: dish!.id,
@@ -1095,6 +1285,8 @@ export class OrdersService {
     dto: AddItemDto,
     quantity: number,
     acceptedAt: Date | null,
+    roundNumber = 1,
+    sortOrder = 0,
   ) {
     if (!dto.comboId) httpFail(400, 'comboId is required for a COMBO item');
     const { slotBuilds, unitPrice, basePrice, nameEn, imageId } = await this.buildComboSlots(
@@ -1106,6 +1298,8 @@ export class OrdersService {
     await this.prisma.orderItem.create({
       data: {
         orderId,
+        roundNumber,
+        sortOrder,
         lockedAt: acceptedAt,
         itemType: 'COMBO',
         comboId: dto.comboId,
@@ -1412,6 +1606,8 @@ export class OrdersService {
             total,
             taxPercent: serviceChargeApplied,
             billRequestedAt: billStillValid,
+            // The paper and the figure it asked for go together.
+            billAmount: billStillValid === null ? null : order.billAmount,
             updatedAt: new Date(),
           },
         });
@@ -1466,7 +1662,19 @@ export class OrdersService {
   /// a waiter is already doing.
   async notifyOrderChanged(
     order: { branchId: string; tableId: string | null },
-    type: 'NEW_ORDER_PENDING' | 'ORDER_UPDATED' | 'GUEST_ITEMS_ADDED',
+    type:
+      | 'NEW_ORDER_PENDING'
+      | 'ORDER_UPDATED'
+      | 'GUEST_ITEMS_ADDED'
+      // Told apart from ORDER_UPDATED on purpose: status moving along is
+      // routine, but a dish being taken off or rewritten is something the
+      // waiter carrying it has to hear about.
+      | 'ORDER_ITEM_CANCELLED'
+      | 'ORDER_ITEM_CHANGED'
+      // The other direction: a waiter has asked for a dish to come off and
+      // the money decision is the cashier's. Nobody is coming to the till to
+      // say so, so the console has to raise it on its own.
+      | 'ORDER_ITEM_CANCEL_REQUESTED',
     payload: unknown,
   ): Promise<void> {
     const assignedWaiterIds = order.tableId
