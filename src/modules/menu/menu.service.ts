@@ -3,6 +3,13 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
+import {
+  bestDishDiscount,
+  bxgyDisplays,
+  scheduleActive,
+  DisplayPromo,
+  NamedRef,
+} from '../promotions/promotion-display';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -525,7 +532,7 @@ export class MenuService {
   /// since a combo could belong to zero categories and would otherwise be
   /// undiscoverable.
   async getCatalog(ctx: RequestContext) {
-    const [categories, dishes, combos] = await Promise.all([
+    const [categories, dishes, combos, promotions] = await Promise.all([
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
@@ -561,19 +568,33 @@ export class MenuService {
           image: true,
         },
       }),
+      this.prisma.promotion.findMany({
+        where: { branchId: ctx.branchId, isActive: true },
+        include: { targets: true },
+      }),
     ]);
+
+    // Display-only promotions active right now (by schedule) — used to badge
+    // dish cards and list buy_x_get_y offers per category.
+    const now = new Date();
+    const activePromos = (promotions as unknown as DisplayPromo[]).filter((p) =>
+      scheduleActive(p, now),
+    );
 
     const categoriesWithImage = categories.map((c) => this.withImageUrl(c));
 
     const dishesWithExtras = dishes.map((dish) => {
       const { dishesExtras, dishCategories, image, ...rest } = dish;
+      const categoryIds = dishCategories.map((dc) => dc.categoryId);
       return {
         ...rest,
-        categoryIds: dishCategories.map((dc) => dc.categoryId),
+        categoryIds,
         imageUrl: imageUrl(image),
         extras: dishesExtras
           .filter((de) => de.extra.isActive)
           .map((de) => this.withImageUrl(de.extra)),
+        // Display-only discount badge (null when nothing applies right now).
+        discount: bestDishDiscount(rest.price, rest.id, categoryIds, activePromos),
       };
     });
     const combosWithCategoryIds = combos.map((c) => this.toComboResponse(c));
@@ -622,7 +643,31 @@ export class MenuService {
       } as unknown as (typeof categoriesWithContent)[number]);
     }
 
-    return { categories: categoriesWithContent, combos: combosWithCategoryIds };
+    // Resolve target names so buy_x_get_y cards can say what to buy and get.
+    const dishNameById = new Map<string, NamedRef>(
+      dishes.map((d) => [d.id, { nameEn: d.nameEn, nameRu: d.nameRu, nameTm: d.nameTm }]),
+    );
+    const categoryNameById = new Map<string, NamedRef>(
+      categories.map((c) => [c.id, { nameEn: c.nameEn, nameRu: c.nameRu, nameTm: c.nameTm }]),
+    );
+    const comboNameById = new Map<string, NamedRef>(
+      combos.map((c) => [c.id, { nameEn: c.nameEn, nameRu: c.nameRu, nameTm: c.nameTm }]),
+    );
+    const resolveTargetName = (t: DisplayPromo['targets'][number]): NamedRef | null => {
+      if (t.dishId) return dishNameById.get(t.dishId) ?? null;
+      if (t.categoryId) return categoryNameById.get(t.categoryId) ?? null;
+      if (t.comboId) return comboNameById.get(t.comboId) ?? null;
+      return null;
+    };
+
+    return {
+      categories: categoriesWithContent,
+      combos: combosWithCategoryIds,
+      // Only buy_x_get_y here — percent/fixed item promos already show as
+      // badges on the dish cards. Each carries resolved buy/get lines so the
+      // client can render "buy 2 X → get 1 Y free".
+      promotions: bxgyDisplays(activePromos, resolveTargetName),
+    };
   }
 
   // ---------------------------------------------------------------------

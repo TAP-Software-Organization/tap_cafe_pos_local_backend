@@ -1,0 +1,67 @@
+import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { PrismaClient } from '@prisma/client';
+import { JwtService } from '@nestjs/jwt';
+import { AppModule } from '../src/app.module';
+import { RequestContext } from '../src/common/types/request-context';
+
+/// Boots the real application against the test database, wired the same way
+/// `main.ts` wires it — the validation pipe included, since half of what these
+/// tests check is that bad input is refused.
+export class AppFixture {
+  app!: INestApplication;
+  prisma!: PrismaClient;
+  private jwt!: JwtService;
+  private tables: string[] = [];
+
+  async start(): Promise<void> {
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    this.app = moduleRef.createNestApplication();
+    this.app.useGlobalPipes(
+      new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true }),
+    );
+    await this.app.init();
+    // Listen once, on a port the OS picks. Without this supertest opens and
+    // closes the server around every single request, and the socket.io
+    // gateway riding on the same HTTP server turns that churn into the
+    // occasional "socket hang up" on whichever endpoint emits an event.
+    await this.app.listen(0);
+
+    this.jwt = this.app.get(JwtService);
+    this.prisma = new PrismaClient();
+    await this.prisma.$connect();
+  }
+
+  async stop(): Promise<void> {
+    await this.prisma?.$disconnect();
+    await this.app?.close();
+  }
+
+  /// A bearer token for an arbitrary context. Beats logging in through the API
+  /// in every test — the point here is what the endpoints do with a role, not
+  /// how a PIN is checked.
+  tokenFor(ctx: RequestContext): string {
+    return this.jwt.sign(ctx);
+  }
+
+  /// Empties every table, leaving the schema alone. The list comes from the
+  /// database rather than being written out here, so adding a model never
+  /// leaves a test polluted by yesterday's rows.
+  async reset(): Promise<void> {
+    if (this.tables.length === 0) {
+      const rows = await this.prisma.$queryRaw<{ tablename: string }[]>`
+        SELECT tablename FROM pg_tables
+         WHERE schemaname = 'public'
+           AND tablename <> '_prisma_migrations'
+      `;
+      this.tables = rows.map((r) => `"${r.tablename}"`);
+    }
+
+    await this.prisma.$executeRawUnsafe(
+      `TRUNCATE TABLE ${this.tables.join(', ')} RESTART IDENTITY CASCADE`,
+    );
+  }
+}

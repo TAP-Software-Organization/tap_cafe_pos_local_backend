@@ -110,8 +110,13 @@ export class PromotionsService {
           amount: dto.amount,
           maxDiscountAmount: dto.maxDiscountAmount,
           maxRewardSets: dto.maxRewardSets,
-          startsAt: dto.startsAt ? new Date(dto.startsAt) : undefined,
-          endsAt: dto.endsAt ? new Date(dto.endsAt) : undefined,
+          // `undefined` leaves the column alone, explicit `null` clears it —
+          // without the distinction a campaign window could be set but never
+          // removed. Every other nullable field below already passes `null`
+          // straight through.
+          startsAt:
+            dto.startsAt !== undefined ? (dto.startsAt ? new Date(dto.startsAt) : null) : undefined,
+          endsAt: dto.endsAt !== undefined ? (dto.endsAt ? new Date(dto.endsAt) : null) : undefined,
           daysOfWeek: dto.daysOfWeek,
           timeFromMinutes: dto.timeFromMinutes,
           timeToMinutes: dto.timeToMinutes,

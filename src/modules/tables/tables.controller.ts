@@ -25,6 +25,7 @@ import { TableQueryDto } from './dto/table-query.dto';
 import { AssignWaiterDto } from './dto/assign-waiter.dto';
 import { AssignTablesDto } from './dto/assign-tables.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
+import { SetTableStatusDto } from './dto/set-table-status.dto';
 
 @ApiTags('tables')
 @Controller('tables')
@@ -99,6 +100,21 @@ export class TablesController {
   @ApiOperation({ summary: 'Delete a table' })
   deleteTable(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.tablesService.deleteTable(ctx, id);
+  }
+
+  @Patch('tables/:id/status')
+  @RequirePermission('tables.set_status')
+  @ApiOperation({
+    summary: 'Set table floor status (FREE / OCCUPIED / RESERVED)',
+    description:
+      'Waiters may only change tables they are assigned to. Cashiers and branch admins may change any table.',
+  })
+  setTableStatus(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetTableStatusDto,
+  ) {
+    return this.tablesService.setTableStatus(ctx, id, dto);
   }
 
   // Waiter assignment
