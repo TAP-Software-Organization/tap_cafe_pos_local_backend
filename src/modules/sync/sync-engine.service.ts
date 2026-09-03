@@ -46,10 +46,18 @@ export class SyncEngineService {
 
   /**
    * Changes this node authored after `sinceId`, oldest first — the pull feed.
-   * When `branchId` is given, only rows scoped to that branch are served
-   * (downstream isolation on a shared multi-tenant remote). Branch-agnostic
-   * rows (no branch_id column, or DELETEs) are served to every branch — a
-   * DELETE the peer doesn't have is a harmless no-op there.
+   *
+   * When `branchId` is given, only rows belonging to that branch are served.
+   * The branch is resolved at capture time (sync_row_branch) rather than read
+   * off the payload, because 21 of the 34 syncable tables have no branch_id of
+   * their own and most of them are children — an order_item or a
+   * promotion_target belongs to whichever branch owns its parent. Serving those
+   * to every cafe is not merely noisy: the row references a parent the cafe
+   * does not have, the foreign key fails, and its queue stops behind it.
+   *
+   * Rows that resolve to no branch are genuinely shared (permissions, roles,
+   * tenants) and still go everywhere, as do DELETEs, which carry no payload — a
+   * DELETE for a row the peer never had is a harmless no-op.
    */
   async serve(
     sinceId: bigint,
@@ -62,8 +70,8 @@ export class SyncEngineService {
         WHERE origin = $1 AND id > $2
           AND ($4::text IS NULL
                OR payload IS NULL
-               OR NOT (payload ? 'branch_id')
-               OR payload->>'branch_id' = $4)
+               OR branch_id IS NULL
+               OR branch_id = $4::uuid)
         ORDER BY id ASC
         LIMIT $3`,
       this.selfNode,
