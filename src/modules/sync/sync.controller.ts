@@ -10,6 +10,7 @@ import {
 import { ApiTags } from '@nestjs/swagger';
 import { Inject } from '@nestjs/common';
 import { SyncEngineService } from './sync-engine.service';
+import { SyncTokensService } from './sync-tokens.service';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 import { fromWire, toWire } from './sync.types';
@@ -27,6 +28,7 @@ import type { PullResponse, PushRequest, PushResponse } from './sync.types';
 export class SyncController {
   constructor(
     private readonly engine: SyncEngineService,
+    private readonly tokens: SyncTokensService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -47,7 +49,7 @@ export class SyncController {
 
   @Post('push')
   async push(@Headers('authorization') auth: string, @Body() body: PushRequest): Promise<PushResponse> {
-    this.assertToken(auth);
+    await this.resolveBranch(auth);
     const entries = (body.entries ?? []).map(fromWire);
     const res = await this.engine.apply(entries, body.node);
     return {
@@ -64,7 +66,10 @@ export class SyncController {
     @Query('wait') wait = '0',
     @Query('branch') branch?: string,
   ): Promise<PullResponse> {
-    this.assertToken(auth);
+    // The credential decides the branch; `branch` is honoured only while the
+    // shared secret is still in use, before any per-branch token exists.
+    const scoped = await this.resolveBranch(auth);
+    const branchId = scoped ?? branch;
     const sinceId = BigInt(since);
     const waitMs = Math.min(Number(wait) || 0, 60) * 1000;
     const deadline = Date.now() + waitMs;
@@ -73,7 +78,7 @@ export class SyncController {
     // deadline so remote-authored changes reach the client near-instantly.
     // eslint-disable-next-line no-constant-condition
     while (true) {
-      const entries = await this.engine.serve(sinceId, undefined, branch);
+      const entries = await this.engine.serve(sinceId, undefined, branchId);
       if (entries.length > 0 || Date.now() >= deadline) {
         const nextCursor = entries.length ? entries[entries.length - 1].id : sinceId;
         return { entries: entries.map(toWire), nextCursor: nextCursor.toString() };
@@ -82,10 +87,16 @@ export class SyncController {
     }
   }
 
-  private assertToken(auth?: string) {
-    const expected = this.cfg.branchToken;
-    if (!expected) throw new UnauthorizedException('sync server token not configured');
-    const got = (auth ?? '').replace(/^Bearer\s+/i, '');
-    if (got !== expected) throw new UnauthorizedException('invalid sync token');
+  /**
+   * Verifies the credential and returns the branch it speaks for.
+   *
+   * Callers must scope their query to the returned branch rather than to one
+   * the request asked for; that is what stops a cafe reading another's feed.
+   */
+  private async resolveBranch(auth?: string): Promise<string | null> {
+    const token = (auth ?? '').replace(/^Bearer\s+/i, '');
+    const resolved = await this.tokens.resolve(token);
+    if (!resolved) throw new UnauthorizedException('invalid sync token');
+    return resolved.branchId;
   }
 }

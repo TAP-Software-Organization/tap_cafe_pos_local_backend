@@ -9,6 +9,7 @@ import {
 import type { Server, Socket } from 'socket.io';
 import { SyncEngineService } from './sync-engine.service';
 import { SyncNotifyService } from './sync-notify.service';
+import { SyncTokensService } from './sync-tokens.service';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 import { fromWire, toWire } from './sync.types';
@@ -34,6 +35,7 @@ export class SyncGateway implements OnModuleInit, OnGatewayConnection, OnGateway
   constructor(
     private readonly engine: SyncEngineService,
     private readonly notify: SyncNotifyService,
+    private readonly tokens: SyncTokensService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -50,15 +52,19 @@ export class SyncGateway implements OnModuleInit, OnGatewayConnection, OnGateway
     this.log.log('sync gateway ready on /sync');
   }
 
-  handleConnection(client: Socket) {
+  async handleConnection(client: Socket) {
     const auth = (client.handshake.auth ?? {}) as Record<string, string>;
     if (this.cfg.role !== 'server') return client.disconnect();
-    // One shared branch credential, same as the HTTP transport presents.
-    if (!this.cfg.branchToken || auth.token !== this.cfg.branchToken) {
+
+    const resolved = await this.tokens.resolve(auth.token).catch(() => null);
+    if (!resolved) {
       this.log.warn('sync socket rejected: bad token');
       return client.disconnect();
     }
-    const branchId = auth.branchId || '';
+    // The branch comes from the credential, not from the handshake — a cafe
+    // cannot ask to be a different one. Only while no per-branch token has been
+    // issued does the shared secret let the client name itself.
+    const branchId = resolved.branchId ?? auth.branchId ?? '';
     client.data.branchId = branchId;
     client.data.node = auth.node || 'local';
     if (branchId) client.join(`sync:${branchId}`);

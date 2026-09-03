@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { SyncEngineService } from './sync-engine.service';
 import { SyncClientService } from './sync-client.service';
 import { SyncNotifyService } from './sync-notify.service';
+import { SyncTokensService } from './sync-tokens.service';
 import { SyncGateway } from './sync.gateway';
 import { SyncController } from './sync.controller';
 import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
@@ -24,9 +25,10 @@ import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
     },
     SyncEngineService,
     SyncNotifyService,
+    SyncTokensService,
     SyncClientService,
     SyncGateway,
   ],
-  exports: [SyncEngineService, SyncClientService],
+  exports: [SyncEngineService, SyncClientService, SyncTokensService],
 })
 export class SyncModule {}

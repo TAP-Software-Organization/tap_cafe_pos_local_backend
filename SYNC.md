@@ -97,7 +97,7 @@ Set these on the **local backend** (client):
 | `SYNC_PEER` | `remote` | the peer's origin label |
 | `SYNC_ENABLED` | `true` | master switch for the client loops |
 | `REMOTE_SYNC_URL` | — | remote base URL, e.g. `https://api.shuglabilim.com/api` |
-| `BRANCH_SYNC_TOKEN` | — | shared branch node credential |
+| `BRANCH_SYNC_TOKEN` | — | this branch's own credential (see below) |
 | `SYNC_BRANCH_ID` | — | this branch's id; scopes the downstream pull on a shared remote |
 | `SYNC_TRANSPORT` | `socket` | `socket` or `http` |
 | `SYNC_PUSH_INTERVAL_MS` | `500` | backstop gap between upstream drains |
@@ -114,6 +114,34 @@ On the **remote** (`tap_cafe_pos_backend` gateway): set `SYNC_ROLE=server`,
 `prisma/sql/sync_engine.sql` to its database.
 
 ---
+
+## Credentials
+
+Each cafe holds its own token, and **the token decides which branch it is** — the
+server ignores whatever branch the client names in its handshake. A credential
+lifted from one till therefore reads that cafe's feed and no other, and cannot
+be pointed at a different branch by editing a config file.
+
+Issue one on the node that accepts the connections (the remote):
+
+```bash
+npx ts-node -r tsconfig-paths/register scripts/sync-token.ts issue <branchId> "till 1"
+npx ts-node -r tsconfig-paths/register scripts/sync-token.ts list
+npx ts-node -r tsconfig-paths/register scripts/sync-token.ts revoke <tokenId>
+```
+
+The plaintext is printed once and stored only as a sha256 hash, so a dump of
+`sync_branch_tokens` is not a copy of the estate's credentials. Lose one and you
+issue another; a branch may hold several at once, which is what makes rotation
+possible without an outage — issue the new token, move the box onto it, revoke
+the old.
+
+Until the first token is issued the old shared `BRANCH_SYNC_TOKEN` still works,
+so an existing deployment keeps syncing across the upgrade. From the moment one
+exists the shared secret stops being accepted — otherwise issuing tokens would
+add a lock while leaving the door open.
+
+`SYNC_BRANCH_ID` becomes unnecessary once a per-branch token is in use.
 
 ## Observability
 
