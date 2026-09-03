@@ -30,10 +30,14 @@ ALTER TABLE "orders"
   ALTER COLUMN "order_status" SET DEFAULT 'OPEN';
 DROP TYPE "OrderStatus_old";
 
+-- PENDING is excluded for the same reason as in the migration that first
+-- created this index: a PENDING order is one a customer placed and nobody has
+-- accepted, and several guests can scan one table's QR before staff touch any
+-- of them. Rebuilding it without that exclusion fails against real data.
 CREATE UNIQUE INDEX "orders_one_active_per_table"
   ON "orders" ("table_id")
   WHERE "table_id" IS NOT NULL
-    AND "order_status" NOT IN ('CLOSED', 'CANCELLED');
+    AND "order_status" NOT IN ('CLOSED', 'CANCELLED', 'PENDING');
 
 ALTER TYPE "TableStatus" RENAME TO "TableStatus_old";
 CREATE TYPE "TableStatus" AS ENUM ('FREE', 'OCCUPIED', 'RESERVED');
