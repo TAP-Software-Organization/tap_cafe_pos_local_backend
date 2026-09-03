@@ -24,8 +24,4 @@ export class CreateExtraDto {
   @IsNumber()
   priceDelta?: number;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsUUID()
-  imageId?: string;
 }

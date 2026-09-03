@@ -229,21 +229,18 @@ export class MenuService {
 
   listExtras(ctx: RequestContext) {
     return this.prisma.extra
-      .findMany({ where: { branchId: ctx.branchId }, include: { image: true } })
-      .then((extras) => extras.map((e) => this.withImageUrl(e)));
+      .findMany({ where: { branchId: ctx.branchId } });
   }
 
   createExtra(ctx: RequestContext, dto: CreateExtraDto) {
     return this.prisma.extra
-      .create({ data: { branchId: ctx.branchId, ...dto }, include: { image: true } })
-      .then((extra) => this.withImageUrl(extra));
+      .create({ data: { branchId: ctx.branchId, ...dto } });
   }
 
   async updateExtra(ctx: RequestContext, id: string, dto: UpdateExtraDto) {
     await this.findOwned('extra', id, ctx.branchId);
     return this.prisma.extra
-      .update({ where: { id }, data: dto, include: { image: true } })
-      .then((extra) => this.withImageUrl(extra));
+      .update({ where: { id }, data: dto });
   }
 
   async deleteExtra(ctx: RequestContext, id: string) {
@@ -471,7 +468,7 @@ export class MenuService {
         isComboOnly: false,
       },
       include: {
-        dishesExtras: { include: { extra: { include: { image: true } } } },
+        dishesExtras: { include: { extra: true } },
         dishCategories: true,
         image: true,
       },
@@ -484,9 +481,7 @@ export class MenuService {
         ...rest,
         categoryIds: dishCategories.map((dc) => dc.categoryId),
         imageUrl: imageUrl(image),
-        extras: dishesExtras
-          .filter((de) => de.extra.isActive)
-          .map((de) => this.withImageUrl(de.extra)),
+        extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
       };
     }
 
@@ -541,7 +536,7 @@ export class MenuService {
       this.prisma.dish.findMany({
         where: { branchId: ctx.branchId, isActive: true, deletedAt: null },
         include: {
-          dishesExtras: { include: { extra: { include: { image: true } } } },
+          dishesExtras: { include: { extra: true } },
           dishCategories: true,
           image: true,
         },
@@ -590,9 +585,7 @@ export class MenuService {
         ...rest,
         categoryIds,
         imageUrl: imageUrl(image),
-        extras: dishesExtras
-          .filter((de) => de.extra.isActive)
-          .map((de) => this.withImageUrl(de.extra)),
+        extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
         // Display-only discount badge (null when nothing applies right now).
         discount: bestDishDiscount(rest.price, rest.id, categoryIds, activePromos),
       };

@@ -60,7 +60,6 @@ export class ImageUploadService {
             categories: true,
             dishes: true,
             combos: true,
-            extras: true,
           },
         },
       },
@@ -72,8 +71,7 @@ export class ImageUploadService {
     const attached =
       image!._count.categories +
       image!._count.dishes +
-      image!._count.combos +
-      image!._count.extras;
+      image!._count.combos;
     if (attached > 0) {
       httpFail(409, 'Image is still attached to a menu item — clear or replace imageId first');
     }
@@ -96,7 +94,6 @@ export class ImageUploadService {
             categories: true,
             dishes: true,
             combos: true,
-            extras: true,
             orderItems: true,
             childImages: true,
           },
@@ -109,7 +106,6 @@ export class ImageUploadService {
       image._count.categories +
       image._count.dishes +
       image._count.combos +
-      image._count.extras +
       image._count.orderItems +
       image._count.childImages;
     if (stillUsed > 0) return;

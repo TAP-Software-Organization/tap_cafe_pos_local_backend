@@ -138,11 +138,28 @@ enum TableStatus {
 /// A local install serves exactly one tenant (the cafe company that owns
 /// this branch) — this row is seeded once at provisioning, never created
 /// via an API the way remote's platform/tenants endpoint does.
+/// Whether an order-level discount is a percentage or a flat amount.
+enum DiscountType {
+  PERCENT
+  FIXED
+}
+
+/// Tenant billing tier, mirrored from the remote so both sides carry it.
+enum SubscriptionType {
+  TRIAL
+  BASIC
+  PRO
+}
+
 model Tenant {
   id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name      String       @db.VarChar(250)
   logoUrl   String?      @map("logo_url") @db.VarChar(500)
   status    TenantStatus @default(ACTIVE)
+  /// Billing, owned by the remote — the cafe never changes these itself.
+  ownerUserId      String?          @map("owner_user_id") @db.Uuid
+  subscriptionType SubscriptionType @default(TRIAL) @map("subscription_type")
+  trialExpiresAt   DateTime?        @map("trial_expires_at") @db.Timestamptz(6)
   createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
 
   users     User[]
@@ -167,6 +184,7 @@ model Branch {
   isActive                Boolean  @default(true) @map("is_active")
   allowMixedPayments      Boolean  @default(true) @map("allow_mixed_payments")
   takeawayEnabled         Boolean  @default(true) @map("takeaway_enabled")
+  deliveryEnabled         Boolean  @default(false) @map("delivery_enabled")
   serviceTaxPercent       Float?   @map("service_tax_percent")
   /// Upper bound on the total promotion discount per order, as a percent of
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
@@ -208,6 +226,9 @@ model User {
   username      String?  @db.VarChar(50)
   isActive      Boolean  @default(true) @map("is_active")
   mustChangePin Boolean  @default(true) @map("must_change_pin")
+  /// Set on staff of the platform operator rather than a cafe.
+  isPlatformUser Boolean @default(false) @map("is_platform_user")
+  phoneVerified  Boolean @default(true)  @map("phone_verified")
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                        Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -423,9 +444,10 @@ model Category {
   isActive         Boolean @default(true) @map("is_active")
 
   branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  image           Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
   parentCategory   Category?         @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
   childCategories  Category[]        @relation("CategoryParent")
-  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
   dishCategories   DishCategory[]
   comboCategories  ComboCategory[]
   promotionTargets PromotionTarget[]
@@ -444,7 +466,6 @@ model Image {
   categories  Category[]
   dishes      Dish[]
   combos      Combo[]
-  extras      Extra[]
   orderItems  OrderItem[]
 
   @@map("images")
@@ -471,10 +492,17 @@ model Dish {
   isActive         Boolean   @default(true) @map("is_active")
   isNew            Boolean   @default(false) @map("is_new")
   isComboOnly      Boolean   @default(false) @map("is_combo_only")
+  /// The remote's single primary category. dishCategories stays the source of
+  /// truth for membership; this exists so both sides carry the same shape.
+  categoryId       String?   @map("category_id") @db.Uuid
+  /// Off the menu today without being deleted — the kitchen ran out.
+  isStoplisted     Boolean   @default(false) @map("is_stoplisted")
+  stoplistedAt     DateTime? @map("stoplisted_at") @db.Timestamptz(6)
   deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
 
   branch                    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+
+  image                    Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
   kitchenStation            KitchenStation?            @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
   dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
@@ -489,7 +517,6 @@ model Dish {
 model Extra {
   id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId   String  @map("branch_id") @db.Uuid
-  imageId    String? @map("image_id") @db.Uuid
   nameEn     String  @map("name_en") @db.VarChar(50)
   nameRu     String? @map("name_ru") @db.VarChar(50)
   nameTm     String? @map("name_tm") @db.VarChar(50)
@@ -497,7 +524,6 @@ model Extra {
   isActive   Boolean @default(true) @map("is_active")
 
   branch                         Branch                          @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  image                          Image?                          @relation(fields: [imageId], references: [id], onDelete: SetNull)
   dishesExtras                   DishExtra[]
   orderItemExtras                OrderItemExtra[]
   orderItemComboSlotOptionExtras OrderItemComboSlotOptionExtra[]
@@ -546,7 +572,8 @@ model Combo {
   deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
 
   branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+
+  image           Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
   slots            ComboSlot[]
   orderItems       OrderItem[]
   comboCategories  ComboCategory[]
@@ -665,6 +692,17 @@ model Order {
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
   deliveryFee     Decimal     @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  /// Where the courier is actually going, when the guest dropped a pin rather
+  /// than only typing an address.
+  deliveryLat     Float?      @map("delivery_lat")
+  deliveryLng     Float?      @map("delivery_lng")
+  deliveryNote    String?     @map("delivery_note") @db.VarChar(250)
+  /// When the cafe expects the order to be ready or delivered.
+  estimatedAt     DateTime?   @map("estimated_at") @db.Timestamptz(6)
+  /// An order-level discount, distinct from discountTotal, which is the money
+  /// that promotions and this discount together took off.
+  discountType    DiscountType? @map("discount_type")
+  discountValue   Decimal?      @map("discount_value") @db.Decimal(10, 2)
   subtotal        Decimal     @default(0) @db.Decimal(10, 2)
   discountTotal   Decimal     @default(0) @map("discount_total") @db.Decimal(10, 2)
   taxPercent      Float?      @map("tax_percent")
@@ -796,6 +834,9 @@ model OrderItem {
   image          Image?               @relation(fields: [imageIdSnapshot], references: [id], onDelete: SetNull)
   extras         OrderItemExtra[]
   comboSlots     OrderItemComboSlot[]
+  /// Serves the "what is still live on this order" read, which filters
+  /// cancelled lines out on every kitchen and bill query.
+  @@index([orderId, cancelledAt])
 
   @@map("order_items")
 }
@@ -868,6 +909,8 @@ model OrderPayment {
   cardLastFour String?       @map("card_last_four") @db.VarChar(4)
   cardBrand    String?       @map("card_brand") @db.VarChar(25)
   status       PaymentStatus @default(CAPTURED)
+  /// Remote-only feature; carried so the row replicates intact.
+  giftCardId   String?       @map("gift_card_id") @db.Uuid
   refundOf     String?       @map("refund_of") @db.Uuid
   refundReason String?       @map("refund_reason") @db.Text
   createdBy    String        @map("created_by") @db.Uuid

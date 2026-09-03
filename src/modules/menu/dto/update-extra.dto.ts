@@ -30,8 +30,4 @@ export class UpdateExtraDto {
   @IsBoolean()
   isActive?: boolean;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsUUID()
-  imageId?: string;
 }
