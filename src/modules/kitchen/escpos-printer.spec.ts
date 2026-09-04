@@ -1,5 +1,7 @@
 import {
   ROLL_WIDTH,
+  blockingFault,
+  decodeStatus,
   buildAmendTicket,
   buildCancelTicket,
   buildReceipt,
@@ -12,7 +14,7 @@ import {
 /// is the ink on the paper, which is what these assertions are about.
 function visibleLines(ticket: string): string[] {
   return ticket
-    .replace(/\x1b@|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\./g, '')
+    .replace(/\x1b@|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g, '')
     .split('\n');
 }
 
@@ -81,11 +83,14 @@ describe('the receipt', () => {
     const lines = visibleLines(receipt());
 
     for (const label of ['Subtotal', 'Service 10%', 'TOTAL']) {
-      const line = lines.find((l) => l.startsWith(label));
+      const line = lines.find((l) => l.includes(label));
       expect(line).toBeDefined();
       expect(line!).toHaveLength(ROLL_WIDTH);
     }
-    expect(lines.find((l) => l.startsWith('TOTAL'))!.endsWith('48.40 TMT')).toBe(true);
+    // The summary merges the figure columns, so a total with its currency fits.
+    const total = lines.find((l) => l.includes('TOTAL'))!;
+    expect(total.split('│')).toHaveLength(4);
+    expect(total.split('│')[2].trim()).toBe('48.40 TMT');
   });
 
   it('never runs a line past the width of the roll', () => {
@@ -110,7 +115,85 @@ describe('the receipt', () => {
     }
   });
 
-  it('keeps the price of a name too long to share its line', () => {
+  it('rules the items into a real table', () => {
+    const lines = visibleLines(receipt());
+    const heading = lines.find((l) => l.includes('Item'))!;
+    const row = lines.find((l) => l.includes('Lemonade'))!;
+
+    // Top, header rule, the merge into the summary, and the bottom.
+    expect(lines).toContain('┌─────────────────────┬─────┬────────┬─────────┐');
+    expect(lines.some((l) => l.startsWith('├') && l.includes('┼'))).toBe(true);
+    expect(lines.some((l) => l.startsWith('└'))).toBe(true);
+
+    // Every vertical lines up, on the heading and on the row alike.
+    const bars = (line: string) =>
+      [...line].map((c, i) => (c === '│' ? i : -1)).filter((i) => i >= 0);
+    expect(bars(row)).toEqual(bars(heading));
+    expect(bars(row)).toHaveLength(5);
+  });
+
+  it('rules between one item and the next, but not before the first', () => {
+    // An item can run to several lines, so without a rule two of them read as
+    // one — and a rule under the heading followed by another would print as a
+    // double line with an empty row between.
+    const lines = visibleLines(
+      receipt({
+        items: [
+          { name: 'Lemonade', quantity: 2, unitPrice: '22.00', totalPrice: '44.00', details: [] },
+          { name: 'Espresso', quantity: 1, unitPrice: '18.00', totalPrice: '18.00', details: [] },
+        ],
+      }),
+    );
+
+    const divider = '├─────────────────────┼─────┼────────┼─────────┤';
+    const at = (text: string) => lines.findIndex((l) => l.includes(text));
+
+    // One under the heading, one between the two items — and no more.
+    expect(lines.filter((l) => l === divider)).toHaveLength(2);
+    expect(at('Lemonade')).toBe(at('Item') + 2);
+    expect(lines[at('Espresso') - 1]).toBe(divider);
+  });
+
+  it('closes the gap between rows so the verticals join up', () => {
+    // At the default spacing the printer leaves dots between rows and every
+    // vertical prints as a dash. The tight spacing is set for the table only:
+    // a double-height line elsewhere needs the room the default gives it.
+    const printed = receipt();
+    const tight = printed.indexOf('\x1b3\x18');
+    const restored = printed.indexOf('\x1b2');
+
+    expect(tight).toBeGreaterThan(-1);
+    expect(tight).toBeLessThan(printed.indexOf('┌'));
+    expect(restored).toBeGreaterThan(printed.indexOf('┘'));
+  });
+
+  it('right-aligns each figure in its own column', () => {
+    const lines = visibleLines(receipt());
+    const row = lines.find((l) => l.includes('Lemonade'))!;
+    const cells = row.split('│').slice(1, -1);
+
+    expect(cells).toHaveLength(4);
+    expect(cells[0].trim()).toBe('Lemonade');
+    expect(cells[1].trim()).toBe('2');
+    expect(cells[2].trim()).toBe('22.00');
+    expect(cells[3].trim()).toBe('44.00');
+    // Right-aligned means one space of padding after the figure, no more.
+    for (const money of cells.slice(1)) expect(money.endsWith(' ')).toBe(true);
+  });
+
+  it('carries the unit price for every line, not only the multiples', () => {
+    // In a table the column has to be filled or the figures below it shift.
+    const single = receipt({
+      items: [
+        { name: 'Lemonade', quantity: 1, unitPrice: '22.00', totalPrice: '22.00', details: [] },
+      ],
+    });
+    const row = visibleLines(single).find((l) => l.includes('Lemonade'))!;
+    expect(row).toContain('22.00');
+    expect(row).toHaveLength(ROLL_WIDTH);
+  });
+
+  it('keeps the frame square when a name has to wrap', () => {
     const lines = visibleLines(
       receipt({
         items: [
@@ -119,24 +202,28 @@ describe('the receipt', () => {
             quantity: 3,
             unitPrice: '120.00',
             totalPrice: '360.00',
-            details: [],
+            details: ['Extra: an unusually long modifier name'],
           },
         ],
       }),
     );
 
-    expect(lines.some((l) => l.trimEnd().endsWith('360.00'))).toBe(true);
+    // Every framed line is the same width, wrapped continuations included.
+    for (const line of lines.filter((l) => l.startsWith('│'))) {
+      expect(line).toHaveLength(ROLL_WIDTH);
+      expect(line.endsWith('│')).toBe(true);
+    }
+    // The figures stay on the first line of the item, not on its wrap.
+    const wrapped = lines.find((l) => l.includes('vegetables'))!;
+    expect(wrapped.split('│').slice(2, -1).every((c) => c.trim() === '')).toBe(true);
   });
 
-  it('shows the unit price only when there is more than one', () => {
-    expect(receipt()).toContain('@ 22.00');
-
-    const single = receipt({
-      items: [
-        { name: 'Lemonade', quantity: 1, unitPrice: '22.00', totalPrice: '22.00', details: [] },
-      ],
-    });
-    expect(single).not.toContain('@ 22.00');
+  it('draws the box in characters the code page can print', () => {
+    // The frame is drawn with PC866's box-drawing glyphs; anything outside the
+    // code page would come out as '?' and the table would fall apart.
+    for (const byte of encodeTicket(receipt())) {
+      expect(byte).not.toBe(0x3f);
+    }
   });
 
   it('names a discount and a service charge instead of folding them into the total', () => {
@@ -205,8 +292,8 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('sets every dish line double size so it reads off the rail', () => {
-    expect(ticket).toContain('\x1d!\x112x Lemonade');
+  it('sets every dish line double height so it reads off the rail', () => {
+    expect(ticket).toContain('\x1d!\x012x Lemonade');
   });
 
   it('does not bold a dish line that is already double size — it prints muddy', () => {
@@ -214,8 +301,8 @@ describe('the kitchen ticket', () => {
     // A whole order of double-size bold names is what turned the ticket into
     // a slab.
     for (const name of ['2x Lemonade', '1x Espresso']) {
-      expect(ticket).toContain('\x1d!\x11' + name);
-      expect(ticket).not.toContain('\x1d!\x11\x1bE1' + name);
+      expect(ticket).toContain('\x1d!\x01' + name);
+      expect(ticket).not.toContain('\x1d!\x01\x1bE1' + name);
     }
   });
 
@@ -272,5 +359,65 @@ describe('the amend and cancel tickets', () => {
     expect(printed).toContain('3x Steak');
     expect(printed).toContain('(was 1x)');
     expect(printed).toContain('REPLACES THE EARLIER TICKET');
+  });
+});
+
+describe('printer status', () => {
+  // Captured off a real printer: the same four DLE EOT replies with the cover
+  // shut and then open.
+  const SHUT = [0x16, 0x12, 0x12, 0x12];
+  const OPEN = [0x1e, 0x36, 0x12, 0x72];
+
+  it('reads a healthy printer as ready', () => {
+    expect(decodeStatus(SHUT)).toEqual({
+      statusKnown: true,
+      online: true,
+      coverOpen: false,
+      paperOut: false,
+      paperLow: false,
+      cutterError: false,
+    });
+  });
+
+  it('reads an open cover, which also reports no paper', () => {
+    const status = decodeStatus(OPEN);
+    expect(status.coverOpen).toBe(true);
+    expect(status.paperOut).toBe(true);
+    expect(status.online).toBe(false);
+    expect(status.cutterError).toBe(false);
+  });
+
+  it('names the cover, not the paper, when both are reported', () => {
+    // Lifting the lid takes the paper off the sensor; telling someone to load
+    // paper when the lid is up sends them after the wrong thing.
+    expect(blockingFault({ reachable: true, ...decodeStatus(OPEN) })).toBe('cover open');
+  });
+
+  it('sees an empty roll with the cover down', () => {
+    const status = decodeStatus([0x16, 0x12, 0x12, 0x72]);
+    expect(status.paperOut).toBe(true);
+    expect(status.coverOpen).toBe(false);
+    expect(blockingFault({ reachable: true, ...status })).toBe('out of paper');
+  });
+
+  it('warns on a roll running low without blocking the print', () => {
+    const status = decodeStatus([0x16, 0x12, 0x12, 0x1e]);
+    expect(status.paperLow).toBe(true);
+    expect(status.paperOut).toBe(false);
+    expect(blockingFault({ reachable: true, ...status })).toBeNull();
+  });
+
+  it('admits when a printer answered nothing rather than guessing', () => {
+    const status = decodeStatus([]);
+    expect(status.statusKnown).toBe(false);
+    // Nothing known is not a reason to hold the ticket back — the old
+    // write-and-hope behaviour is still the best available.
+    expect(blockingFault({ reachable: true, ...status })).toBeNull();
+  });
+
+  it('treats a printer that cannot be reached as a fault', () => {
+    expect(
+      blockingFault({ reachable: false, ...decodeStatus([]), error: 'ECONNREFUSED' }),
+    ).toBe('ECONNREFUSED');
   });
 });
