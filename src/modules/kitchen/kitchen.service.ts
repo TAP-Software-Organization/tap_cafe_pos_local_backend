@@ -1,10 +1,12 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import { buildAmendTicket, buildCancelTicket, buildTicket, sendTicket } from './escpos-printer';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type OrderWithItems = {
   id: string;
@@ -45,25 +47,64 @@ export class KitchenService {
   // Stations
   // ---------------------------------------------------------------------
 
-  listStations(ctx: RequestContext) {
-    return this.prisma.kitchenStation.findMany({ where: { branchId: ctx.branchId } });
+  /// Sorted by name so a station keeps its place in the console's list after
+  /// an edit — Postgres returns rows in heap order, which shuffles on update.
+  /// `dishCount` rides along so the console can warn what a delete detaches.
+  async listStations(ctx: RequestContext) {
+    const stations = await this.prisma.kitchenStation.findMany({
+      where: { branchId: ctx.branchId },
+      orderBy: { name: 'asc' },
+      include: { _count: { select: { dishes: true } } },
+    });
+    return stations.map(({ _count, ...station }) => ({
+      ...station,
+      dishCount: _count.dishes,
+    }));
   }
 
-  createStation(ctx: RequestContext, dto: CreateStationDto) {
+  async createStation(ctx: RequestContext, dto: CreateStationDto) {
+    await this.assertNameIsFree(ctx.branchId, dto.name);
     return this.prisma.kitchenStation.create({ data: { branchId: ctx.branchId, ...dto } });
   }
 
   async updateStation(ctx: RequestContext, id: string, dto: UpdateStationDto) {
     await this.findOwnedStation(id, ctx.branchId);
+    if (dto.name !== undefined) {
+      await this.assertNameIsFree(ctx.branchId, dto.name, id);
+    }
     return this.prisma.kitchenStation.update({ where: { id }, data: dto });
   }
 
+  /// Deleting a station leaves its dishes unrouted (the FK is SET NULL), so
+  /// the count comes back with the response — silently unrouting the menu is
+  /// worse than saying how much of it just lost its printer.
   async deleteStation(ctx: RequestContext, id: string) {
     await this.findOwnedStation(id, ctx.branchId);
-    return this.prisma.kitchenStation.delete({ where: { id } });
+    const detachedDishes = await this.prisma.dish.count({ where: { kitchenStationId: id } });
+    const station = await this.prisma.kitchenStation.delete({ where: { id } });
+    return { ...station, detachedDishes };
+  }
+
+  /// Two stations sharing a name make the dish-routing picker unusable —
+  /// there is no way to tell which "Bar" a dish is going to.
+  private async assertNameIsFree(branchId: string, name: string, exceptId?: string) {
+    const clash = await this.prisma.kitchenStation.findFirst({
+      where: {
+        branchId,
+        name: { equals: name, mode: 'insensitive' },
+        ...(exceptId ? { id: { not: exceptId } } : {}),
+      },
+      select: { id: true },
+    });
+    if (clash) {
+      throw new ConflictException(`A station named "${name}" already exists`);
+    }
   }
 
   private async findOwnedStation(id: string, branchId: string) {
+    // A malformed id is a miss, not a crash — Prisma raises P2023 on anything
+    // that is not a uuid, which would otherwise surface as a 500.
+    if (!UUID_RE.test(id)) throw new NotFoundException('Kitchen station not found');
     const station = await this.prisma.kitchenStation.findUnique({ where: { id } });
     if (!station || station.branchId !== branchId) {
       throw new NotFoundException('Kitchen station not found');
@@ -307,6 +348,12 @@ export class KitchenService {
       const stationItems = routed.filter((i) => stationOf(i) === station.id);
 
       if (!station.printerIp) {
+        // Counted as printed on purpose. A station with no printer means there
+        // is nowhere for this ticket to go, and holding the order back would
+        // put a cafe that has not wired a printer yet into a retry loop that
+        // alarms the cashier for ever. The misconfiguration belongs on the
+        // printers screen, which flags a station that has dishes but no
+        // address — not in the middle of service.
         this.logger.warn(
           `Station "${station.name}" has no printerIp — ${stationItems.length} item(s) not printed`,
         );

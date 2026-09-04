@@ -49,6 +49,9 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'tables.view',
     'tables.manage',
     'tables.set_status',
+    'menu.view',
+    'menu.manage',
+    'settings.manage',
   ];
   const permissions = await Promise.all(
     permissionNames.map((name) =>
