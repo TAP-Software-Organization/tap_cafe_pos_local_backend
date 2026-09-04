@@ -629,6 +629,7 @@ async function main() {
     nameRu: 'Шоколадный торт',
     nameTm: 'Şokolad torty',
     price: 20,
+    kitchenStationId: stationBar.id,
     dishCategories: { create: [{ categoryId: IDS.catDesserts }] },
   });
   await ensureDishCategory(dishChocolateCake.id, IDS.catDesserts);

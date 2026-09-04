@@ -35,8 +35,35 @@ describe('routing a dish to a station', () => {
     });
 
   it('sends the dish to the station it was given', async () => {
-    await patchDish(world.altDishId, { kitchenStationId: world.stationId }).expect(200);
-    expect(await stationOf(world.altDishId)).toBe(world.stationId);
+    const bar = await fixture.prisma.kitchenStation.create({
+      data: { branchId: world.branchId, name: 'Bar' },
+    });
+
+    await patchDish(world.altDishId, { kitchenStationId: bar.id }).expect(200);
+
+    expect(await stationOf(world.altDishId)).toBe(bar.id);
+  });
+
+  it('requires a station when a dish is created', async () => {
+    const body = {
+      nameEn: 'Kebab',
+      nameRu: 'Шашлык',
+      nameTm: 'Kebap',
+      price: 50,
+      categoryIds: [world.categoryId],
+    };
+
+    await request(fixture.app.getHttpServer())
+      .post('/menu/dishes')
+      .set('Authorization', `Bearer ${token}`)
+      .send(body)
+      .expect(400);
+
+    await request(fixture.app.getHttpServer())
+      .post('/menu/dishes')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ ...body, kitchenStationId: world.stationId })
+      .expect(201);
   });
 
   it('moves it when the station changes', async () => {
@@ -47,12 +74,13 @@ describe('routing a dish to a station', () => {
     expect(await stationOf(world.dishId)).toBe(bar.id);
   });
 
-  it('unroutes it when the station is cleared', async () => {
+  it('will not take a dish off its station', async () => {
+    // A dish with no station is one the kitchen never sees: the ticket has
+    // nowhere to print and the order still advances, with nothing on paper.
+    // Moving a dish is allowed; unrouting it is not.
+    await patchDish(world.dishId, { kitchenStationId: null }).expect(400);
+
     expect(await stationOf(world.dishId)).toBe(world.stationId);
-
-    await patchDish(world.dishId, { kitchenStationId: null }).expect(200);
-
-    expect(await stationOf(world.dishId)).toBeNull();
   });
 
   it('leaves the routing alone when the field is not sent', async () => {

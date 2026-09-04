@@ -475,7 +475,12 @@ model Dish {
   id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId         String    @map("branch_id") @db.Uuid
   imageId          String?   @map("image_id") @db.Uuid
-  kitchenStationId String?   @map("kitchen_station_id") @db.Uuid
+  /// Where this dish is made, and so where its ticket prints. Required: a
+  /// dish with nowhere to go is one the kitchen never sees, and the failure
+  /// is silent — the order still reaches SENT_TO_KITCHEN with nothing on
+  /// paper. Deleting a station its dishes still point at is refused rather
+  /// than unrouting them.
+  kitchenStationId String    @map("kitchen_station_id") @db.Uuid
   nameEn           String    @map("name_en") @db.VarChar(250)
   nameRu           String?   @map("name_ru") @db.VarChar(250)
   nameTm           String?   @map("name_tm") @db.VarChar(250)
@@ -503,7 +508,7 @@ model Dish {
   branch                    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image                    Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  kitchenStation            KitchenStation?            @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
+  kitchenStation            KitchenStation             @relation(fields: [kitchenStationId], references: [id], onDelete: Restrict)
   dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
   comboSlotOptions          ComboSlotOption[]

@@ -160,16 +160,28 @@ describe('kitchen stations', () => {
   });
 
   describe('deleting', () => {
-    it('says how many dishes it just left unrouted', async () => {
+    it('refuses while dishes still print here, and says how many', async () => {
+      // A dish must have a station, so deleting one out from under its dishes
+      // would leave them with nowhere to print.
       const res = await auth(
         api().delete(`/kitchen/stations/${world.stationId}`),
-      ).expect(200);
+      ).expect(409);
 
-      expect(res.body.detachedDishes).toBeGreaterThan(0);
+      expect(res.body.message).toMatch(/still print here/);
       const dish = await fixture.prisma.dish.findUniqueOrThrow({
         where: { id: world.dishId },
       });
-      expect(dish.kitchenStationId).toBeNull();
+      expect(dish.kitchenStationId).toBe(world.stationId);
+    });
+
+    it('goes once its dishes have been moved elsewhere', async () => {
+      const elsewhere = await create({ name: 'Pastry' }).expect(201);
+      await fixture.prisma.dish.updateMany({
+        where: { kitchenStationId: world.stationId },
+        data: { kitchenStationId: elsewhere.body.id },
+      });
+
+      await auth(api().delete(`/kitchen/stations/${world.stationId}`)).expect(200);
     });
 
     it('frees the name for reuse', async () => {

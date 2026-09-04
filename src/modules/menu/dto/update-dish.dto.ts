@@ -10,6 +10,7 @@ import {
   IsUUID,
   MaxLength,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 export class UpdateDishDto {
@@ -84,8 +85,11 @@ export class UpdateDishDto {
   @IsUUID('all', { each: true })
   categoryIds?: string[];
 
+  /// Optional to send, but not nullable: a dish can be moved between stations
+  /// and never taken off one. `@IsOptional` would wave an explicit null
+  /// through to the database, where it fails as a 500 instead of a 400.
   @ApiPropertyOptional()
-  @IsOptional()
+  @ValidateIf((o: UpdateDishDto) => o.kitchenStationId !== undefined)
   @IsUUID()
   kitchenStationId?: string;
 

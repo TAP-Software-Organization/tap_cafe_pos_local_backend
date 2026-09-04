@@ -15,6 +15,7 @@ export interface TestWorld {
   assignedTableId: string;
   otherTableId: string;
   dishId: string;
+  categoryId: string;
   extraId: string;
   altDishId: string;
   comboId: string;
@@ -179,6 +180,7 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     assignedTableId: assigned.id,
     otherTableId: other.id,
     dishId: dish.id,
+    categoryId: category.id,
     extraId: extra.id,
     altDishId: altDish.id,
     comboId: combo.id,

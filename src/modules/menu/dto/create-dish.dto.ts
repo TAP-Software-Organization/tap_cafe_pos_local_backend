@@ -81,10 +81,9 @@ export class CreateDishDto {
   @IsUUID('all', { each: true })
   categoryIds!: string[];
 
-  @ApiPropertyOptional()
-  @IsOptional()
+  @ApiProperty({ description: 'Where the dish is made, and so where its ticket prints' })
   @IsUUID()
-  kitchenStationId?: string;
+  kitchenStationId!: string;
 
   @ApiPropertyOptional()
   @IsOptional()
