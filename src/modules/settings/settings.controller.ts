@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Patch, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -20,6 +20,13 @@ export class SettingsController {
   @ApiOperation({ summary: "This branch's settings" })
   get(@CurrentContext() ctx: RequestContext) {
     return this.settingsService.get(ctx);
+  }
+
+  @Post('receipt-printer/test')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Ask the receipt printer how it is — paper, cover, errors' })
+  testReceiptPrinter(@CurrentContext() ctx: RequestContext) {
+    return this.settingsService.testReceiptPrinter(ctx);
   }
 
   @Patch()

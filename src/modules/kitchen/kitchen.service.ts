@@ -1,10 +1,24 @@
-import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
-import { buildAmendTicket, buildCancelTicket, buildTicket, sendTicket } from './escpos-printer';
+import {
+  PrinterStatus,
+  blockingFault,
+  buildAmendTicket,
+  buildCancelTicket,
+  buildTicket,
+  probeStatus,
+  sendTicket,
+} from './escpos-printer';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -34,7 +48,23 @@ export interface TicketItem {
   quantity: number;
   note: string | null;
   extras: { nameSnapshot: string }[];
-  comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
+  comboSlots: TicketComboSlot[];
+}
+
+/// One slot of a combo as it was ordered. The chosen option keeps its dishId,
+/// which is how a combo finds a station: it has none of its own, but every
+/// dish inside it does.
+export interface TicketComboSlot {
+  nameSnapshot: string;
+  options: { nameSnapshot: string; dishId?: string | null }[];
+}
+
+/// What one station is being asked to make: an order item narrowed to the part
+/// that belongs here. A combo spanning the bar and the grill produces one of
+/// these for each, carrying only that station's slots.
+interface StationJob {
+  item: TicketItem;
+  slots: TicketComboSlot[];
 }
 
 @Injectable()
@@ -75,14 +105,18 @@ export class KitchenService {
     return this.prisma.kitchenStation.update({ where: { id }, data: dto });
   }
 
-  /// Deleting a station leaves its dishes unrouted (the FK is SET NULL), so
-  /// the count comes back with the response — silently unrouting the menu is
-  /// worse than saying how much of it just lost its printer.
+  /// A dish must have a station, so a station still holding dishes cannot be
+  /// deleted — they would have nowhere to print. Move them first; the message
+  /// says how many there are.
   async deleteStation(ctx: RequestContext, id: string) {
     await this.findOwnedStation(id, ctx.branchId);
-    const detachedDishes = await this.prisma.dish.count({ where: { kitchenStationId: id } });
-    const station = await this.prisma.kitchenStation.delete({ where: { id } });
-    return { ...station, detachedDishes };
+    const dishCount = await this.prisma.dish.count({ where: { kitchenStationId: id } });
+    if (dishCount > 0) {
+      throw new ConflictException(
+        `${dishCount} dish(es) still print here — move them to another station first`,
+      );
+    }
+    return this.prisma.kitchenStation.delete({ where: { id } });
   }
 
   /// Two stations sharing a name make the dish-routing picker unusable —
@@ -99,6 +133,17 @@ export class KitchenService {
     if (clash) {
       throw new ConflictException(`A station named "${name}" already exists`);
     }
+  }
+
+  /// Live condition of a station's printer, for the console's test button.
+  /// A station with no address has nothing to ask, which is its own answer.
+  async testStation(ctx: RequestContext, id: string): Promise<PrinterStatus & { fault: string | null }> {
+    const station = await this.findOwnedStation(id, ctx.branchId);
+    if (!station.printerIp) {
+      throw new BadRequestException('This station has no printer address');
+    }
+    const status = await probeStatus(station.printerIp, station.printerPort);
+    return { ...status, fault: blockingFault(status) };
   }
 
   private async findOwnedStation(id: string, branchId: string) {
@@ -312,52 +357,61 @@ export class KitchenService {
     return active.length === 1 ? active[0].id : null;
   }
 
-  async printTicketsFor(
+async printTicketsFor(
     order: { id: string; orderNumber: number; tableId: string | null; branchId: string },
     items: TicketItem[],
   ): Promise<string[]> {
     if (items.length === 0) return [];
 
-    // Resolve each item's destination, letting an unassigned item fall back to
-    // the sole active station. Computed, not written back — the fallback is a
-    // routing decision for this print, not a change to the order.
-    const fallbackStationId = items.some((i) => !i.kitchenStationId)
-      ? await this.soleActiveStationId(order.branchId)
-      : null;
-    const stationOf = (i: TicketItem) => i.kitchenStationId ?? fallbackStationId;
+    const jobs = await this.routeToStations(order.branchId, items);
 
-    const unrouted = items.filter((i) => !stationOf(i));
-    const routed = items.filter((i) => stationOf(i));
+    const unrouted = items.filter((i) => !jobs.has(i.id));
     if (unrouted.length > 0) {
       this.logger.log(
         `Order #${order.orderNumber}: ${unrouted.length} item(s) route to no station — nothing to print`,
       );
     }
     const printedIds = unrouted.map((i) => i.id);
-    if (routed.length === 0) return printedIds;
+    if (jobs.size === 0) return printedIds;
 
-    const stationIds = [...new Set(routed.map((i) => stationOf(i)!))];
+    // A combo goes to every station that makes part of it, so an item is only
+    // printed once all of its stations have had their sheet.
+    const delivered = new Map<string, number>();
+    const byStation = new Map<string, StationJob[]>();
+    for (const [, destinations] of jobs) {
+      for (const [stationId, job] of destinations) {
+        const list = byStation.get(stationId) ?? [];
+        list.push(job);
+        byStation.set(stationId, list);
+      }
+    }
+
     const stations = await this.prisma.kitchenStation.findMany({
-      where: { id: { in: stationIds } },
+      where: { id: { in: [...byStation.keys()] } },
     });
     const table = order.tableId
       ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
       : null;
 
     for (const station of stations) {
-      const stationItems = routed.filter((i) => stationOf(i) === station.id);
+      const stationJobs = byStation.get(station.id) ?? [];
+      const succeed = () => {
+        for (const job of stationJobs) {
+          delivered.set(job.item.id, (delivered.get(job.item.id) ?? 0) + 1);
+        }
+      };
 
       if (!station.printerIp) {
-        // Counted as printed on purpose. A station with no printer means there
-        // is nowhere for this ticket to go, and holding the order back would
-        // put a cafe that has not wired a printer yet into a retry loop that
-        // alarms the cashier for ever. The misconfiguration belongs on the
-        // printers screen, which flags a station that has dishes but no
+        // Counted as delivered on purpose. A station with no printer means
+        // there is nowhere for this ticket to go, and holding the order back
+        // would put a cafe that has not wired a printer yet into a retry loop
+        // that alarms the cashier for ever. The misconfiguration belongs on
+        // the printers screen, which flags a station that has dishes but no
         // address — not in the middle of service.
         this.logger.warn(
-          `Station "${station.name}" has no printerIp — ${stationItems.length} item(s) not printed`,
+          `Station "${station.name}" has no printerIp — ${stationJobs.length} item(s) not printed`,
         );
-        printedIds.push(...stationItems.map((i) => i.id));
+        succeed();
         continue;
       }
 
@@ -365,25 +419,43 @@ export class KitchenService {
         stationName: station.name,
         orderNumber: order.orderNumber,
         tableLabel: table?.name,
-        items: stationItems.map((i) => ({
-          name: i.nameSnapshot,
-          quantity: i.quantity,
-          note: i.note,
+        items: stationJobs.map((job) => ({
+          name: job.item.nameSnapshot,
+          quantity: job.item.quantity,
+          note: job.item.note,
           details: [
-            ...i.extras.map((e) => `+ ${e.nameSnapshot}`),
-            ...i.comboSlots.flatMap((s) =>
-              s.options.map((o) => `${s.nameSnapshot}: ${o.nameSnapshot}`),
+            ...job.item.extras.map((e) => `+ ${e.nameSnapshot}`),
+            // Only this station's part of a combo — the bar has no use for
+            // what the grill is making, and printing it invites both to make
+            // the same thing.
+            ...job.slots.flatMap((slot) =>
+              slot.options.map((o) => `${slot.nameSnapshot}: ${o.nameSnapshot}`),
             ),
           ],
         })),
       });
 
+      // A printer with no paper still accepts the bytes and answers "sent",
+      // so writing blind would mark an order printed that never came out.
+      // Ask first, and let a stopped printer fail into the retry loop.
+      const status = await probeStatus(station.printerIp, station.printerPort);
+      const fault = blockingFault(status);
+      if (fault) {
+        this.logger.warn(
+          `Order #${order.orderNumber} to "${station.name}" not printed: ${fault}`,
+        );
+        continue;
+      }
+      if (status.paperLow) {
+        this.logger.warn(`Station "${station.name}" is running low on paper`);
+      }
+
       const result = await sendTicket(station.printerIp, station.printerPort, ticket);
       if (result.success) {
         this.logger.log(
-          `Printed ${stationItems.length} item(s) of order #${order.orderNumber} to "${station.name}"`,
+          `Printed ${stationJobs.length} item(s) of order #${order.orderNumber} to "${station.name}"`,
         );
-        printedIds.push(...stationItems.map((i) => i.id));
+        succeed();
       } else {
         this.logger.warn(
           `Order #${order.orderNumber} to "${station.name}" failed: ${result.error}`,
@@ -391,7 +463,91 @@ export class KitchenService {
       }
     }
 
+    for (const [itemId, destinations] of jobs) {
+      if ((delivered.get(itemId) ?? 0) === destinations.size) printedIds.push(itemId);
+    }
     return printedIds;
+  }
+
+  /// Works out which station — or stations — each item belongs to.
+  ///
+  /// A dish has a station of its own. A combo has none: it is a bundle of
+  /// dishes that may be made in different places, so it is split by the
+  /// station of the dish chosen in each slot, and the bar gets a sheet with
+  /// the drink while the grill gets one with the main. Items that resolve
+  /// nowhere are left out of the map entirely — the caller treats those as
+  /// nothing to print.
+  private async routeToStations(
+    branchId: string,
+    items: TicketItem[],
+  ): Promise<Map<string, Map<string, StationJob>>> {
+    const dishIds = [
+      ...new Set(
+        items.flatMap((i) =>
+          i.comboSlots.flatMap((s) => s.options.map((o) => o.dishId).filter(Boolean)),
+        ),
+      ),
+    ] as string[];
+    const stationOfDish = new Map<string, string>();
+    if (dishIds.length > 0) {
+      const dishes = await this.prisma.dish.findMany({
+        where: { id: { in: dishIds } },
+        select: { id: true, kitchenStationId: true },
+      });
+      for (const dish of dishes) stationOfDish.set(dish.id, dish.kitchenStationId);
+    }
+
+    // Anything still without a home falls back to the sole active station.
+    // Computed, not written back — the fallback is a routing decision for this
+    // print, not a change to the order.
+    const needsFallback = items.some(
+      (i) => !i.kitchenStationId && i.comboSlots.length === 0,
+    );
+    const fallback = needsFallback ? await this.soleActiveStationId(branchId) : null;
+
+    const routed = new Map<string, Map<string, StationJob>>();
+    for (const item of items) {
+      const destinations = new Map<string, StationJob>();
+
+      if (item.comboSlots.length === 0) {
+        const stationId = item.kitchenStationId ?? fallback;
+        if (stationId) destinations.set(stationId, { item, slots: [] });
+      } else {
+        // Slots whose dish is unknown — the dish was deleted since — ride
+        // along with the station taking the most of this combo, so a line is
+        // never quietly dropped off every sheet.
+        const orphans: TicketComboSlot[] = [];
+        for (const slot of item.comboSlots) {
+          const stationId = slot.options
+            .map((o) => (o.dishId ? stationOfDish.get(o.dishId) : undefined))
+            .find(Boolean);
+          if (!stationId) {
+            orphans.push(slot);
+            continue;
+          }
+          const job = destinations.get(stationId) ?? { item, slots: [] };
+          job.slots.push(slot);
+          destinations.set(stationId, job);
+        }
+
+        if (orphans.length > 0) {
+          const primary =
+            [...destinations.values()].sort((a, b) => b.slots.length - a.slots.length)[0] ??
+            (item.kitchenStationId || fallback
+              ? { item, slots: [] as TicketComboSlot[] }
+              : null);
+          if (primary) {
+            primary.slots.push(...orphans);
+            if (destinations.size === 0) {
+              destinations.set((item.kitchenStationId ?? fallback)!, primary);
+            }
+          }
+        }
+      }
+
+      if (destinations.size > 0) routed.set(item.id, destinations);
+    }
+    return routed;
   }
 
   async printOrderTickets(order: OrderWithItems): Promise<void> {

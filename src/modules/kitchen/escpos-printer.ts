@@ -31,6 +31,13 @@ const SIZE_NORMAL = `${GS}!\x00`;
 const SIZE_TALL = `${GS}!\x01`;
 const SIZE_BIG = `${GS}!\x11`;
 
+/// Line spacing in dots. The default leaves a gap between rows, which breaks
+/// every vertical of a ruled table into dashes; 24 is the height of a
+/// character cell, so rows touch and the box joins up. Set it only around the
+/// table — a double-height line needs the room the default gives it.
+const LINE_SPACING_TIGHT = `${ESC}3\x18`;
+const LINE_SPACING_DEFAULT = `${ESC}2`;
+
 /// The cutter sits a few lines downstream of the print head, so the paper has
 /// to advance past it before the blade comes down or the cut takes the last
 /// line. Feeding a little further than that leaves the ticket a bottom margin
@@ -72,9 +79,21 @@ export function sanitize(text: string): string {
   return out.replace(/[\x00-\x1f\x7f]/g, ' ').trimEnd();
 }
 
-/// PC866 high range for the Russian alphabet. Everything else in a ticket is
-/// ASCII, which the code page shares with UTF-8 byte for byte.
+/// The box-drawing glyphs PC866 carries, which is what lets a receipt have a
+/// real ruled table rather than rows of dashes.
+const CP866_BOX: Record<string, number> = {
+  '─': 0xc4, '│': 0xb3,
+  '┌': 0xda, '┬': 0xc2, '┐': 0xbf,
+  '├': 0xc3, '┼': 0xc5, '┤': 0xb4,
+  '└': 0xc0, '┴': 0xc1, '┘': 0xd9,
+};
+
+/// PC866 high range for the Russian alphabet and the box-drawing set.
+/// Everything else in a ticket is ASCII, which the code page shares with
+/// UTF-8 byte for byte.
 function cp866Byte(codePoint: number): number | null {
+  const box = CP866_BOX[String.fromCodePoint(codePoint)];
+  if (box !== undefined) return box;
   if (codePoint >= 0x410 && codePoint <= 0x42f) return codePoint - 0x410 + 0x80; // А..Я
   if (codePoint >= 0x430 && codePoint <= 0x43f) return codePoint - 0x430 + 0xa0; // а..п
   if (codePoint >= 0x440 && codePoint <= 0x44f) return codePoint - 0x440 + 0xe0; // р..я
@@ -125,6 +144,58 @@ function wrap(text: string, width: number = ROLL_WIDTH): string[] {
   return out;
 }
 
+/// Column widths for the item table on the bill. The name takes whatever the
+/// three figure columns leave, and the figures are wide enough for a four
+/// digit total — a bill is read down its columns, so they have to be fixed.
+const QTY_COL = 3;
+const PRICE_COL = 9;
+const TOTAL_COL = 10;
+const NAME_COL = ROLL_WIDTH - QTY_COL - PRICE_COL - TOTAL_COL - 3;
+
+/// One item as rows of the ruled table. The name wraps inside its column and
+/// the figures stay on the first line, beside the item they belong to.
+function itemRows(
+  name: string,
+  qty: string,
+  price: string,
+  total: string,
+): string[] {
+  const chunks = wrap(sanitize(name), COLS[0] - PAD);
+  if (chunks.length === 0) chunks.push('');
+  return chunks.map((chunk, index) =>
+    framed([
+      cell(chunk, COLS[0], 'left'),
+      cell(index === 0 ? qty : '', COLS[1], 'right'),
+      cell(index === 0 ? price : '', COLS[2], 'right'),
+      cell(index === 0 ? total : '', COLS[3], 'right'),
+    ]),
+  );
+}
+
+/// A line under an item — an extra, or a combo slot — indented in the name
+/// column with the figure columns left empty.
+function detailRows(text: string): string[] {
+  return wrap(sanitize(text), COLS[0] - PAD - 2).map((chunk) =>
+    framed([
+      cell('  ' + chunk, COLS[0], 'left'),
+      cell('', COLS[1], 'right'),
+      cell('', COLS[2], 'right'),
+      cell('', COLS[3], 'right'),
+    ]),
+  );
+}
+
+/// A summary line below the items: a label, and one wide amount cell.
+function summaryRow(label: string, amount: string): string[] {
+  return wrap(sanitize(label), SUMMARY_COLS[0] - PAD).map((chunk, index, all) =>
+    framed([
+      cell(chunk, SUMMARY_COLS[0], 'left'),
+      cell(index === all.length - 1 ? amount : '', SUMMARY_COLS[1], 'right'),
+    ]),
+  );
+}
+
+/// A label on the left and an amount hard against the right margin.
 /// A label on the left and an amount hard against the right margin.
 ///
 /// When the two cannot share a line the label wraps and the amount takes the
@@ -146,6 +217,50 @@ function moneyRow(left: string, right: string): string[] {
 }
 
 const rule = (char = '-') => char.repeat(ROLL_WIDTH);
+
+// ---------------------------------------------------------------------------
+// The item table
+// ---------------------------------------------------------------------------
+
+/// Column widths of the ruled table, borders excluded. Four columns and the
+/// five verticals between and around them fill the roll exactly. Each cell
+/// keeps a space of padding on either side, so the text it holds is two
+/// narrower than the column.
+const COLS = [21, 5, 8, 9];
+const PAD = 2;
+/// The summary rows below the items merge the last three columns into one
+/// wide amount, which is where a total with its currency fits.
+const SUMMARY_COLS = [COLS[0], COLS[1] + COLS[2] + COLS[3] + 2];
+
+type Align = 'left' | 'right';
+
+/// One cell: the text, padded inside its column and clipped if it still does
+/// not fit — a cell that overflows would push the whole frame out of true.
+function cell(text: string, width: number, align: Align): string {
+  const room = width - PAD;
+  const clipped = text.length > room ? text.slice(0, room) : text;
+  const padded = align === 'right' ? clipped.padStart(room) : clipped.padEnd(room);
+  return ` ${padded} `;
+}
+
+const framed = (cells: string[]) => `│${cells.join('│')}│`;
+
+/// A horizontal rule across the frame. `joints` names the piece to draw where
+/// each vertical meets it, so a divider can also merge columns.
+function frameRule(widths: number[], left: string, joint: string, right: string): string {
+  return left + widths.map((w) => '─'.repeat(w)).join(joint) + right;
+}
+
+const tableTop = () => frameRule(COLS, '┌', '┬', '┐');
+/// Under the heading, and between one item and the next: an item can run to
+/// several lines, so without a rule two of them read as one.
+const tableDivider = () => frameRule(COLS, '├', '┼', '┤');
+/// Where the item rows end and the summary begins: the first three columns
+/// close and become one.
+const tableMergeRule = () =>
+  '├' + '─'.repeat(COLS[0]) + '┼' + COLS.slice(1).map((w) => '─'.repeat(w)).join('┴') + '┤';
+const tableBottom = () => frameRule(SUMMARY_COLS, '└', '┴', '┘');
+const summaryRule = () => frameRule(SUMMARY_COLS, '├', '┼', '┤');
 
 const centered = (text: string) => {
   const clean = sanitize(text);
@@ -201,9 +316,11 @@ function kitchenLines(item: {
 }): string[] {
   const lines: string[] = [];
   const title = `${item.quantity}x ${sanitize(item.name)}`;
-  // Double-width halves the columns, so the name wraps against that.
-  for (const chunk of wrap(title, Math.floor(ROLL_WIDTH / 2))) {
-    lines.push(SIZE_BIG + chunk + SIZE_NORMAL);
+  // Double height, normal width: tall enough to read off the rail without
+  // taking the whole roll, and it keeps the full column count so names wrap
+  // far less often.
+  for (const chunk of wrap(title, ROLL_WIDTH)) {
+    lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   for (const detail of item.details) {
     for (const chunk of wrap(`- ${sanitize(detail)}`, ROLL_WIDTH - 3)) {
@@ -342,42 +459,159 @@ export function buildReceipt(params: {
     lines.push(rule());
   }
 
-  for (const item of params.items) {
-    lines.push(...moneyRow(`${item.quantity}x ${item.name}`, item.totalPrice));
-    // The unit price only says something when there is more than one.
-    if (item.quantity > 1) lines.push(`   @ ${item.unitPrice}`);
-    for (const detail of item.details) {
-      for (const chunk of wrap(`- ${sanitize(detail)}`, ROLL_WIDTH - 3)) {
-        lines.push('   ' + chunk);
-      }
-    }
-  }
+  lines.push(LINE_SPACING_TIGHT + tableTop());
+  lines.push(
+    BOLD_ON +
+      framed([
+        cell('Item', COLS[0], 'left'),
+        cell('Qty', COLS[1], 'right'),
+        cell('Price', COLS[2], 'right'),
+        cell('Total', COLS[3], 'right'),
+      ]) +
+      BOLD_OFF,
+  );
+  lines.push(tableDivider());
 
-  lines.push(rule());
-  lines.push(...moneyRow('Subtotal', params.subtotal));
+  params.items.forEach((item, index) => {
+    if (index > 0) lines.push(tableDivider());
+    lines.push(
+      ...itemRows(item.name, `${item.quantity}`, item.unitPrice, item.totalPrice),
+    );
+    for (const detail of item.details) lines.push(...detailRows(detail));
+  });
+
+  lines.push(tableMergeRule());
+  lines.push(...summaryRow('Subtotal', params.subtotal));
   if (Number(params.discountTotal) > 0) {
-    lines.push(...moneyRow('Discount', `-${params.discountTotal}`));
+    lines.push(...summaryRow('Discount', `-${params.discountTotal}`));
   }
   // Charged on top of what was ordered, so it is named and shown as its own
   // line — a guest should never have to work out why the total is bigger than
   // the food.
   if (Number(params.serviceCharge) > 0) {
-    lines.push(...moneyRow(`Service ${params.serviceChargePercent}%`, params.serviceCharge));
+    lines.push(...summaryRow(`Service ${params.serviceChargePercent}%`, params.serviceCharge));
   }
   if (Number(params.deliveryFee ?? 0) > 0) {
-    lines.push(...moneyRow('Delivery', params.deliveryFee!));
+    lines.push(...summaryRow('Delivery', params.deliveryFee!));
   }
 
-  lines.push(rule('='));
+  lines.push(summaryRule());
+  // The total stays inside the frame: doubling its height would break every
+  // rule on the line, so it carries bold and the currency instead.
   lines.push(
-    SIZE_TALL +
-      BOLD_ON +
-      moneyRow('TOTAL', `${params.total} ${params.currency}`).join('\n') +
-      BOLD_OFF +
-      SIZE_NORMAL,
+    BOLD_ON + summaryRow('TOTAL', `${params.total} ${params.currency}`).join('\n') + BOLD_OFF,
   );
-  lines.push(rule('='), ALIGN_CENTER + 'Thank you!' + ALIGN_LEFT, FEED_AND_CUT);
+  lines.push(tableBottom() + LINE_SPACING_DEFAULT);
+  lines.push(ALIGN_CENTER + 'Thank you!' + ALIGN_LEFT, FEED_AND_CUT);
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+/// What the printer says about itself.
+///
+/// `statusKnown` is the honest part: a printer that accepts a connection but
+/// answers no status query leaves every flag below meaningless, and pretending
+/// otherwise would report "paper fine" for a printer that cannot say.
+export interface PrinterStatus {
+  reachable: boolean;
+  statusKnown: boolean;
+  online: boolean;
+  coverOpen: boolean;
+  paperOut: boolean;
+  /// The near-end sensor: the roll is running low but still printing.
+  paperLow: boolean;
+  cutterError: boolean;
+  error?: string;
+}
+
+/// `DLE EOT n` — real-time status. The printer answers each with one byte on
+/// the same connection, which is why a print can be checked at all.
+const STATUS_QUERIES = [1, 2, 3, 4] as const;
+const bit = (byte: number, n: number) => (byte & (1 << n)) !== 0;
+
+/// Decodes the four reply bytes. Bits 0, 1, 4 and 7 are fixed in every reply;
+/// the rest are the machine's actual condition.
+export function decodeStatus(bytes: number[]): Omit<PrinterStatus, 'reachable' | 'error'> {
+  if (bytes.length < 4) {
+    return {
+      statusKnown: false,
+      online: true,
+      coverOpen: false,
+      paperOut: false,
+      paperLow: false,
+      cutterError: false,
+    };
+  }
+  const [printer, offline, error, paper] = bytes;
+  return {
+    statusKnown: true,
+    online: !bit(printer, 3),
+    coverOpen: bit(offline, 2),
+    // Both sensor bits go up together when the roll runs out.
+    paperOut: (bit(paper, 5) && bit(paper, 6)) || bit(offline, 5),
+    paperLow: bit(paper, 2) && bit(paper, 3),
+    cutterError: bit(error, 3),
+  };
+}
+
+const UNKNOWN = decodeStatus([]);
+
+/// Asks the printer how it is. Never throws: an unreachable printer is an
+/// answer, not an exception.
+export function probeStatus(
+  ip: string,
+  port: number,
+  timeoutMs = 3000,
+): Promise<PrinterStatus> {
+  return new Promise((resolve) => {
+    const socket = new Socket();
+    const bytes: number[] = [];
+    let connected = false;
+    let settled = false;
+    const finish = (status: PrinterStatus) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(status);
+    };
+
+    socket.setTimeout(timeoutMs);
+    // A printer that opened the connection is reachable even if it answers no
+    // status query — plenty do not support them, and the timeout is the only
+    // way to find that out. Only a refused connection means unreachable.
+    socket.on('timeout', () => finish({ reachable: connected, ...decodeStatus(bytes) }));
+    socket.on('error', (err) =>
+      finish({ reachable: false, ...UNKNOWN, error: err.message }),
+    );
+    socket.on('data', (chunk) => {
+      for (const byte of chunk) bytes.push(byte);
+      if (bytes.length >= STATUS_QUERIES.length) {
+        finish({ reachable: true, ...decodeStatus(bytes) });
+      }
+    });
+    socket.connect(port, ip, () => {
+      connected = true;
+      for (const query of STATUS_QUERIES) {
+        socket.write(Buffer.from([0x10, 0x04, query]));
+      }
+    });
+  });
+}
+
+/// A one-line reason a ticket cannot come out right now, or null when nothing
+/// stands in the way. Used to keep an order out of SENT_TO_KITCHEN when the
+/// paper it claims to be on does not exist.
+export function blockingFault(status: PrinterStatus): string | null {
+  if (!status.reachable) return status.error ?? 'unreachable';
+  if (!status.statusKnown) return null;
+  // An open cover also reads as no paper, so name the cause, not the symptom.
+  if (status.coverOpen) return 'cover open';
+  if (status.paperOut) return 'out of paper';
+  if (!status.online) return 'offline';
+  return null;
 }
 
 // ---------------------------------------------------------------------------

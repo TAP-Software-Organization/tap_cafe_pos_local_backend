@@ -53,6 +53,13 @@ export class KitchenController {
     return this.kitchenService.updateStation(ctx, id, dto);
   }
 
+  @Post('stations/:id/test')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: "Ask a station's printer how it is — paper, cover, errors" })
+  testStation(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.kitchenService.testStation(ctx, id);
+  }
+
   @Delete('stations/:id')
   @RequirePermission('menu.manage')
   @ApiOperation({ summary: 'Delete a kitchen station' })

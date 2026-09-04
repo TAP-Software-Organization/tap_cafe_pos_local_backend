@@ -1,4 +1,9 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  PrinterStatus,
+  blockingFault,
+  probeStatus,
+} from '../kitchen/escpos-printer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { UpdateBranchSettingsDto } from './dto/update-settings.dto';
@@ -24,6 +29,22 @@ export class SettingsService {
       },
     });
     return { ...branch, serviceTaxPercent: branch.serviceTaxPercent ?? 0 };
+  }
+
+  /// Live condition of the receipt printer, for the console's test button.
+  /// A branch with no receipt printer has nothing to ask.
+  async testReceiptPrinter(
+    ctx: RequestContext,
+  ): Promise<PrinterStatus & { fault: string | null }> {
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { receiptPrinterIp: true, receiptPrinterPort: true },
+    });
+    if (!branch.receiptPrinterIp) {
+      throw new BadRequestException('No receipt printer is configured');
+    }
+    const status = await probeStatus(branch.receiptPrinterIp, branch.receiptPrinterPort);
+    return { ...status, fault: blockingFault(status) };
   }
 
   async update(ctx: RequestContext, dto: UpdateBranchSettingsDto) {
