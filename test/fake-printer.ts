@@ -45,8 +45,11 @@ export class FakePrinter {
     return this.port;
   }
 
+  /// What came out, read back the way the printer would render it. Tickets
+  /// are written in PC866, so comparing them against a UTF-8 string without
+  /// decoding first only ever matches the ASCII half.
   get printed(): string {
-    return Buffer.concat(this.received).toString('binary');
+    return decodeCp866(Buffer.concat(this.received));
   }
 
   reset(): void {
@@ -69,3 +72,36 @@ export const PRINTER_STATUS = {
   outOfPaper: [0x16, 0x12, 0x12, 0x72],
   paperLow: [0x16, 0x12, 0x12, 0x1e],
 };
+
+/// PC866 back to Unicode: the Russian alphabet and the box-drawing set the
+/// receipt's table is ruled with. Everything else in a ticket is ASCII.
+const CP866_BOX_BACK: Record<number, string> = {
+  0xc4: '─', 0xb3: '│',
+  0xda: '┌', 0xc2: '┬', 0xbf: '┐',
+  0xc3: '├', 0xc5: '┼', 0xb4: '┤',
+  0xc0: '└', 0xc1: '┴', 0xd9: '┘',
+};
+
+export function decodeCp866(bytes: Buffer): string {
+  let out = '';
+  for (const byte of bytes) {
+    if (byte < 0x80) {
+      out += String.fromCharCode(byte);
+    } else if (CP866_BOX_BACK[byte]) {
+      out += CP866_BOX_BACK[byte];
+    } else if (byte >= 0x80 && byte <= 0x9f) {
+      out += String.fromCharCode(byte - 0x80 + 0x410); // А..Я
+    } else if (byte >= 0xa0 && byte <= 0xaf) {
+      out += String.fromCharCode(byte - 0xa0 + 0x430); // а..п
+    } else if (byte >= 0xe0 && byte <= 0xef) {
+      out += String.fromCharCode(byte - 0xe0 + 0x440); // р..я
+    } else if (byte === 0xf0) {
+      out += 'Ё';
+    } else if (byte === 0xf1) {
+      out += 'ё';
+    } else {
+      out += '?';
+    }
+  }
+  return out;
+}

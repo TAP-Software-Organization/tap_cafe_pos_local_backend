@@ -1,6 +1,14 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsInt, IsIP, IsNumber, IsOptional, Max, Min } from 'class-validator';
+import {
+  IsIP,
+  IsIn,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  Max,
+  Min,
+} from 'class-validator';
 import { blankToNull } from '../../../common/utils/dto-transforms';
 
 export class UpdateBranchSettingsDto {
@@ -32,4 +40,9 @@ export class UpdateBranchSettingsDto {
   @Min(1)
   @Max(65535)
   receiptPrinterPort?: number;
+
+  @ApiPropertyOptional({ enum: ['en', 'ru', 'tm'], default: 'en' })
+  @IsOptional()
+  @IsIn(['en', 'ru', 'tm'])
+  receiptPrinterLanguage?: string;
 }

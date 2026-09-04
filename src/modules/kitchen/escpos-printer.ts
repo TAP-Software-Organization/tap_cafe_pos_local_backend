@@ -47,6 +47,63 @@ const FEED_AND_CUT = `${ESC}d\x08${ESC}m`;
 const logger = new Logger('EscPosPrinter');
 
 // ---------------------------------------------------------------------------
+// Language
+// ---------------------------------------------------------------------------
+
+/// What a printer prints in. Each station carries its own, and the receipt
+/// printer another — the bar and the counter can be staffed by different
+/// people.
+export type TicketLang = 'en' | 'ru' | 'tm';
+
+export const isTicketLang = (value: string): value is TicketLang =>
+  value === 'en' || value === 'ru' || value === 'tm';
+
+/// The fixed words on a ticket. Item names come from the order, not from here.
+const WORDS = {
+  order: { en: 'Order', ru: 'Заказ', tm: 'Sargyt' },
+  item: { en: 'Item', ru: 'Наименование', tm: 'Ady' },
+  qty: { en: 'Qty', ru: 'Кол', tm: 'Sany' },
+  price: { en: 'Price', ru: 'Цена', tm: 'Bahasy' },
+  lineTotal: { en: 'Total', ru: 'Сумма', tm: 'Jemi' },
+  subtotal: { en: 'Subtotal', ru: 'Подытог', tm: 'Aralyk jemi' },
+  discount: { en: 'Discount', ru: 'Скидка', tm: 'Arzanladys' },
+  service: { en: 'Service', ru: 'Обслуживание', tm: 'Hyzmat' },
+  delivery: { en: 'Delivery', ru: 'Доставка', tm: 'Eltip bermek' },
+  total: { en: 'TOTAL', ru: 'ИТОГО', tm: 'JEMI' },
+  thanks: { en: 'Thank you!', ru: 'Спасибо!', tm: 'Sag boluň!' },
+  deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
+  cancel: { en: '** CANCEL **', ru: '** ОТМЕНА **', tm: '** GOÝBOLSUN **' },
+  doNotMake: { en: 'DO NOT MAKE', ru: 'НЕ ГОТОВИТЬ', tm: 'TAÝÝARLAMAŇ' },
+  reason: { en: 'Reason', ru: 'Причина', tm: 'Sebäbi' },
+  changed: { en: '** CHANGED **', ru: '** ИЗМЕНЕНО **', tm: '** ÜÝTGEDI **' },
+  nowMake: { en: 'NOW MAKE:', ru: 'ТЕПЕРЬ ГОТОВИТЬ:', tm: 'INDI TAÝÝARLAŇ:' },
+  was: { en: 'was', ru: 'было', tm: 'öňki' },
+  replaces: {
+    en: 'REPLACES THE EARLIER TICKET',
+    ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
+    tm: 'ÖŇKI BILEDI ÇALŞÝAR',
+  },
+} as const;
+
+const word = (key: keyof typeof WORDS, lang: TicketLang) => WORDS[key][lang];
+
+/// A name as it was ordered, in whichever language the printer prints.
+///
+/// Falls back to the base snapshot: a translation may be missing from the
+/// menu, and rows written before the other languages were captured have only
+/// this one.
+export interface TicketName {
+  nameSnapshot: string;
+  nameRuSnapshot?: string | null;
+  nameTmSnapshot?: string | null;
+}
+
+export function named(name: TicketName, lang: TicketLang): string {
+  const translated = lang === 'ru' ? name.nameRuSnapshot : lang === 'tm' ? name.nameTmSnapshot : null;
+  return translated?.trim() ? translated : name.nameSnapshot;
+}
+
+// ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
 
@@ -279,18 +336,23 @@ function stamp(at: Date = new Date()): string {
 }
 
 /// `Order #12` and the table it belongs to, as one line the eye can scan.
-const orderLine = (orderNumber: number, tableLabel?: string) =>
-  `Order #${orderNumber}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
+const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =>
+  `${word('order', lang)} #${orderNumber}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
 
 /// Setup bytes belong on the same line as the text they style. Emitting them
 /// as their own entry costs a blank line of paper each — three of them stacked
 /// above the branch name before this was written this way.
 const START = INIT + CANCEL_CHINESE + CODEPAGE_866;
 
-function header(title: string, orderNumber: number, tableLabel?: string): string[] {
+function header(
+  title: string,
+  orderNumber: number,
+  lang: TicketLang,
+  tableLabel?: string,
+): string[] {
   return [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + sanitize(title).toUpperCase() + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + orderLine(orderNumber, tableLabel) + SIZE_NORMAL,
+    SIZE_TALL + orderLine(orderNumber, lang, tableLabel) + SIZE_NORMAL,
     stamp(),
     ALIGN_LEFT + rule('='),
   ];
@@ -338,10 +400,11 @@ function kitchenLines(item: {
 export function buildTicket(params: {
   stationName: string;
   orderNumber: number;
+  lang: TicketLang;
   tableLabel?: string;
   items: { name: string; quantity: number; note?: string | null; details: string[] }[];
 }): string {
-  const lines = header(params.stationName, params.orderNumber, params.tableLabel);
+  const lines = header(params.stationName, params.orderNumber, params.lang, params.tableLabel);
   params.items.forEach((item, index) => {
     if (index > 0) lines.push(rule());
     lines.push(...kitchenLines(item));
@@ -360,12 +423,14 @@ export function buildCancelTicket(params: {
   itemName: string;
   quantity: number;
   reason: string;
+  lang: TicketLang;
   note?: string | null;
 }): string {
+  const lang = params.lang;
   const lines = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + '** CANCEL **' + BOLD_OFF + SIZE_NORMAL,
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
-    orderLine(params.orderNumber, params.tableLabel),
+    orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
     ALIGN_LEFT + rule('='),
     ...kitchenLines({
@@ -375,9 +440,9 @@ export function buildCancelTicket(params: {
       details: [],
     }),
     rule(),
-    ...wrap(`Reason: ${sanitize(params.reason)}`),
+    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`),
     rule('='),
-    ALIGN_CENTER + SIZE_TALL + BOLD_ON + 'DO NOT MAKE' + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
+    ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
     FEED_AND_CUT,
   ];
   return lines.join('\n');
@@ -394,15 +459,17 @@ export function buildAmendTicket(params: {
   wasQuantity: number;
   nowQuantity: number;
   details: string[];
+  lang: TicketLang;
   note?: string | null;
 }): string {
+  const lang = params.lang;
   const lines = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + '** CHANGED **' + BOLD_OFF + SIZE_NORMAL,
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
-    orderLine(params.orderNumber, params.tableLabel),
+    orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
     ALIGN_LEFT + rule('='),
-    'NOW MAKE:',
+    word('nowMake', lang),
     ...kitchenLines({
       name: params.itemName,
       quantity: params.nowQuantity,
@@ -411,11 +478,11 @@ export function buildAmendTicket(params: {
     }),
   ];
   if (params.wasQuantity !== params.nowQuantity) {
-    lines.push(rule(), `(was ${params.wasQuantity}x)`);
+    lines.push(rule(), `(${word('was', lang)} ${params.wasQuantity}x)`);
   }
   lines.push(
     rule('='),
-    ALIGN_CENTER + 'REPLACES THE EARLIER TICKET' + ALIGN_LEFT,
+    ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT,
     FEED_AND_CUT,
   );
   return lines.join('\n');
@@ -431,6 +498,7 @@ export function buildAmendTicket(params: {
 export function buildReceipt(params: {
   branchName: string;
   orderNumber: number;
+  lang: TicketLang;
   tableLabel?: string;
   items: {
     name: string;
@@ -449,10 +517,11 @@ export function buildReceipt(params: {
   total: string;
   currency: string;
 }): string {
-  const lines = header(params.branchName, params.orderNumber, params.tableLabel);
+  const lang = params.lang;
+  const lines = header(params.branchName, params.orderNumber, lang, params.tableLabel);
 
   if (params.deliveryAddress) {
-    lines.push(BOLD_ON + 'DELIVERY' + BOLD_OFF);
+    lines.push(BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
     // Wrapped to the roll rather than truncated — half an address is worse
     // than no address.
     lines.push(...wrap(sanitize(params.deliveryAddress)));
@@ -463,10 +532,10 @@ export function buildReceipt(params: {
   lines.push(
     BOLD_ON +
       framed([
-        cell('Item', COLS[0], 'left'),
-        cell('Qty', COLS[1], 'right'),
-        cell('Price', COLS[2], 'right'),
-        cell('Total', COLS[3], 'right'),
+        cell(word('item', lang), COLS[0], 'left'),
+        cell(word('qty', lang), COLS[1], 'right'),
+        cell(word('price', lang), COLS[2], 'right'),
+        cell(word('lineTotal', lang), COLS[3], 'right'),
       ]) +
       BOLD_OFF,
   );
@@ -481,28 +550,35 @@ export function buildReceipt(params: {
   });
 
   lines.push(tableMergeRule());
-  lines.push(...summaryRow('Subtotal', params.subtotal));
+  lines.push(...summaryRow(word('subtotal', lang), params.subtotal));
   if (Number(params.discountTotal) > 0) {
-    lines.push(...summaryRow('Discount', `-${params.discountTotal}`));
+    lines.push(...summaryRow(word('discount', lang), `-${params.discountTotal}`));
   }
   // Charged on top of what was ordered, so it is named and shown as its own
   // line — a guest should never have to work out why the total is bigger than
   // the food.
   if (Number(params.serviceCharge) > 0) {
-    lines.push(...summaryRow(`Service ${params.serviceChargePercent}%`, params.serviceCharge));
+    lines.push(
+      ...summaryRow(
+        `${word('service', lang)} ${params.serviceChargePercent}%`,
+        params.serviceCharge,
+      ),
+    );
   }
   if (Number(params.deliveryFee ?? 0) > 0) {
-    lines.push(...summaryRow('Delivery', params.deliveryFee!));
+    lines.push(...summaryRow(word('delivery', lang), params.deliveryFee!));
   }
 
   lines.push(summaryRule());
   // The total stays inside the frame: doubling its height would break every
   // rule on the line, so it carries bold and the currency instead.
   lines.push(
-    BOLD_ON + summaryRow('TOTAL', `${params.total} ${params.currency}`).join('\n') + BOLD_OFF,
+    BOLD_ON +
+      summaryRow(word('total', lang), `${params.total} ${params.currency}`).join('\n') +
+      BOLD_OFF,
   );
   lines.push(tableBottom() + LINE_SPACING_DEFAULT);
-  lines.push(ALIGN_CENTER + 'Thank you!' + ALIGN_LEFT, FEED_AND_CUT);
+  lines.push(ALIGN_CENTER + word('thanks', lang) + ALIGN_LEFT, FEED_AND_CUT);
   return lines.join('\n');
 }
 

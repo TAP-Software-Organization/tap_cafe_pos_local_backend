@@ -12,6 +12,10 @@ import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import {
   PrinterStatus,
+  TicketLang,
+  TicketName,
+  isTicketLang,
+  named,
   blockingFault,
   buildAmendTicket,
   buildCancelTicket,
@@ -45,18 +49,19 @@ export interface TicketItem {
   id: string;
   kitchenStationId: string | null;
   nameSnapshot: string;
+  nameRuSnapshot?: string | null;
+  nameTmSnapshot?: string | null;
   quantity: number;
   note: string | null;
-  extras: { nameSnapshot: string }[];
+  extras: TicketName[];
   comboSlots: TicketComboSlot[];
 }
 
 /// One slot of a combo as it was ordered. The chosen option keeps its dishId,
 /// which is how a combo finds a station: it has none of its own, but every
 /// dish inside it does.
-export interface TicketComboSlot {
-  nameSnapshot: string;
-  options: { nameSnapshot: string; dishId?: string | null }[];
+export interface TicketComboSlot extends TicketName {
+  options: (TicketName & { dishId?: string | null })[];
 }
 
 /// What one station is being asked to make: an order item narrowed to the part
@@ -144,6 +149,12 @@ export class KitchenService {
     }
     const status = await probeStatus(station.printerIp, station.printerPort);
     return { ...status, fault: blockingFault(status) };
+  }
+
+  /// A station's language, falling back to English if the column ever holds
+  /// something the builders do not know.
+  private langOf(station: { language: string }): TicketLang {
+    return isTicketLang(station.language) ? station.language : 'en';
   }
 
   private async findOwnedStation(id: string, branchId: string) {
@@ -273,8 +284,9 @@ export class KitchenService {
       buildCancelTicket({
         stationName: station.name,
         orderNumber: order.orderNumber,
+        lang: this.langOf(station),
         tableLabel: table?.name,
-        itemName: item.nameSnapshot,
+        itemName: named(item, this.langOf(station)),
         quantity: item.quantity,
         reason,
         note,
@@ -323,8 +335,9 @@ export class KitchenService {
       buildAmendTicket({
         stationName: station.name,
         orderNumber: order.orderNumber,
+        lang: this.langOf(station),
         tableLabel: table?.name,
-        itemName: after.nameSnapshot,
+        itemName: named(after, this.langOf(station)),
         wasQuantity: before.quantity,
         nowQuantity: after.quantity,
         details: [
@@ -415,21 +428,23 @@ async printTicketsFor(
         continue;
       }
 
+      const lang = this.langOf(station);
       const ticket = buildTicket({
         stationName: station.name,
         orderNumber: order.orderNumber,
+        lang,
         tableLabel: table?.name,
         items: stationJobs.map((job) => ({
-          name: job.item.nameSnapshot,
+          name: named(job.item, lang),
           quantity: job.item.quantity,
           note: job.item.note,
           details: [
-            ...job.item.extras.map((e) => `+ ${e.nameSnapshot}`),
+            ...job.item.extras.map((e) => `+ ${named(e, lang)}`),
             // Only this station's part of a combo — the bar has no use for
             // what the grill is making, and printing it invites both to make
             // the same thing.
             ...job.slots.flatMap((slot) =>
-              slot.options.map((o) => `${slot.nameSnapshot}: ${o.nameSnapshot}`),
+              slot.options.map((o) => `${named(slot, lang)}: ${named(o, lang)}`),
             ),
           ],
         })),
@@ -569,12 +584,14 @@ async printTicketsFor(
 
     for (const station of stations) {
       const items = order.items.filter((i) => stationOf(i) === station.id);
+      const lang = this.langOf(station);
       const ticket = buildTicket({
         stationName: station.name,
         orderNumber: order.orderNumber,
+        lang,
         tableLabel: table?.name,
         items: items.map((i) => ({
-          name: i.nameSnapshot,
+          name: named(i, lang),
           quantity: i.quantity,
           note: i.note,
           details: [

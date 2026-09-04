@@ -1,5 +1,6 @@
 import {
   ROLL_WIDTH,
+  named,
   blockingFault,
   decodeStatus,
   buildAmendTicket,
@@ -22,6 +23,7 @@ const receipt = (overrides: Partial<Parameters<typeof buildReceipt>[0]> = {}) =>
   buildReceipt({
     branchName: 'Main Branch',
     orderNumber: 11,
+    lang: 'en',
     tableLabel: 'Table 3',
     items: [
       { name: 'Lemonade', quantity: 2, unitPrice: '22.00', totalPrice: '44.00', details: [] },
@@ -270,6 +272,7 @@ describe('the kitchen ticket', () => {
   const ticket = buildTicket({
     stationName: 'Bar',
     orderNumber: 11,
+    lang: 'en',
     tableLabel: 'Table 3',
     items: [
       { name: 'Lemonade', quantity: 2, details: ['no ice'], note: 'for the child' },
@@ -332,6 +335,7 @@ describe('the amend and cancel tickets', () => {
     const printed = buildCancelTicket({
       stationName: 'Grill',
       orderNumber: 12,
+      lang: 'en',
       tableLabel: 'Table 1',
       itemName: 'Steak',
       quantity: 1,
@@ -348,6 +352,7 @@ describe('the amend and cancel tickets', () => {
     const printed = buildAmendTicket({
       stationName: 'Grill',
       orderNumber: 12,
+      lang: 'en',
       itemName: 'Steak',
       wasQuantity: 1,
       nowQuantity: 3,
@@ -419,5 +424,70 @@ describe('printer status', () => {
     expect(
       blockingFault({ reachable: false, ...decodeStatus([]), error: 'ECONNREFUSED' }),
     ).toBe('ECONNREFUSED');
+  });
+});
+
+describe('the language a printer prints in', () => {
+  const inRussian = () =>
+    visibleLines(receipt({ lang: 'ru', discountTotal: '5.00' }));
+
+  it('translates the words the ticket owns', () => {
+    const lines = inRussian();
+    const at = (text: string) => lines.find((l) => l.includes(text));
+
+    expect(at('Заказ #11')).toBeDefined();
+    expect(at('Наименование')).toBeDefined();
+    expect(at('Подытог')).toBeDefined();
+    expect(at('Скидка')).toBeDefined();
+    expect(at('Обслуживание 10%')).toBeDefined();
+    expect(at('ИТОГО')).toBeDefined();
+    expect(at('Спасибо!')).toBeDefined();
+  });
+
+  it('keeps the frame square once the words are longer', () => {
+    // 'Наименование' is half again as long as 'Item', and every heading has to
+    // stay inside its column or the table falls apart.
+    for (const line of inRussian().filter((l) => l.startsWith('│') || l.startsWith('┌'))) {
+      expect(line).toHaveLength(ROLL_WIDTH);
+    }
+  });
+
+  it('leaves the item names alone — they come off the order', () => {
+    expect(inRussian().some((l) => l.includes('Lemonade'))).toBe(true);
+  });
+
+  it('prints Turkmen where the station is set to it', () => {
+    const printed = buildTicket({
+      stationName: 'Bar',
+      orderNumber: 11,
+      lang: 'tm',
+      items: [{ name: 'Limonad', quantity: 1, details: [], note: null }],
+    });
+    expect(printed).toContain('Sargyt #11');
+  });
+});
+
+describe('names as they were ordered', () => {
+  const line = {
+    nameSnapshot: 'Chocolate Cake',
+    nameRuSnapshot: 'Шоколадный торт',
+    nameTmSnapshot: 'Şokolad torty',
+  };
+
+  it('gives each language its own name', () => {
+    expect(named(line, 'en')).toBe('Chocolate Cake');
+    expect(named(line, 'ru')).toBe('Шоколадный торт');
+    expect(named(line, 'tm')).toBe('Şokolad torty');
+  });
+
+  it('falls back where a translation is missing from the menu', () => {
+    expect(named({ nameSnapshot: 'Cake', nameRuSnapshot: null }, 'ru')).toBe('Cake');
+    expect(named({ nameSnapshot: 'Cake', nameRuSnapshot: '  ' }, 'ru')).toBe('Cake');
+  });
+
+  it('falls back on a row written before the other languages were kept', () => {
+    // The columns are nullable for exactly this: orders taken before the
+    // migration have only the one name.
+    expect(named({ nameSnapshot: 'Cake' }, 'tm')).toBe('Cake');
   });
 });

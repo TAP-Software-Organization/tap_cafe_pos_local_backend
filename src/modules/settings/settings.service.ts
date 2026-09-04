@@ -25,6 +25,7 @@ export class SettingsService {
         serviceTaxPercent: true,
         maxOrderDiscountPercent: true,
         receiptPrinterIp: true,
+        receiptPrinterLanguage: true,
         receiptPrinterPort: true,
       },
     });
@@ -64,6 +65,9 @@ export class SettingsService {
           : {}),
         ...(dto.receiptPrinterPort !== undefined
           ? { receiptPrinterPort: dto.receiptPrinterPort }
+          : {}),
+        ...(dto.receiptPrinterLanguage !== undefined
+          ? { receiptPrinterLanguage: dto.receiptPrinterLanguage }
           : {}),
       },
     });

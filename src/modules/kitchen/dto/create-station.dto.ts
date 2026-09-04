@@ -2,8 +2,9 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
-  IsInt,
   IsIP,
+  IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -38,4 +39,9 @@ export class CreateStationDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  @ApiPropertyOptional({ enum: ['en', 'ru', 'tm'], default: 'en' })
+  @IsOptional()
+  @IsIn(['en', 'ru', 'tm'])
+  language?: string;
 }
