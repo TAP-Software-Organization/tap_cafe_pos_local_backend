@@ -11,7 +11,7 @@ import {
 } from '../promotions/promotion-engine';
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
-import { buildReceipt, sendTicket } from '../kitchen/escpos-printer';
+import { buildReceipt, isTicketLang, named, sendTicket } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { TablesService } from '../tables/tables.service';
@@ -116,6 +116,21 @@ function isUniqueViolation(err: unknown, constraint: string): boolean {
   if (Array.isArray(target)) return target.includes(constraint);
   return false;
 }
+
+/// The three names captured together at order time.
+///
+/// A ticket prints in its printer's language, and by then the dish may have
+/// been renamed or deleted — so every language is snapshotted alongside the
+/// price, not looked up again when the paper comes out.
+const nameSnapshots = (source: {
+  nameEn: string;
+  nameRu?: string | null;
+  nameTm?: string | null;
+}) => ({
+  nameSnapshot: source.nameEn,
+  nameRuSnapshot: source.nameRu ?? null,
+  nameTmSnapshot: source.nameTm ?? null,
+});
 
 @Injectable()
 export class OrdersService {
@@ -563,7 +578,7 @@ export class OrdersService {
             data: extras.map((e) => ({
               orderItemId: itemId,
               extraId: e.id,
-              nameSnapshot: e.nameEn,
+              ...nameSnapshots(e),
               priceDelta: e.priceDelta,
             })),
           });
@@ -601,10 +616,14 @@ export class OrdersService {
               create: slotBuilds.map((s) => ({
                 comboSlotId: s.comboSlotId,
                 nameSnapshot: s.nameSnapshot,
+                nameRuSnapshot: s.nameRuSnapshot,
+                nameTmSnapshot: s.nameTmSnapshot,
                 options: {
                   create: s.options.map((o) => ({
                     dishId: o.dishId,
                     nameSnapshot: o.nameSnapshot,
+                    nameRuSnapshot: o.nameRuSnapshot,
+                    nameTmSnapshot: o.nameTmSnapshot,
                     priceDelta: o.priceDelta,
                     pick: o.pick,
                     extras: { create: o.extras },
@@ -938,21 +957,28 @@ export class OrdersService {
         : Promise.resolve(null),
     ]);
 
+    // The bill prints in the receipt printer's language, which is the
+    // counter's, not whatever the console happens to be set to.
+    const lang = isTicketLang(branch.receiptPrinterLanguage)
+      ? branch.receiptPrinterLanguage
+      : 'en';
+
     const receipt = buildReceipt({
       branchName: branch.name,
       orderNumber: order.orderNumber,
+      lang,
       tableLabel: table?.name,
       // A written-off dish is not on the bill, so it is not on the paper
       // either — a guest reading a line they are not paying for would ask.
       items: selection.lines.map(({ item: i, quantity }) => ({
-        name: i.nameSnapshot,
+        name: named(i, lang),
         quantity,
         unitPrice: i.unitPrice.toFixed(2),
         totalPrice: round2(money(i.unitPrice).mul(quantity)).toFixed(2),
         details: [
-          ...i.extras.map((e) => `+ ${e.nameSnapshot}`),
+          ...i.extras.map((e) => `+ ${named(e, lang)}`),
           ...i.comboSlots.flatMap((slot) =>
-            slot.options.map((o) => `${slot.nameSnapshot}: ${o.nameSnapshot}`),
+            slot.options.map((o) => `${named(slot, lang)}: ${named(o, lang)}`),
           ),
         ],
       })),
@@ -1261,7 +1287,7 @@ export class OrdersService {
         itemType: 'DISH',
         dishId: dish!.id,
         kitchenStationId: dish!.kitchenStationId,
-        nameSnapshot: dish!.nameEn,
+        ...nameSnapshots(dish!),
         priceSnapshot: dish!.price,
         imageIdSnapshot: dish!.imageId,
         quantity,
@@ -1271,7 +1297,7 @@ export class OrdersService {
         extras: {
           create: extras.map((e) => ({
             extraId: e.id,
-            nameSnapshot: e.nameEn,
+            ...nameSnapshots(e),
             priceDelta: e.priceDelta,
           })),
         },
@@ -1289,7 +1315,7 @@ export class OrdersService {
     sortOrder = 0,
   ) {
     if (!dto.comboId) httpFail(400, 'comboId is required for a COMBO item');
-    const { slotBuilds, unitPrice, basePrice, nameEn, imageId } = await this.buildComboSlots(
+    const { slotBuilds, unitPrice, basePrice, comboNames, imageId } = await this.buildComboSlots(
       branchId,
       dto.comboId,
       dto.comboSlotSelections ?? [],
@@ -1303,7 +1329,7 @@ export class OrdersService {
         lockedAt: acceptedAt,
         itemType: 'COMBO',
         comboId: dto.comboId,
-        nameSnapshot: nameEn,
+        ...nameSnapshots(comboNames),
         priceSnapshot: basePrice,
         imageIdSnapshot: imageId,
         quantity,
@@ -1314,10 +1340,14 @@ export class OrdersService {
           create: slotBuilds.map((s) => ({
             comboSlotId: s.comboSlotId,
             nameSnapshot: s.nameSnapshot,
+            nameRuSnapshot: s.nameRuSnapshot,
+            nameTmSnapshot: s.nameTmSnapshot,
             options: {
               create: s.options.map((o) => ({
                 dishId: o.dishId,
                 nameSnapshot: o.nameSnapshot,
+                nameRuSnapshot: o.nameRuSnapshot,
+                nameTmSnapshot: o.nameTmSnapshot,
                 priceDelta: o.priceDelta,
                 pick: o.pick,
                 extras: { create: o.extras },
@@ -1363,17 +1393,20 @@ export class OrdersService {
 
     const selectionsBySlot = new Map(selections.map((s) => [s.comboSlotId, s]));
     let optionsTotal = ZERO;
-    const slotBuilds: {
-      comboSlotId: string;
+    type Snapshots = {
       nameSnapshot: string;
-      options: {
-        dishId: string;
-        nameSnapshot: string;
-        priceDelta: Prisma.Decimal;
-        pick: number;
-        extras: { extraId: string; nameSnapshot: string; priceDelta: Prisma.Decimal }[];
-      }[];
-    }[] = [];
+      nameRuSnapshot: string | null;
+      nameTmSnapshot: string | null;
+    };
+
+    type OptionBuild = {
+      dishId: string;
+      priceDelta: Prisma.Decimal;
+      pick: number;
+      extras: ({ extraId: string; priceDelta: Prisma.Decimal } & Snapshots)[];
+    } & Snapshots;
+
+    const slotBuilds: ({ comboSlotId: string; options: OptionBuild[] } & Snapshots)[] = [];
 
     for (const slot of combo!.slots) {
       const selection = selectionsBySlot.get(slot.id);
@@ -1393,13 +1426,7 @@ export class OrdersService {
         httpFail(400, `Slot "${slot.nameEn}" needs exactly ${slot.quantity} pick(s)`);
       }
 
-      const options: {
-        dishId: string;
-        nameSnapshot: string;
-        priceDelta: Prisma.Decimal;
-        pick: number;
-        extras: { extraId: string; nameSnapshot: string; priceDelta: Prisma.Decimal }[];
-      }[] = [];
+      const options: OptionBuild[] = [];
 
       for (let index = 0; index < picks!.length; index++) {
         const pick = picks![index];
@@ -1412,12 +1439,12 @@ export class OrdersService {
           httpFail(400, `${option!.dish.nameEn} is not available`);
         }
 
-        let extras: { extraId: string; nameSnapshot: string; priceDelta: Prisma.Decimal }[] = [];
+        let extras: ({ extraId: string; priceDelta: Prisma.Decimal } & Snapshots)[] = [];
         if (pick.extraIds.length) {
           const offered = await this.resolveDishExtras(pick.dishId, pick.extraIds);
           extras = offered.map((e) => ({
             extraId: e.id,
-            nameSnapshot: e.nameEn,
+            ...nameSnapshots(e),
             priceDelta: e.priceDelta,
           }));
         }
@@ -1427,21 +1454,21 @@ export class OrdersService {
 
         options.push({
           dishId: pick.dishId,
-          nameSnapshot: option!.dish.nameEn,
+          ...nameSnapshots(option!.dish),
           priceDelta: option!.priceDelta,
           pick: index + 1,
           extras,
         });
       }
 
-      slotBuilds.push({ comboSlotId: slot.id, nameSnapshot: slot.nameEn, options });
+      slotBuilds.push({ comboSlotId: slot.id, ...nameSnapshots(slot), options });
     }
 
     return {
       slotBuilds,
       unitPrice: round2(money(combo!.basePrice).add(optionsTotal)),
       basePrice: combo!.basePrice,
-      nameEn: combo!.nameEn,
+      comboNames: combo!,
       imageId: combo!.imageId,
     };
   }

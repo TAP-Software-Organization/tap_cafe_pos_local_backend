@@ -196,6 +196,8 @@ model Branch {
   /// the bill belongs at the counter.
   receiptPrinterIp        String?  @map("receipt_printer_ip") @db.VarChar(45)
   receiptPrinterPort      Int      @default(9100) @map("receipt_printer_port")
+  /// What language the guest's bill prints in.
+  receiptPrinterLanguage  String   @default("en") @map("receipt_printer_language") @db.VarChar(2)
   createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -642,6 +644,9 @@ model KitchenStation {
   printerIp   String? @map("printer_ip") @db.VarChar(50)
   printerPort Int     @default(9100) @map("printer_port")
   isActive    Boolean @default(true) @map("is_active")
+  /// What language this station's tickets print in. Per station, not per
+  /// branch: the bar and the kitchen can be staffed by different people.
+  language    String  @default("en") @map("language") @db.VarChar(2)
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]
@@ -778,6 +783,12 @@ model OrderItem {
   comboId          String?           @map("combo_id") @db.Uuid
   kitchenStationId String?           @map("kitchen_station_id") @db.Uuid
   nameSnapshot     String            @map("name_snapshot") @db.VarChar(250)
+  /// The same name in the other two languages, captured with it. A ticket
+  /// prints in its printer's language, and looking the dish up again would
+  /// show what it is called now rather than what was ordered. Null on rows
+  /// written before this existed, which fall back to nameSnapshot.
+  nameRuSnapshot   String?           @map("name_ru_snapshot") @db.VarChar(250)
+  nameTmSnapshot   String?           @map("name_tm_snapshot") @db.VarChar(250)
   priceSnapshot    Decimal           @map("price_snapshot") @db.Decimal(10, 2)
   imageIdSnapshot  String?           @map("image_id_snapshot") @db.Uuid
   quantity         Int               @default(1)
@@ -851,6 +862,8 @@ model OrderItemExtra {
   orderItemId  String  @map("order_item_id") @db.Uuid
   extraId      String? @map("extra_id") @db.Uuid
   nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+  nameRuSnapshot String? @map("name_ru_snapshot") @db.VarChar(50)
+  nameTmSnapshot String? @map("name_tm_snapshot") @db.VarChar(50)
   priceDelta   Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
 
   orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
@@ -864,6 +877,8 @@ model OrderItemComboSlot {
   orderItemId  String  @map("order_item_id") @db.Uuid
   comboSlotId  String? @map("combo_slot_id") @db.Uuid
   nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+  nameRuSnapshot String? @map("name_ru_snapshot") @db.VarChar(50)
+  nameTmSnapshot String? @map("name_tm_snapshot") @db.VarChar(50)
 
   orderItem OrderItem                  @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
   comboSlot ComboSlot?                 @relation(fields: [comboSlotId], references: [id], onDelete: SetNull)
@@ -877,6 +892,8 @@ model OrderItemComboSlotOption {
   orderItemComboSlotId String  @map("order_item_combo_slot_id") @db.Uuid
   dishId               String? @map("dish_id") @db.Uuid
   nameSnapshot         String  @map("name_snapshot") @db.VarChar(50)
+  nameRuSnapshot       String? @map("name_ru_snapshot") @db.VarChar(50)
+  nameTmSnapshot       String? @map("name_tm_snapshot") @db.VarChar(50)
   priceDelta           Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   pick                 Int     @default(1)
 
@@ -894,6 +911,8 @@ model OrderItemComboSlotOptionExtra {
   orderItemComboSlotOptionId String  @map("order_item_combo_slot_option_id") @db.Uuid
   extraId                    String? @map("extra_id") @db.Uuid
   nameSnapshot               String  @map("name_snapshot") @db.VarChar(50)
+  nameRuSnapshot             String? @map("name_ru_snapshot") @db.VarChar(50)
+  nameTmSnapshot             String? @map("name_tm_snapshot") @db.VarChar(50)
   priceDelta                 Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
 
   option OrderItemComboSlotOption @relation(fields: [orderItemComboSlotOptionId], references: [id], onDelete: Cascade)
