@@ -1,5 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsInt, IsIP, IsNumber, IsOptional, Max, Min } from 'class-validator';
+import { blankToNull } from '../../../common/utils/dto-transforms';
 
 export class UpdateBranchSettingsDto {
   /// Added to every bill on top of what was ordered, after any discount:
@@ -18,10 +20,10 @@ export class UpdateBranchSettingsDto {
   @Max(100)
   maxOrderDiscountPercent?: number;
 
-  @ApiPropertyOptional({ description: 'Where receipts print. Null = no receipt printer.' })
+  @ApiPropertyOptional({ description: 'Where receipts print. Blank or null = no receipt printer.' })
+  @Transform(blankToNull)
   @IsOptional()
-  @IsString()
-  @MaxLength(45)
+  @IsIP(4)
   receiptPrinterIp?: string | null;
 
   @ApiPropertyOptional({ minimum: 1, maximum: 65535 })
