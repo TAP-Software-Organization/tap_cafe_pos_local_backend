@@ -10,6 +10,7 @@ type OrderWithItems = {
   id: string;
   orderNumber: number;
   tableId: string | null;
+  branchId: string;
   items: {
     id: string;
     itemType: string;
@@ -256,14 +257,36 @@ export class KitchenService {
     }
   }
 
+  /// The station that items with no station of their own fall back to. A
+  /// kitchen with a single active station has one obvious destination — send
+  /// everything there, which is what most cafes have and expect. With none or
+  /// several active stations there is nothing to guess, so those items stay
+  /// unrouted rather than print somewhere arbitrary.
+  private async soleActiveStationId(branchId: string): Promise<string | null> {
+    const active = await this.prisma.kitchenStation.findMany({
+      where: { branchId, isActive: true },
+      select: { id: true },
+      take: 2,
+    });
+    return active.length === 1 ? active[0].id : null;
+  }
+
   async printTicketsFor(
-    order: { id: string; orderNumber: number; tableId: string | null },
+    order: { id: string; orderNumber: number; tableId: string | null; branchId: string },
     items: TicketItem[],
   ): Promise<string[]> {
     if (items.length === 0) return [];
 
-    const unrouted = items.filter((i) => !i.kitchenStationId);
-    const routed = items.filter((i) => i.kitchenStationId);
+    // Resolve each item's destination, letting an unassigned item fall back to
+    // the sole active station. Computed, not written back — the fallback is a
+    // routing decision for this print, not a change to the order.
+    const fallbackStationId = items.some((i) => !i.kitchenStationId)
+      ? await this.soleActiveStationId(order.branchId)
+      : null;
+    const stationOf = (i: TicketItem) => i.kitchenStationId ?? fallbackStationId;
+
+    const unrouted = items.filter((i) => !stationOf(i));
+    const routed = items.filter((i) => stationOf(i));
     if (unrouted.length > 0) {
       this.logger.log(
         `Order #${order.orderNumber}: ${unrouted.length} item(s) route to no station — nothing to print`,
@@ -272,7 +295,7 @@ export class KitchenService {
     const printedIds = unrouted.map((i) => i.id);
     if (routed.length === 0) return printedIds;
 
-    const stationIds = [...new Set(routed.map((i) => i.kitchenStationId!))];
+    const stationIds = [...new Set(routed.map((i) => stationOf(i)!))];
     const stations = await this.prisma.kitchenStation.findMany({
       where: { id: { in: stationIds } },
     });
@@ -281,7 +304,7 @@ export class KitchenService {
       : null;
 
     for (const station of stations) {
-      const stationItems = routed.filter((i) => i.kitchenStationId === station.id);
+      const stationItems = routed.filter((i) => stationOf(i) === station.id);
 
       if (!station.printerIp) {
         this.logger.warn(
@@ -325,7 +348,12 @@ export class KitchenService {
   }
 
   async printOrderTickets(order: OrderWithItems): Promise<void> {
-    const stationIds = [...new Set(order.items.map((i) => i.kitchenStationId).filter(Boolean))] as string[];
+    const fallbackStationId = order.items.some((i) => !i.kitchenStationId)
+      ? await this.soleActiveStationId(order.branchId)
+      : null;
+    const stationOf = (i: { kitchenStationId: string | null }) => i.kitchenStationId ?? fallbackStationId;
+
+    const stationIds = [...new Set(order.items.map(stationOf).filter(Boolean))] as string[];
     if (stationIds.length === 0) {
       this.logger.warn(`Order #${order.orderNumber} has no station-routed items — nothing to print`);
       return;
@@ -337,7 +365,7 @@ export class KitchenService {
       : null;
 
     for (const station of stations) {
-      const items = order.items.filter((i) => i.kitchenStationId === station.id);
+      const items = order.items.filter((i) => stationOf(i) === station.id);
       const ticket = buildTicket({
         stationName: station.name,
         orderNumber: order.orderNumber,
