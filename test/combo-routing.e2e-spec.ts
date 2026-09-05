@@ -122,25 +122,27 @@ describe('routing a combo across stations', () => {
   const reload = (id: string) =>
     fixture.prisma.order.findUniqueOrThrow({ where: { id }, include: { items: true } });
 
-  it('gives each station only the part it makes', async () => {
+  it('gives each station only the dish it makes', async () => {
     const orderId = await orderTheCombo();
 
     await autoPrint.flush(orderId);
 
-    expect(barPrinter.printed).toContain('Drink:');
-    expect(barPrinter.printed).not.toContain('Main:');
+    // A cook makes the steak, not the business lunch, so the dish is the line.
+    expect(grillPrinter.printed).toContain('1x Steak');
+    expect(grillPrinter.printed).not.toContain('Drink');
 
-    expect(grillPrinter.printed).toContain('Main:');
-    expect(grillPrinter.printed).not.toContain('Drink:');
+    expect(barPrinter.printed).not.toContain('Steak');
   });
 
-  it('names the combo on both sheets, so neither is a loose dish', async () => {
+  it('names the combo under the dish, so neither sheet reads as a loose one', async () => {
     const orderId = await orderTheCombo();
 
     await autoPrint.flush(orderId);
 
-    expect(barPrinter.printed).toContain('Business Lunch');
-    expect(grillPrinter.printed).toContain('Business Lunch');
+    // Small, under the name: enough to know it plates with something another
+    // station is making.
+    expect(grillPrinter.printed).toContain('(Business Lunch - Main)');
+    expect(barPrinter.printed).toContain('(Business Lunch - Drink)');
   });
 
   it('counts the combo printed only once every station has had its sheet', async () => {
@@ -166,7 +168,7 @@ describe('routing a combo across stations', () => {
     await autoPrint.flush(orderId);
 
     expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
-    expect(grillPrinter.printed).toContain('Main:');
+    expect(grillPrinter.printed).toContain('1x Steak');
   });
 
   it('sends a single-station combo to that station alone', async () => {
@@ -179,10 +181,50 @@ describe('routing a combo across stations', () => {
 
     await autoPrint.flush(orderId);
 
-    expect(barPrinter.printed).toContain('Drink:');
-    expect(barPrinter.printed).toContain('Main:');
+    expect(barPrinter.printed).toContain('(Business Lunch - Drink)');
+    expect(barPrinter.printed).toContain('(Business Lunch - Main)');
     expect(grillPrinter.printed).toBe('');
     expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
+  });
+
+  it('carries an extra chosen inside the combo to the station making it', async () => {
+    // "No sugar" on the drink inside a business lunch matters to the bar
+    // exactly as much as it would on a loose one — and never reached paper.
+    const extra = await fixture.prisma.extra.create({
+      data: { branchId: world.branchId, nameEn: 'No sugar', priceDelta: 0 },
+    });
+    await fixture.prisma.dishExtra.create({
+      data: { dishId: drinkDishId, extraId: extra.id },
+    });
+
+    const res = await request(fixture.app.getHttpServer())
+      .post('/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [
+          {
+            itemType: 'COMBO',
+            comboId,
+            quantity: 1,
+            comboSlotSelections: [
+              {
+                comboSlotId: drinkSlotId,
+                picks: [{ dishId: drinkDishId, extraIds: [extra.id] }],
+              },
+              { comboSlotId: mainSlotId, picks: [{ dishId: mainDishId }] },
+            ],
+          },
+        ],
+      })
+      .expect(201);
+
+    await autoPrint.flush(res.body.id);
+
+    expect(barPrinter.printed).toContain('+ No sugar');
+    // It belongs to the drink, so the grill has no business with it.
+    expect(grillPrinter.printed).not.toContain('No sugar');
   });
 
   it('keeps a slot whose dish is gone on the sheet of the busiest station', async () => {
@@ -196,8 +238,8 @@ describe('routing a combo across stations', () => {
 
     await autoPrint.flush(orderId);
 
-    expect(barPrinter.printed).toContain('Drink:');
-    expect(barPrinter.printed).toContain('Main:');
+    expect(barPrinter.printed).toContain('(Business Lunch - Drink)');
+    expect(barPrinter.printed).toContain('(Business Lunch - Main)');
     expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
   });
 });

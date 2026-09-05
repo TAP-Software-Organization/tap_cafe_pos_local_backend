@@ -11,6 +11,7 @@ import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import {
+  KitchenLine,
   PrinterStatus,
   TicketLang,
   TicketName,
@@ -61,7 +62,9 @@ export interface TicketItem {
 /// which is how a combo finds a station: it has none of its own, but every
 /// dish inside it does.
 export interface TicketComboSlot extends TicketName {
-  options: (TicketName & { dishId?: string | null })[];
+  /// A chosen option carries its own extras: "no sugar" on the drink inside a
+  /// combo matters to the bar exactly as much as it would on a loose one.
+  options: (TicketName & { dishId?: string | null; extras?: TicketName[] })[];
 }
 
 /// What one station is being asked to make: an order item narrowed to the part
@@ -179,7 +182,7 @@ export class KitchenService {
         orderStatus: query.status ? query.status : { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
       },
       include: {
-        items: { include: { extras: true, comboSlots: { include: { options: true } } } },
+        items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } },
         table: true,
       },
       orderBy: { sentAt: 'asc' },
@@ -204,7 +207,7 @@ export class KitchenService {
 
     return this.prisma.order.findUniqueOrThrow({
       where: { id: item.orderId },
-      include: { items: { include: { extras: true, comboSlots: { include: { options: true } } } } },
+      include: { items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } } },
     });
   }
 
@@ -434,20 +437,7 @@ async printTicketsFor(
         orderNumber: order.orderNumber,
         lang,
         tableLabel: table?.name,
-        items: stationJobs.map((job) => ({
-          name: named(job.item, lang),
-          quantity: job.item.quantity,
-          note: job.item.note,
-          details: [
-            ...job.item.extras.map((e) => `+ ${named(e, lang)}`),
-            // Only this station's part of a combo — the bar has no use for
-            // what the grill is making, and printing it invites both to make
-            // the same thing.
-            ...job.slots.flatMap((slot) =>
-              slot.options.map((o) => `${named(slot, lang)}: ${named(o, lang)}`),
-            ),
-          ],
-        })),
+        items: stationJobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
       });
 
       // A printer with no paper still accepts the bytes and answers "sent",
@@ -482,6 +472,60 @@ async printTicketsFor(
       if ((delivered.get(itemId) ?? 0) === destinations.size) printedIds.push(itemId);
     }
     return printedIds;
+  }
+
+  /// What one station is told to make, as lines a cook reads.
+  ///
+  /// A dish is itself. A combo is not: the cook makes the cheeseburger, not
+  /// the business lunch, so each chosen dish gets the big line and the combo
+  /// it belongs to goes underneath in small — enough to know it plates with
+  /// something another station is making. Only this station's slots appear;
+  /// printing the whole combo everywhere has two stations making the same
+  /// thing.
+  private kitchenLinesFor(job: StationJob, lang: TicketLang): KitchenLine[] {
+    const extras = job.item.extras.map((e) => `+ ${named(e, lang)}`);
+
+    if (job.slots.length === 0) {
+      return [
+        {
+          name: named(job.item, lang),
+          quantity: job.item.quantity,
+          note: job.item.note,
+          details: extras,
+        },
+      ];
+    }
+
+    const comboName = named(job.item, lang);
+    const lines: KitchenLine[] = [];
+    for (const slot of job.slots) {
+      // The same dish picked twice in one slot is two rows; a cook wants one
+      // line saying two.
+      const counts = new Map<string, number>();
+      const chosen = new Map<string, typeof slot.options>();
+      for (const option of slot.options) {
+        const name = named(option, lang);
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+        chosen.set(name, [...(chosen.get(name) ?? []), option]);
+      }
+      for (const [name, count] of counts) {
+        lines.push({
+          name,
+          quantity: job.item.quantity * count,
+          context: `${comboName} - ${named(slot, lang)}`,
+          details: chosen
+            .get(name)!
+            .flatMap((o) => o.extras ?? [])
+            .map((e) => `+ ${named(e, lang)}`),
+          // The note is the combo's, so it goes on the first line of it here
+          // rather than repeating under every dish.
+          note: lines.length === 0 ? job.item.note : null,
+        });
+      }
+    }
+    // Extras belong to the combo as a whole; they ride on its first line.
+    if (extras.length > 0 && lines.length > 0) lines[0].details.push(...extras);
+    return lines;
   }
 
   /// Works out which station — or stations — each item belongs to.

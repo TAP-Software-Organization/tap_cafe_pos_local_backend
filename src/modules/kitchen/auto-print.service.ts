@@ -74,7 +74,7 @@ export class AutoPrintService implements OnModuleInit {
           // the kitchen already has does not get to send it themselves — a
           // waiter accepts it first, and that is what stamps lockedAt.
           where: { printedAt: null, lockedAt: { not: null } },
-          include: { extras: true, comboSlots: { include: { options: true } } },
+          include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } },
           orderBy: { sortOrder: 'asc' },
         },
       },

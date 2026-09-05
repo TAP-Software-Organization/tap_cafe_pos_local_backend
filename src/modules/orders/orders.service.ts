@@ -978,7 +978,12 @@ export class OrdersService {
         details: [
           ...i.extras.map((e) => `+ ${named(e, lang)}`),
           ...i.comboSlots.flatMap((slot) =>
-            slot.options.map((o) => `${named(slot, lang)}: ${named(o, lang)}`),
+            slot.options.flatMap((o) => [
+              `${named(slot, lang)}: ${named(o, lang)}`,
+              // An extra chosen inside a combo is charged like any other, so
+              // a guest checking the bill has to be able to see it.
+              ...o.extras.map((e) => `  + ${named(e, lang)}`),
+            ]),
           ),
         ],
       })),
