@@ -169,6 +169,27 @@ describe('the receipt', () => {
     expect(restored).toBeGreaterThan(printed.indexOf('┘'));
   });
 
+  it('rules between the summary figures too', () => {
+    // Subtotal, discount and service are three things a guest checks
+    // separately; sharing one open cell read as a single block.
+    const lines = visibleLines(receipt({ discountTotal: '5.00' }));
+    const divider = '├─────────────────────┼────────────────────────┤';
+    const at = (text: string) => lines.findIndex((l) => l.includes(text));
+
+    for (const label of ['Discount', 'Service 10%', 'TOTAL']) {
+      expect(lines[at(label) - 1]).toBe(divider);
+    }
+    // ...but not above the first, which already follows the merge rule.
+    expect(lines[at('Subtotal') - 1]).toContain('┴');
+  });
+
+  it('leaves out the rule for a figure that is not charged', () => {
+    const lines = visibleLines(receipt({ discountTotal: '0.00' }));
+    const divider = '├─────────────────────┼────────────────────────┤';
+    // Subtotal, service, total: two dividers between the three, no orphan.
+    expect(lines.filter((l) => l === divider)).toHaveLength(2);
+  });
+
   it('right-aligns each figure in its own column', () => {
     const lines = visibleLines(receipt());
     const row = lines.find((l) => l.includes('Lemonade'))!;
@@ -312,6 +333,29 @@ describe('the kitchen ticket', () => {
   it('keeps options and notes under their dish', () => {
     expect(ticket).toContain('   - no ice');
     expect(ticket).toContain('   ! for the child');
+  });
+
+  it('puts where a dish came from under it, in small', () => {
+    const printed = buildTicket({
+      stationName: 'Grill',
+      orderNumber: 12,
+      lang: 'en',
+      items: [
+        {
+          name: 'Cheeseburger',
+          quantity: 1,
+          context: 'Business Lunch - Main',
+          details: [],
+          note: null,
+        },
+      ],
+    });
+
+    // The dish takes the double-height line; the combo is a plain indented
+    // one below it. A cook makes the cheeseburger, not the business lunch.
+    expect(printed).toContain('\x1d!\x011x Cheeseburger');
+    expect(printed).toContain('   (Business Lunch - Main)');
+    expect(printed).not.toContain('\x1d!\x01   (Business');
   });
 
   it('separates dishes so two do not read as one', () => {

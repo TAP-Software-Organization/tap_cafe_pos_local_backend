@@ -369,13 +369,19 @@ const footer = (closing?: string): string[] => [
 // ---------------------------------------------------------------------------
 
 /// One line of an order as the kitchen reads it: the quantity and name big
-/// enough to catch at a glance, its options and note indented under it.
-function kitchenLines(item: {
+/// enough to catch at a glance, its context, options and note under it.
+export interface KitchenLine {
   name: string;
   quantity: number;
   note?: string | null;
   details: string[];
-}): string[] {
+  /// Where this line came from, when that is not the line itself — the combo
+  /// and slot a dish was chosen for. Small, under the name: the cook makes the
+  /// dish, and needs the combo only to know it plates with something else.
+  context?: string | null;
+}
+
+function kitchenLines(item: KitchenLine): string[] {
   const lines: string[] = [];
   const title = `${item.quantity}x ${sanitize(item.name)}`;
   // Double height, normal width: tall enough to read off the rail without
@@ -383,6 +389,11 @@ function kitchenLines(item: {
   // far less often.
   for (const chunk of wrap(title, ROLL_WIDTH)) {
     lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
+  }
+  if (item.context) {
+    for (const chunk of wrap(`(${sanitize(item.context)})`, ROLL_WIDTH - 3)) {
+      lines.push('   ' + chunk);
+    }
   }
   for (const detail of item.details) {
     for (const chunk of wrap(`- ${sanitize(detail)}`, ROLL_WIDTH - 3)) {
@@ -402,7 +413,7 @@ export function buildTicket(params: {
   orderNumber: number;
   lang: TicketLang;
   tableLabel?: string;
-  items: { name: string; quantity: number; note?: string | null; details: string[] }[];
+  items: KitchenLine[];
 }): string {
   const lines = header(params.stationName, params.orderNumber, params.lang, params.tableLabel);
   params.items.forEach((item, index) => {
@@ -549,25 +560,30 @@ export function buildReceipt(params: {
     for (const detail of item.details) lines.push(...detailRows(detail));
   });
 
-  lines.push(tableMergeRule());
-  lines.push(...summaryRow(word('subtotal', lang), params.subtotal));
+  // Each of these is a figure a guest checks on its own, so each gets its own
+  // row of the table rather than sharing one open cell with the rest.
+  const summary: [string, string][] = [[word('subtotal', lang), params.subtotal]];
   if (Number(params.discountTotal) > 0) {
-    lines.push(...summaryRow(word('discount', lang), `-${params.discountTotal}`));
+    summary.push([word('discount', lang), `-${params.discountTotal}`]);
   }
   // Charged on top of what was ordered, so it is named and shown as its own
   // line — a guest should never have to work out why the total is bigger than
   // the food.
   if (Number(params.serviceCharge) > 0) {
-    lines.push(
-      ...summaryRow(
-        `${word('service', lang)} ${params.serviceChargePercent}%`,
-        params.serviceCharge,
-      ),
-    );
+    summary.push([
+      `${word('service', lang)} ${params.serviceChargePercent}%`,
+      params.serviceCharge,
+    ]);
   }
   if (Number(params.deliveryFee ?? 0) > 0) {
-    lines.push(...summaryRow(word('delivery', lang), params.deliveryFee!));
+    summary.push([word('delivery', lang), params.deliveryFee!]);
   }
+
+  lines.push(tableMergeRule());
+  summary.forEach(([label, amount], index) => {
+    if (index > 0) lines.push(summaryRule());
+    lines.push(...summaryRow(label, amount));
+  });
 
   lines.push(summaryRule());
   // The total stays inside the frame: doubling its height would break every
