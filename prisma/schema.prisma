@@ -152,15 +152,15 @@ enum SubscriptionType {
 }
 
 model Tenant {
-  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name      String       @db.VarChar(250)
-  logoUrl   String?      @map("logo_url") @db.VarChar(500)
-  status    TenantStatus @default(ACTIVE)
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name             String           @db.VarChar(250)
+  logoUrl          String?          @map("logo_url") @db.VarChar(500)
+  status           TenantStatus     @default(ACTIVE)
   /// Billing, owned by the remote — the cafe never changes these itself.
   ownerUserId      String?          @map("owner_user_id") @db.Uuid
   subscriptionType SubscriptionType @default(TRIAL) @map("subscription_type")
   trialExpiresAt   DateTime?        @map("trial_expires_at") @db.Timestamptz(6)
-  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
 
   users     User[]
   branches  Branch[]
@@ -212,24 +212,56 @@ model Branch {
   userRoles               UserRole[]
   tableCalls              TableCall[]
   promotions              Promotion[]
+  slug                    String?                  @unique @db.VarChar(120)
+  description             String?                  @db.VarChar(500)
+  logoImageId             String?                  @map("logo_image_id") @db.Uuid
+  coverImageId            String?                  @map("cover_image_id") @db.Uuid
+  languages               String[]                 @default(["tk", "ru", "en"])
+  defaultLanguage         String                   @default("tk") @map("default_language") @db.VarChar(5)
+  themeColor              String                   @default("#E11D48") @map("theme_color") @db.VarChar(9)
+  instagram               String?                  @db.VarChar(120)
+  dineInEnabled           Boolean                  @default(true) @map("dine_in_enabled")
+  deliveryFee             Decimal                  @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  minOrder                Decimal                  @default(0) @map("min_order") @db.Decimal(10, 2)
+  isPublished             Boolean                  @default(false) @map("is_published")
+  viewCount               Int                      @default(0) @map("view_count")
+  rating                  Float?
+  ratingCount             Int                      @default(0) @map("rating_count")
+  updatedAt               DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  dishSizes               DishSize[]
+  ingredients             Ingredient[]
+  dishIngredients         DishIngredient[]
+  services                Service[]
+  customers               Customer[]
+  reservations            Reservation[]
+  giftCards               GiftCard[]
+  couriers                Courier[]
+  auditLogs               AuditLog[]
+  notifications           Notification[]
+  qrCodes                 QrCode[]
+  analyticsEvents         AnalyticsEvent[]
+  subscriptions           Subscription[]
+  branchHours             BranchHours[]
+  orderReviews            OrderReview[]
+  customerFavorites       CustomerFavorite[]
 
   @@map("branches")
 }
 
 model User {
-  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId      String?  @map("tenant_id") @db.Uuid
-  phone         String   @unique @db.VarChar(20)
-  email         String?  @unique @db.VarChar(255)
-  passwordHash  String?  @map("password_hash") @db.VarChar(255)
-  pinHash       String?  @map("pin_hash") @db.VarChar(255)
-  username      String?  @db.VarChar(50)
-  isActive      Boolean  @default(true) @map("is_active")
-  mustChangePin Boolean  @default(true) @map("must_change_pin")
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId       String?  @map("tenant_id") @db.Uuid
+  phone          String   @unique @db.VarChar(20)
+  email          String?  @unique @db.VarChar(255)
+  passwordHash   String?  @map("password_hash") @db.VarChar(255)
+  pinHash        String?  @map("pin_hash") @db.VarChar(255)
+  username       String?  @db.VarChar(50)
+  isActive       Boolean  @default(true) @map("is_active")
+  mustChangePin  Boolean  @default(true) @map("must_change_pin")
   /// Set on staff of the platform operator rather than a cafe.
-  isPlatformUser Boolean @default(false) @map("is_platform_user")
-  phoneVerified  Boolean @default(true)  @map("phone_verified")
-  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  isPlatformUser Boolean  @default(false) @map("is_platform_user")
+  phoneVerified  Boolean  @default(true) @map("phone_verified")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                        Tenant?                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   otpCodes                      OtpCode[]
@@ -247,6 +279,12 @@ model User {
   waiterTableAssignments        WaiterTableAssignment[]  @relation("WaiterTableAssignments")
   grantedWaiterTableAssignments WaiterTableAssignment[]  @relation("WaiterTableAssignmentsGrantedBy")
   resolvedTableCalls            TableCall[]
+  reservations                  Reservation[]
+  giftCards                     GiftCard[]
+  giftCardTransactions          GiftCardTransaction[]
+  courier                       Courier?
+  auditLogs                     AuditLog[]
+  notifications                 Notification[]
 
   @@map("users")
 }
@@ -385,6 +423,9 @@ model DiningTable {
   orders            Order[]
   waiterAssignments WaiterTableAssignment[]
   tableCalls        TableCall[]
+  code              String?                 @unique @db.VarChar(60)
+  sortOrder         Int                     @default(0) @map("sort_order")
+  reservations      Reservation[]
 
   @@map("tables")
 }
@@ -443,9 +484,9 @@ model Category {
   sortOrder        Int     @default(0) @map("sort_order")
   isActive         Boolean @default(true) @map("is_active")
 
-  branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
-  image           Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
   parentCategory   Category?         @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
   childCategories  Category[]        @relation("CategoryParent")
   dishCategories   DishCategory[]
@@ -500,9 +541,9 @@ model Dish {
   stoplistedAt     DateTime? @map("stoplisted_at") @db.Timestamptz(6)
   deletedAt        DateTime? @map("deleted_at") @db.Timestamptz(6)
 
-  branch                    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
-  image                    Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
   kitchenStation            KitchenStation?            @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
   dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
@@ -510,6 +551,19 @@ model Dish {
   orderItems                OrderItem[]
   orderItemComboSlotOptions OrderItemComboSlotOption[]
   promotionTargets          PromotionTarget[]
+  translations              Json                       @default("{}") @db.JsonB
+  isPopular                 Boolean                    @default(false) @map("is_popular")
+  isVegetarian              Boolean                    @default(false) @map("is_vegetarian")
+  spicyLevel                Int                        @default(0) @map("spicy_level")
+  calories                  Int?
+  sortOrder                 Int                        @default(0) @map("sort_order")
+  tags                      String[]                   @default([])
+  createdAt                 DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                 DateTime                   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  dishSizes                 DishSize[]
+  dishIngredients           DishIngredient[]
+  dishVariants              DishVariant[]
+  customerFavorites         CustomerFavorite[]
 
   @@map("dishes")
 }
@@ -571,9 +625,9 @@ model Combo {
   isActive      Boolean   @default(true) @map("is_active")
   deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
 
-  branch           Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
-  image           Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
   slots            ComboSlot[]
   orderItems       OrderItem[]
   comboCategories  ComboCategory[]
@@ -675,40 +729,40 @@ model Shift {
 }
 
 model Order {
-  id              String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId        String      @map("tenant_id") @db.Uuid
-  branchId        String      @map("branch_id") @db.Uuid
-  shiftId         String      @map("shift_id") @db.Uuid
-  tableId         String?     @map("table_id") @db.Uuid
-  orderNumber     Int         @map("order_number")
-  orderType       OrderType   @map("order_type")
-  orderStatus     OrderStatus @default(OPEN) @map("order_status")
-  guestsCount     Int?        @map("guests_count")
-  customerName    String?     @map("customer_name") @db.VarChar(50)
-  customerPhone   String?     @map("customer_phone") @db.VarChar(20)
+  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId        String        @map("tenant_id") @db.Uuid
+  branchId        String        @map("branch_id") @db.Uuid
+  shiftId         String        @map("shift_id") @db.Uuid
+  tableId         String?       @map("table_id") @db.Uuid
+  orderNumber     Int           @map("order_number")
+  orderType       OrderType     @map("order_type")
+  orderStatus     OrderStatus   @default(OPEN) @map("order_status")
+  guestsCount     Int?          @map("guests_count")
+  customerName    String?       @map("customer_name") @db.VarChar(50)
+  customerPhone   String?       @map("customer_phone") @db.VarChar(20)
   /// Where a DELIVERY order is going. Required for DELIVERY, null otherwise —
   /// a courier needs somewhere to take it.
-  deliveryAddress String?     @map("delivery_address") @db.VarChar(255)
+  deliveryAddress String?       @map("delivery_address") @db.VarChar(255)
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
-  deliveryFee     Decimal     @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  deliveryFee     Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   /// Where the courier is actually going, when the guest dropped a pin rather
   /// than only typing an address.
-  deliveryLat     Float?      @map("delivery_lat")
-  deliveryLng     Float?      @map("delivery_lng")
-  deliveryNote    String?     @map("delivery_note") @db.VarChar(250)
+  deliveryLat     Float?        @map("delivery_lat")
+  deliveryLng     Float?        @map("delivery_lng")
+  deliveryNote    String?       @map("delivery_note") @db.VarChar(250)
   /// When the cafe expects the order to be ready or delivered.
-  estimatedAt     DateTime?   @map("estimated_at") @db.Timestamptz(6)
+  estimatedAt     DateTime?     @map("estimated_at") @db.Timestamptz(6)
   /// An order-level discount, distinct from discountTotal, which is the money
   /// that promotions and this discount together took off.
   discountType    DiscountType? @map("discount_type")
   discountValue   Decimal?      @map("discount_value") @db.Decimal(10, 2)
-  subtotal        Decimal     @default(0) @db.Decimal(10, 2)
-  discountTotal   Decimal     @default(0) @map("discount_total") @db.Decimal(10, 2)
-  taxPercent      Float?      @map("tax_percent")
-  taxTotal        Decimal     @default(0) @map("tax_total") @db.Decimal(10, 2)
-  total           Decimal     @default(0) @db.Decimal(10, 2)
-  amountPaid      Decimal     @default(0) @map("amount_paid") @db.Decimal(10, 2)
+  subtotal        Decimal       @default(0) @db.Decimal(10, 2)
+  discountTotal   Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
+  taxPercent      Float?        @map("tax_percent")
+  taxTotal        Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
+  total           Decimal       @default(0) @db.Decimal(10, 2)
+  amountPaid      Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
 
   /// What the branch decided not to collect, and why.
   ///
@@ -716,25 +770,25 @@ model Order {
   /// out, a complaint was settled by waiving the food. That has to be a
   /// deliberate, named act rather than a silently closed order: the shortfall
   /// is money the shift will never see, and somebody has to own it.
-  writeOffAmount  Decimal     @default(0) @map("write_off_amount") @db.Decimal(10, 2)
-  writeOffReason  String?     @map("write_off_reason") @db.VarChar(250)
-  writeOffBy      String?     @map("write_off_by") @db.Uuid
-  writeOffAt      DateTime?   @map("write_off_at") @db.Timestamptz(6)
-  note            String?     @db.Text
-  cancelledReason String?     @map("cancelled_reason") @db.Text
+  writeOffAmount  Decimal   @default(0) @map("write_off_amount") @db.Decimal(10, 2)
+  writeOffReason  String?   @map("write_off_reason") @db.VarChar(250)
+  writeOffBy      String?   @map("write_off_by") @db.Uuid
+  writeOffAt      DateTime? @map("write_off_at") @db.Timestamptz(6)
+  note            String?   @db.Text
+  cancelledReason String?   @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
   /// customer isn't a User. servedBy is the waiter handling the order: the
   /// creating waiter for staff-made orders, or the accepting waiter once a
   /// tablet order moves PENDING -> OPEN.
-  createdBy       String?     @map("created_by") @db.Uuid
-  servedBy        String?     @map("served_by") @db.Uuid
-  cancelledBy     String?     @map("cancelled_by") @db.Uuid
-  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
-  sentAt          DateTime?   @map("sent_at") @db.Timestamptz(6)
-  readyAt         DateTime?   @map("ready_at") @db.Timestamptz(6)
+  createdBy       String?   @map("created_by") @db.Uuid
+  servedBy        String?   @map("served_by") @db.Uuid
+  cancelledBy     String?   @map("cancelled_by") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  sentAt          DateTime? @map("sent_at") @db.Timestamptz(6)
+  readyAt         DateTime? @map("ready_at") @db.Timestamptz(6)
   /// When the guest asked for the bill. Set by POST /orders/:id/bill, which
   /// also prints the receipt. Null means nobody has asked yet.
-  billRequestedAt DateTime?   @map("bill_requested_at") @db.Timestamptz(6)
+  billRequestedAt DateTime? @map("bill_requested_at") @db.Timestamptz(6)
 
   /// What the last printed bill asked for.
   ///
@@ -742,22 +796,29 @@ model Order {
   /// part of it — the cashier picks which dishes go on this one. Kept so the
   /// payment screen offers that figure instead of the whole remainder, and
   /// cleared with [billRequestedAt] the moment the order's total moves.
-  billAmount      Decimal?    @map("bill_amount") @db.Decimal(10, 2)
-  paidAt          DateTime?   @map("paid_at") @db.Timestamptz(6)
-  closedAt        DateTime?   @map("closed_at") @db.Timestamptz(6)
-  cancelledAt     DateTime?   @map("cancelled_at") @db.Timestamptz(6)
-  updatedAt       DateTime    @default(now()) @map("updated_at") @db.Timestamptz(6)
+  billAmount  Decimal?  @map("bill_amount") @db.Decimal(10, 2)
+  paidAt      DateTime? @map("paid_at") @db.Timestamptz(6)
+  closedAt    DateTime? @map("closed_at") @db.Timestamptz(6)
+  cancelledAt DateTime? @map("cancelled_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
 
-  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  branch          Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  shift           Shift            @relation(fields: [shiftId], references: [id], onDelete: Restrict)
-  table           DiningTable?     @relation(fields: [tableId], references: [id], onDelete: SetNull)
-  createdByUser   User?            @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
-  servedByUser    User?            @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
-  cancelledByUser User?            @relation("OrderCancelledBy", fields: [cancelledBy], references: [id], onDelete: SetNull)
-  items           OrderItem[]
-  payments        OrderPayment[]
-  orderPromotions OrderPromotion[]
+  tenant               Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch               Branch                @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  shift                Shift                 @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  table                DiningTable?          @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  createdByUser        User?                 @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
+  servedByUser         User?                 @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
+  cancelledByUser      User?                 @relation("OrderCancelledBy", fields: [cancelledBy], references: [id], onDelete: SetNull)
+  items                OrderItem[]
+  payments             OrderPayment[]
+  orderPromotions      OrderPromotion[]
+  appCustomerId        String?               @map("app_customer_id") @db.Uuid
+  paymentMethod        PaymentType?          @map("payment_method")
+  reservation          Reservation?
+  giftCardTransactions GiftCardTransaction[]
+  delivery             Delivery?
+  appCustomer          AppCustomer?          @relation(fields: [appCustomerId], references: [id])
+  orderReview          OrderReview?
 
   /// Order numbers restart each shift and must not repeat inside one — the
   /// kitchen and the receipt call an order by this number.
@@ -792,52 +853,54 @@ model OrderItem {
   /// two groups — the waiter carries them separately and the bill is split
   /// along them more often than along anything else. Everything submitted
   /// together shares a number.
-  roundNumber      Int       @default(1) @map("round_number")
+  roundNumber      Int               @default(1) @map("round_number")
   /// How many of this line have already been put on a printed bill.
   ///
   /// A table splitting the bill pays for the first round, then asks for the
   /// rest. This is what the picker leaves ticked the second time, so the
   /// cashier does not have to remember what was already on paper. It moves no
   /// money — the order keeps one running total.
-  billedQuantity   Int       @default(0) @map("billed_quantity")
+  billedQuantity   Int               @default(0) @map("billed_quantity")
 
-  sortOrder        Int               @default(0) @map("sort_order")
+  sortOrder         Int                    @default(0) @map("sort_order")
   /// Stamped when the order was accepted, on everything it held at that
   /// moment. Waiters may not change or remove a stamped item — it is what the
   /// guest asked for. NULL = added after acceptance, still editable.
-  lockedAt         DateTime?         @map("locked_at") @db.Timestamptz(6)
+  lockedAt          DateTime?              @map("locked_at") @db.Timestamptz(6)
   /// When this item was put on a kitchen ticket. NULL = not printed yet, which
   /// is what the auto-printer picks up — so a follow-up order prints only the
   /// dishes the kitchen has not seen.
-  printedAt        DateTime?         @map("printed_at") @db.Timestamptz(6)
+  printedAt         DateTime?              @map("printed_at") @db.Timestamptz(6)
   /// A guest refused this line and a waiter asked for it to come off. The
   /// kitchen is told at this point — stopping the cook is an operations
   /// question, not a money one — but the bill does not move until a cashier
   /// settles it below.
-  cancelRequestedAt DateTime?        @map("cancel_requested_at") @db.Timestamptz(6)
-  cancelRequestedBy String?          @map("cancel_requested_by") @db.Uuid
+  cancelRequestedAt DateTime?              @map("cancel_requested_at") @db.Timestamptz(6)
+  cancelRequestedBy String?                @map("cancel_requested_by") @db.Uuid
   /// Set when a cashier settled the refusal. Until then the line is still
   /// live and still billed.
-  cancelledAt      DateTime?         @map("cancelled_at") @db.Timestamptz(6)
-  cancelledBy      String?           @map("cancelled_by") @db.Uuid
-  cancelReason     OrderItemCancelReason? @map("cancel_reason")
-  cancelNote       String?           @map("cancel_note") @db.VarChar(250)
+  cancelledAt       DateTime?              @map("cancelled_at") @db.Timestamptz(6)
+  cancelledBy       String?                @map("cancelled_by") @db.Uuid
+  cancelReason      OrderItemCancelReason? @map("cancel_reason")
+  cancelNote        String?                @map("cancel_note") @db.VarChar(250)
   /// The cashier's call: does the guest still pay for a dish that was made
   /// and refused. A cancelled line only leaves the total when this is false.
-  chargeGuest      Boolean           @default(false) @map("charge_guest")
-  createdAt        DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  chargeGuest       Boolean                @default(false) @map("charge_guest")
+  createdAt         DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  dish           Dish?                @relation(fields: [dishId], references: [id], onDelete: SetNull)
-  combo          Combo?               @relation(fields: [comboId], references: [id], onDelete: SetNull)
-  kitchenStation KitchenStation?      @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
-  image          Image?               @relation(fields: [imageIdSnapshot], references: [id], onDelete: SetNull)
-  extras         OrderItemExtra[]
-  comboSlots     OrderItemComboSlot[]
+  order             Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  dish              Dish?                @relation(fields: [dishId], references: [id], onDelete: SetNull)
+  combo             Combo?               @relation(fields: [comboId], references: [id], onDelete: SetNull)
+  kitchenStation    KitchenStation?      @relation(fields: [kitchenStationId], references: [id], onDelete: SetNull)
+  image             Image?               @relation(fields: [imageIdSnapshot], references: [id], onDelete: SetNull)
+  extras            OrderItemExtra[]
+  comboSlots        OrderItemComboSlot[]
+  variantName       String?              @map("variant_name") @db.VarChar(120)
+  variantPriceDelta Decimal?             @map("variant_price_delta") @db.Decimal(10, 2)
+
   /// Serves the "what is still live on this order" read, which filters
   /// cancelled lines out on every kitchen and bill query.
   @@index([orderId, cancelledAt])
-
   @@map("order_items")
 }
 
@@ -925,6 +988,7 @@ model OrderPayment {
   originalPayment OrderPayment?  @relation("PaymentRefund", fields: [refundOf], references: [id], onDelete: SetNull)
   refunds         OrderPayment[] @relation("PaymentRefund")
   createdByUser   User           @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  giftCard        GiftCard?      @relation(fields: [giftCardId], references: [id])
 
   @@map("order_payments")
 }
@@ -1032,15 +1096,15 @@ model OrderPromotion {
 /// the same tx as the write by the `sync_capture()` trigger. Drained by the
 /// SyncModule and pushed to the peer; `synced_at` marks a row as shipped.
 model SyncOutbox {
-  id          BigInt    @id @default(autoincrement())
-  tableName   String    @map("table_name")
-  rowPk       String    @map("row_pk") // canonical jsonb text of the PK, e.g. {"id": "…"}
-  op          String    // INSERT | UPDATE | DELETE
-  payload     Json?     @db.JsonB // full row after write; null for DELETE
-  rowVersion  Int       @map("row_version")
-  origin      String    // 'local' (this node) | 'remote'
-  occurredAt  DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
-  syncedAt    DateTime? @map("synced_at") @db.Timestamptz(6)
+  id         BigInt    @id @default(autoincrement())
+  tableName  String    @map("table_name")
+  rowPk      String    @map("row_pk") // canonical jsonb text of the PK, e.g. {"id": "…"}
+  op         String // INSERT | UPDATE | DELETE
+  payload    Json?     @db.JsonB // full row after write; null for DELETE
+  rowVersion Int       @map("row_version")
+  origin     String // 'local' (this node) | 'remote'
+  occurredAt DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  syncedAt   DateTime? @map("synced_at") @db.Timestamptz(6)
 
   @@index([syncedAt, id])
   @@index([origin, id])
@@ -1063,15 +1127,15 @@ model SyncRowState {
 
 /// Audit of every LWW collision — the losing version is never dropped silently.
 model SyncConflict {
-  id               BigInt   @id @default(autoincrement())
-  tableName        String   @map("table_name")
-  rowPk            String   @map("row_pk")
-  losingOrigin     String   @map("losing_origin")
-  losingOp         String   @map("losing_op")
-  losingPayload    Json?    @map("losing_payload") @db.JsonB
+  id               BigInt    @id @default(autoincrement())
+  tableName        String    @map("table_name")
+  rowPk            String    @map("row_pk")
+  losingOrigin     String    @map("losing_origin")
+  losingOp         String    @map("losing_op")
+  losingPayload    Json?     @map("losing_payload") @db.JsonB
   losingUpdatedAt  DateTime? @map("losing_updated_at") @db.Timestamptz(6)
   winningUpdatedAt DateTime? @map("winning_updated_at") @db.Timestamptz(6)
-  detectedAt       DateTime @default(now()) @map("detected_at") @db.Timestamptz(6)
+  detectedAt       DateTime  @default(now()) @map("detected_at") @db.Timestamptz(6)
   note             String?
 
   @@index([tableName, rowPk])
@@ -1081,16 +1145,429 @@ model SyncConflict {
 /// Singleton row holding the sync client's cursors + live connection status,
 /// so the UI can "show local backend syncs with remote".
 model SyncState {
-  id                String    @id @default("singleton")
-  lastPulledCursor  BigInt    @default(0) @map("last_pulled_cursor")
-  lastPushedId      BigInt    @default(0) @map("last_pushed_id")
-  online            Boolean   @default(false)
-  lastOnlineAt      DateTime? @map("last_online_at") @db.Timestamptz(6)
-  lastPushAt        DateTime? @map("last_push_at") @db.Timestamptz(6)
-  lastPullAt        DateTime? @map("last_pull_at") @db.Timestamptz(6)
-  pendingOutbox     Int       @default(0) @map("pending_outbox")
-  lastError         String?   @map("last_error")
-  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id               String    @id @default("singleton")
+  lastPulledCursor BigInt    @default(0) @map("last_pulled_cursor")
+  lastPushedId     BigInt    @default(0) @map("last_pushed_id")
+  online           Boolean   @default(false)
+  lastOnlineAt     DateTime? @map("last_online_at") @db.Timestamptz(6)
+  lastPushAt       DateTime? @map("last_push_at") @db.Timestamptz(6)
+  lastPullAt       DateTime? @map("last_pull_at") @db.Timestamptz(6)
+  pendingOutbox    Int       @default(0) @map("pending_outbox")
+  lastError        String?   @map("last_error")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@map("sync_state")
+}
+
+// ===== UNIFY: models added to match the unified schema =====
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  SEATED
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum PromotionAppliesTo {
+  ORDER
+  DISH
+  CATEGORY
+  COMBO
+}
+
+enum PromotionTargetType {
+  DISH
+  CATEGORY
+  COMBO
+}
+
+enum GiftCardTxnType {
+  REDEEM
+  TOP_UP
+  REFUND
+  ISSUE
+}
+
+enum VehicleType {
+  BIKE
+  CAR
+  ON_FOOT
+}
+
+enum DeliveryStatus {
+  ASSIGNED
+  PICKED_UP
+  DELIVERED
+  FAILED
+}
+
+enum AnalyticsType {
+  VIEW
+  SCAN
+  ITEM_VIEW
+  ORDER
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  EXPIRED
+  SUSPENDED
+  CANCELLED
+}
+
+model DishSize {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId String  @map("branch_id") @db.Uuid
+  dishId   String  @map("dish_id") @db.Uuid
+  nameEn   String? @map("name_en") @db.VarChar(50)
+  nameRu   String? @map("name_ru") @db.VarChar(50)
+  nameTm   String? @map("name_tm") @db.VarChar(50)
+  price    Decimal @db.Decimal(10, 2)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dish   Dish   @relation(fields: [dishId], references: [id], onDelete: Cascade)
+
+  @@map("dish_sizes")
+}
+
+model Ingredient {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId String  @map("branch_id") @db.Uuid
+  nameEn   String  @map("name_en") @db.VarChar(50)
+  nameRu   String? @map("name_ru") @db.VarChar(50)
+  nameTm   String? @map("name_tm") @db.VarChar(50)
+  unit     String? @db.VarChar(50)
+
+  branch          Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dishIngredients DishIngredient[]
+
+  @@map("ingredients")
+}
+
+model DishIngredient {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String  @map("branch_id") @db.Uuid
+  dishId       String  @map("dish_id") @db.Uuid
+  ingredientId String? @map("ingredient_id") @db.Uuid
+  nameEn       String? @map("name_en") @db.VarChar(50)
+  nameRu       String? @map("name_ru") @db.VarChar(50)
+  nameTm       String? @map("name_tm") @db.VarChar(50)
+  value        String? @db.VarChar(50)
+
+  branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dish       Dish        @relation(fields: [dishId], references: [id], onDelete: Cascade)
+  ingredient Ingredient? @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+
+  @@map("dish_ingredients")
+}
+
+model Service {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId String  @map("branch_id") @db.Uuid
+  nameEn   String  @map("name_en") @db.VarChar(255)
+  nameRu   String? @map("name_ru") @db.VarChar(255)
+  nameTm   String? @map("name_tm") @db.VarChar(255)
+  cost     Decimal @db.Decimal(10, 2)
+  unit     String  @db.VarChar(255)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@map("services")
+}
+
+model Customer {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String    @map("branch_id") @db.Uuid
+  fullName    String    @map("full_name") @db.VarChar(50)
+  phone       String?   @db.VarChar(20)
+  email       String?   @db.VarChar(50)
+  birthday    DateTime? @db.Date
+  totalSpent  Decimal   @default(0) @map("total_spent") @db.Decimal(10, 2)
+  visitsCount Int       @default(0) @map("visits_count")
+  notes       String?   @db.Text
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  reservations Reservation[]
+  giftCards    GiftCard[]
+
+  @@unique([branchId, phone])
+  @@map("customers")
+}
+
+model Reservation {
+  id                    String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId              String            @map("branch_id") @db.Uuid
+  tableId               String?           @map("table_id") @db.Uuid
+  customerId            String?           @map("customer_id") @db.Uuid
+  orderId               String?           @unique @map("order_id") @db.Uuid
+  customerNameSnapshot  String            @map("customer_name_snapshot") @db.VarChar(50)
+  customerPhoneSnapshot String            @map("customer_phone_snapshot") @db.VarChar(20)
+  guestsCount           Int               @default(2) @map("guests_count")
+  reservedFor           DateTime          @map("reserved_for") @db.Timestamptz(6)
+  durationMinutes       Int               @default(90) @map("duration_minutes")
+  status                ReservationStatus @default(PENDING)
+  notes                 String?           @db.Text
+  createdBy             String            @map("created_by") @db.Uuid
+  createdAt             DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  table         DiningTable? @relation(fields: [tableId], references: [id], onDelete: SetNull)
+  customer      Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  order         Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  createdByUser User         @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+
+  @@map("reservations")
+}
+
+model GiftCard {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String    @map("branch_id") @db.Uuid
+  code           String    @unique @db.VarChar(50)
+  initialBalance Decimal   @map("initial_balance") @db.Decimal(10, 2)
+  currentBalance Decimal   @map("current_balance") @db.Decimal(10, 2)
+  issuedTo       String?   @map("issued_to") @db.VarChar(50)
+  customerId     String?   @map("customer_id") @db.Uuid
+  issuedBy       String    @map("issued_by") @db.Uuid
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(6)
+  isActive       Boolean   @default(true) @map("is_active")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch       Branch                @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  customer     Customer?             @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  issuedByUser User                  @relation(fields: [issuedBy], references: [id], onDelete: Restrict)
+  payments     OrderPayment[]
+  transactions GiftCardTransaction[]
+
+  @@map("gift_cards")
+}
+
+model GiftCardTransaction {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  giftCardId    String          @map("gift_card_id") @db.Uuid
+  orderId       String?         @map("order_id") @db.Uuid
+  type          GiftCardTxnType
+  amount        Decimal         @db.Decimal(10, 2)
+  balanceBefore Decimal         @map("balance_before") @db.Decimal(10, 2)
+  balanceAfter  Decimal         @map("balance_after") @db.Decimal(10, 2)
+  createdBy     String          @map("created_by") @db.Uuid
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  giftCard      GiftCard @relation(fields: [giftCardId], references: [id], onDelete: Cascade)
+  order         Order?   @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  createdByUser User     @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+
+  @@map("gift_card_transactions")
+}
+
+model Courier {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String      @unique @map("user_id") @db.Uuid
+  branchId    String      @map("branch_id") @db.Uuid
+  vehicleType VehicleType @map("vehicle_type")
+  isActive    Boolean     @default(true) @map("is_active")
+  isAvailable Boolean     @default(false) @map("is_available")
+  isOnline    Boolean     @default(false) @map("is_online")
+  lat         Float?
+  lng         Float?
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch     Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  deliveries Delivery[]
+
+  @@map("couriers")
+}
+
+model Delivery {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId     String         @unique @map("order_id") @db.Uuid
+  courierId   String?        @map("courier_id") @db.Uuid
+  status      DeliveryStatus @default(ASSIGNED)
+  assignedAt  DateTime       @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  pickedUpAt  DateTime?      @map("picked_up_at") @db.Timestamptz(6)
+  deliveredAt DateTime?      @map("delivered_at") @db.Timestamptz(6)
+  failedAt    DateTime?      @map("failed_at") @db.Timestamptz(6)
+  failReason  String?        @map("fail_reason") @db.VarChar(250)
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  courier Courier? @relation(fields: [courierId], references: [id], onDelete: SetNull)
+
+  @@map("deliveries")
+}
+
+model AuditLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String   @map("branch_id") @db.Uuid
+  actorId    String   @map("actor_id") @db.Uuid
+  action     String   @db.VarChar(250)
+  entityType String   @map("entity_type") @db.VarChar(250)
+  entityId   String   @map("entity_id") @db.Uuid
+  oldValue   Json?    @map("old_value") @db.JsonB
+  newValue   Json?    @map("new_value") @db.JsonB
+  ipAddress  String?  @map("ip_address") @db.VarChar(50)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  actor  User   @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@map("audit_logs")
+}
+
+model Notification {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  type      String   @db.VarChar(50)
+  title     String   @db.VarChar(250)
+  body      String?  @db.VarChar(250)
+  data      Json?    @db.JsonB
+  isRead    Boolean  @default(false) @map("is_read")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notifications")
+}
+
+model DishVariant {
+  id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dishId     String  @map("dish_id") @db.Uuid
+  name       String  @db.VarChar(120)
+  priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+  sortOrder  Int     @default(0) @map("sort_order")
+
+  dish Dish @relation(fields: [dishId], references: [id], onDelete: Cascade)
+
+  @@index([dishId])
+  @@map("dish_variants")
+}
+
+model QrCode {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  label     String   @default("Menu") @db.VarChar(120)
+  code      String   @unique @db.VarChar(60)
+  targetUrl String   @map("target_url") @db.VarChar(500)
+  scanCount Int      @default(0) @map("scan_count")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId])
+  @@map("qr_codes")
+}
+
+model AnalyticsEvent {
+  id        String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String        @map("branch_id") @db.Uuid
+  type      AnalyticsType
+  itemId    String?       @map("item_id") @db.Uuid
+  qrId      String?       @map("qr_id") @db.Uuid
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, type, createdAt])
+  @@map("analytics_events")
+}
+
+model Subscription {
+  id                      String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId                String             @map("branch_id") @db.Uuid
+  plan                    SubscriptionType   @default(TRIAL)
+  status                  SubscriptionStatus @default(ACTIVE)
+  startedAt               DateTime           @default(now()) @map("started_at") @db.Timestamptz(6)
+  expiresAt               DateTime           @map("expires_at") @db.Timestamptz(6)
+  price                   Decimal            @default(0) @db.Decimal(10, 2)
+  currency                String             @default("TMT") @db.VarChar(5)
+  note                    String?            @db.VarChar(250)
+  createdByPlatformUserId String?            @map("created_by_platform_user_id") @db.Uuid
+  createdAt               DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, status])
+  @@map("subscriptions")
+}
+
+model CustomerOtp {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phone      String    @db.VarChar(20)
+  codeHash   String    @map("code_hash") @db.VarChar(255)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime? @map("consumed_at") @db.Timestamptz(6)
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([phone])
+  @@map("customer_otps")
+}
+
+model AppCustomer {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phone       String   @unique @db.VarChar(20)
+  name        String?  @db.VarChar(120)
+  lastAddress String?  @map("last_address") @db.VarChar(500)
+  lastLat     Float?   @map("last_lat")
+  lastLng     Float?   @map("last_lng")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  orders    Order[]
+  reviews   OrderReview[]
+  favorites CustomerFavorite[]
+
+  @@map("app_customers")
+}
+
+model BranchHours {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId String  @map("branch_id") @db.Uuid
+  weekday  Int
+  opensAt  String  @map("opens_at") @db.VarChar(5)
+  closesAt String  @map("closes_at") @db.VarChar(5)
+  isClosed Boolean @default(false) @map("is_closed")
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, weekday])
+  @@map("branch_hours")
+}
+
+model OrderReview {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId       String   @unique @map("order_id") @db.Uuid
+  branchId      String   @map("branch_id") @db.Uuid
+  appCustomerId String   @map("app_customer_id") @db.Uuid
+  rating        Int
+  courierRating Int?     @map("courier_rating")
+  comment       String?  @db.VarChar(1000)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  branch      Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  appCustomer AppCustomer @relation(fields: [appCustomerId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, createdAt])
+  @@map("order_reviews")
+}
+
+model CustomerFavorite {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  appCustomerId String   @map("app_customer_id") @db.Uuid
+  branchId      String?  @map("branch_id") @db.Uuid
+  dishId        String?  @map("dish_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  appCustomer AppCustomer @relation(fields: [appCustomerId], references: [id], onDelete: Cascade)
+  branch      Branch?     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  dish        Dish?       @relation(fields: [dishId], references: [id], onDelete: Cascade)
+
+  @@unique([appCustomerId, branchId])
+  @@unique([appCustomerId, dishId])
+  @@index([appCustomerId])
+  @@map("customer_favorites")
 }
