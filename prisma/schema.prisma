@@ -732,7 +732,7 @@ model Order {
   id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   tenantId        String        @map("tenant_id") @db.Uuid
   branchId        String        @map("branch_id") @db.Uuid
-  shiftId         String        @map("shift_id") @db.Uuid
+  shiftId         String?       @map("shift_id") @db.Uuid
   tableId         String?       @map("table_id") @db.Uuid
   orderNumber     Int           @map("order_number")
   orderType       OrderType     @map("order_type")
@@ -742,7 +742,7 @@ model Order {
   customerPhone   String?       @map("customer_phone") @db.VarChar(20)
   /// Where a DELIVERY order is going. Required for DELIVERY, null otherwise —
   /// a courier needs somewhere to take it.
-  deliveryAddress String?       @map("delivery_address") @db.VarChar(255)
+  deliveryAddress String?       @map("delivery_address") @db.VarChar(250)
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
   deliveryFee     Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
@@ -804,7 +804,7 @@ model Order {
 
   tenant               Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   branch               Branch                @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  shift                Shift                 @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  shift                Shift?                @relation(fields: [shiftId], references: [id], onDelete: Restrict)
   table                DiningTable?          @relation(fields: [tableId], references: [id], onDelete: SetNull)
   createdByUser        User?                 @relation("OrderCreatedBy", fields: [createdBy], references: [id], onDelete: SetNull)
   servedByUser         User?                 @relation("OrderServedBy", fields: [servedBy], references: [id], onDelete: SetNull)
@@ -1008,7 +1008,7 @@ model Promotion {
   type              PromotionType
   scope             PromotionScope @default(ITEMS)
   /// PERCENT_OFF only — e.g. 20.00 = -20%.
-  percent           Decimal?       @db.Decimal(5, 2)
+  percent           Decimal?       @db.Decimal(10, 2)
   /// FIXED_OFF (money off) or FIXED_PRICE (the new per-item price).
   amount            Decimal?       @db.Decimal(10, 2)
   /// Cap for PERCENT_OFF: "-20% but no more than X".
@@ -1051,7 +1051,7 @@ model PromotionTarget {
   /// BUY: how many are required. GET: how many are rewarded. Ignored for APPLIES.
   quantity        Int                 @default(1)
   /// GET only — 100 = free, 50 = half price.
-  discountPercent Decimal?            @map("discount_percent") @db.Decimal(5, 2)
+  discountPercent Decimal?            @map("discount_percent") @db.Decimal(10, 2)
 
   promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
   dish      Dish?     @relation(fields: [dishId], references: [id], onDelete: Cascade)
