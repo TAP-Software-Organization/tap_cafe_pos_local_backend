@@ -1737,11 +1737,16 @@ export class OrdersService {
   }
 
   private async findActiveOrderForTable(tableId: string) {
-    return this.prisma.order.findFirst({
+    const order = await this.prisma.order.findFirst({
       where: { tableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
       include: ORDER_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
+    // The derived per-line fields, same as every other order response. Without
+    // them the waiter app read every line as PENDING and could not tell a
+    // refused dish from a waiting one — this was the only endpoint returning
+    // the raw row.
+    return order && withItemStatus(order);
   }
 
   private async findOwned(id: string, branchId: string) {
