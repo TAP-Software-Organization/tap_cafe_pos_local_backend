@@ -135,4 +135,53 @@ describe('delivery orders', () => {
       deliveryFee: -5,
     }).expect(400);
   });
+
+  describe('finding one', () => {
+    /// An order with no table cannot be reached by the console's table grid,
+    /// which is how every other order is opened. Filtering by type is the way
+    /// in, and there was no such filter.
+    beforeEach(async () => {
+      await create({
+        orderType: 'DELIVERY',
+        deliveryAddress: 'Ashgabat, Garassyzlyk 145',
+      }).expect(201);
+      await create({ orderType: 'TAKEAWAY' }).expect(201);
+      await create({ orderType: 'DINE_IN', tableId: world.assignedTableId }).expect(201);
+    });
+
+    const list = (query: string) =>
+      request(server())
+        .get(`/orders?limit=50${query}`)
+        .set('Authorization', `Bearer ${token}`);
+
+    it('returns only the type asked for', async () => {
+      const res = await list('&orderType=DELIVERY').expect(200);
+
+      expect(res.body.items).toHaveLength(1);
+      expect(res.body.items[0].orderType).toBe('DELIVERY');
+      expect(res.body.items[0].deliveryAddress).toContain('Garassyzlyk');
+    });
+
+    it('tells takeaway apart from delivery', async () => {
+      const res = await list('&orderType=TAKEAWAY').expect(200);
+
+      expect(res.body.items).toHaveLength(1);
+      expect(res.body.items[0].tableId).toBeNull();
+    });
+
+    it('still returns everything when no type is asked for', async () => {
+      const res = await list('').expect(200);
+      expect(res.body.items.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('narrows by status alongside the type', async () => {
+      const res = await list('&orderType=DELIVERY&status=OPEN').expect(200);
+      expect(res.body.items.every((o: { orderType: string }) => o.orderType === 'DELIVERY'))
+        .toBe(true);
+    });
+
+    it('refuses a type that is not one of the three', async () => {
+      await list('&orderType=WALK_IN').expect(400);
+    });
+  });
 });

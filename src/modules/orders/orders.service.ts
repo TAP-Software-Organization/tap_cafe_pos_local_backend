@@ -171,6 +171,7 @@ export class OrdersService {
       ...waiterScope,
       ...(query.status ? { orderStatus: query.status } : {}),
       ...(query.tableId ? { tableId: query.tableId } : {}),
+      ...(query.orderType ? { orderType: query.orderType } : {}),
       ...(Object.keys(createdAt).length > 0 ? { createdAt } : {}),
       ...(search
         ? {
