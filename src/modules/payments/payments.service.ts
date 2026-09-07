@@ -51,6 +51,18 @@ export class PaymentsService {
       changeAmount = round2(money(dto.givenAmount).sub(dto.amount));
     }
 
+    // A POS order carries its own shift; a customer/online order does not, but a
+    // till payment is always taken during an open shift, so attribute it there.
+    const paymentShiftId =
+      order.shiftId ??
+      (
+        await this.prisma.shift.findFirst({
+          where: { branchId: ctx.branchId, status: 'OPEN' },
+          select: { id: true },
+        })
+      )?.id;
+    if (!paymentShiftId) httpFail(400, 'No open shift to record this payment against');
+
     let settled: { closedNow: boolean; tableId: string | null } | undefined;
     await this.prisma.$transaction(
       async (tx) => {
@@ -58,7 +70,7 @@ export class PaymentsService {
           data: {
             orderId,
             branchId: ctx.branchId,
-            shiftId: order.shiftId,
+            shiftId: paymentShiftId,
             type: dto.type,
             amount: dto.amount,
             givenAmount: dto.givenAmount,

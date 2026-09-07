@@ -178,9 +178,17 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const entries = res.entries.map(fromWire);
     const applied = await this.engine.apply(entries);
     // On a partial failure, only advance as far as actually landed, so the
-    // rest is re-delivered rather than skipped.
+    // rest is re-delivered rather than skipped. But never *rewind*: a batch
+    // that fails on its very first entry reports throughId 0 (nothing landed),
+    // and moving the cursor to 0 would rewind to the start of history and
+    // re-pull everything — hours of already-applied rows. Hold position and
+    // retry the same page instead.
+    const stalled = applied.error && applied.throughId === 0n;
     const next = applied.error ? applied.throughId : BigInt(res.nextCursor);
-    await this.engine.patchState({ lastPulledCursor: next, lastPullAt: new Date() });
+    await this.engine.patchState({
+      lastPullAt: new Date(),
+      ...(stalled ? {} : { lastPulledCursor: next }),
+    });
     if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
   }
 
