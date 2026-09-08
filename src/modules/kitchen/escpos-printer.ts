@@ -78,6 +78,7 @@ const WORDS = {
   changed: { en: '** CHANGED **', ru: '** ИЗМЕНЕНО **', tm: '** ÜÝTGEDI **' },
   nowMake: { en: 'NOW MAKE:', ru: 'ТЕПЕРЬ ГОТОВИТЬ:', tm: 'INDI TAÝÝARLAŇ:' },
   was: { en: 'was', ru: 'было', tm: 'öňki' },
+  note: { en: 'Note', ru: 'Комментарий', tm: 'Bellik' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -289,6 +290,12 @@ const PAD = 2;
 /// wide amount, which is where a total with its currency fits.
 const SUMMARY_COLS = [COLS[0], COLS[1] + COLS[2] + COLS[3] + 2];
 
+/// The kitchen ticket is two columns: how many, and what. A cook reads down
+/// the quantity and across the name, so the name gets everything left over.
+const KITCHEN_COLS = [5, ROLL_WIDTH - 5 - 3];
+/// The two merged into one, for the order's note under the items.
+const KITCHEN_WIDE = [KITCHEN_COLS[0] + KITCHEN_COLS[1] + 1];
+
 type Align = 'left' | 'right';
 
 /// One cell: the text, padded inside its column and clipped if it still does
@@ -317,6 +324,14 @@ const tableDivider = () => frameRule(COLS, '├', '┼', '┤');
 const tableMergeRule = () =>
   '├' + '─'.repeat(COLS[0]) + '┼' + COLS.slice(1).map((w) => '─'.repeat(w)).join('┴') + '┤';
 const tableBottom = () => frameRule(SUMMARY_COLS, '└', '┴', '┘');
+
+const kitchenTop = () => frameRule(KITCHEN_COLS, '┌', '┬', '┐');
+const kitchenDivider = () => frameRule(KITCHEN_COLS, '├', '┼', '┤');
+/// Where the items end and the order's note begins: the two columns close
+/// into one.
+const kitchenMergeRule = () =>
+  '├' + '─'.repeat(KITCHEN_COLS[0]) + '┴' + '─'.repeat(KITCHEN_COLS[1]) + '┤';
+const kitchenBottom = () => frameRule(KITCHEN_WIDE, '└', '┴', '┘');
 const summaryRule = () => frameRule(SUMMARY_COLS, '├', '┼', '┤');
 
 const centered = (text: string) => {
@@ -381,26 +396,66 @@ export interface KitchenLine {
   context?: string | null;
 }
 
+/// One item as rows of the kitchen table: how many on the left, what on the
+/// right, its context, options and note indented underneath.
+///
+/// Printed at normal size rather than double. Double height read well from a
+/// step back but pushed all but the shortest names onto a second line, and a
+/// name split across two lines is slower to read than a smaller one that is
+/// not.
 function kitchenLines(item: KitchenLine): string[] {
-  const lines: string[] = [];
-  const title = `${item.quantity}x ${sanitize(item.name)}`;
-  // Double height, normal width: tall enough to read off the rail without
-  // taking the whole roll, and it keeps the full column count so names wrap
-  // far less often.
-  for (const chunk of wrap(title, ROLL_WIDTH)) {
-    lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
-  }
-  if (item.context) {
-    for (const chunk of wrap(`(${sanitize(item.context)})`, ROLL_WIDTH - 3)) {
-      lines.push('   ' + chunk);
+  const nameWidth = KITCHEN_COLS[1] - PAD;
+  const rows: string[] = [];
+
+  const title = wrap(sanitize(item.name), nameWidth);
+  if (title.length === 0) title.push('');
+  title.forEach((chunk, index) => {
+    // Bold goes around the padded cell, never inside it: escape bytes have no
+    // width on paper but plenty in `padEnd`, and counting them pushes every
+    // vertical on the line out of true.
+    const name = cell(chunk, KITCHEN_COLS[1], 'left');
+    rows.push(
+      framed([
+        cell(index === 0 ? `${item.quantity}x` : '', KITCHEN_COLS[0], 'right'),
+        index === 0 ? BOLD_ON + name + BOLD_OFF : name,
+      ]),
+    );
+  });
+
+  const under = (text: string) => {
+    for (const chunk of wrap(sanitize(text), nameWidth - 2)) {
+      rows.push(
+        framed([
+          cell('', KITCHEN_COLS[0], 'left'),
+          cell('  ' + chunk, KITCHEN_COLS[1], 'left'),
+        ]),
+      );
     }
+  };
+
+  if (item.context != null) under(`(${item.context})`);
+  for (const detail of item.details) under(detail);
+  if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`);
+
+  return rows;
+}
+
+/// One dish as a loud standalone line, for the cancel and amend notices.
+///
+/// Those are not tables: each is a single instruction a cook has to catch
+/// from across the pass, so the dish keeps the double height that the order
+/// ticket gave up for the sake of fitting long names on one line.
+function calloutLines(item: KitchenLine): string[] {
+  const lines: string[] = [];
+  for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, ROLL_WIDTH)) {
+    lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   for (const detail of item.details) {
     for (const chunk of wrap(`- ${sanitize(detail)}`, ROLL_WIDTH - 3)) {
       lines.push('   ' + chunk);
     }
   }
-  if (item.note) {
+  if (item.note != null && item.note.trim().length > 0) {
     for (const chunk of wrap(`! ${sanitize(item.note)}`, ROLL_WIDTH - 3)) {
       lines.push(BOLD_ON + '   ' + chunk + BOLD_OFF);
     }
@@ -414,13 +469,42 @@ export function buildTicket(params: {
   lang: TicketLang;
   tableLabel?: string;
   items: KitchenLine[];
+  /// What the guest asked for about the order as a whole — not about any one
+  /// dish. It reached the bill and never the kitchen, which is the one place
+  /// that has to act on it.
+  orderNote?: string | null;
 }): string {
-  const lines = header(params.stationName, params.orderNumber, params.lang, params.tableLabel);
+  const lang = params.lang;
+  const lines = header(params.stationName, params.orderNumber, lang, params.tableLabel);
+
+  lines.push(LINE_SPACING_TIGHT + kitchenTop());
+  lines.push(
+    BOLD_ON +
+      framed([
+        cell(word('qty', lang), KITCHEN_COLS[0], 'right'),
+        cell(word('item', lang), KITCHEN_COLS[1], 'left'),
+      ]) +
+      BOLD_OFF,
+  );
+  lines.push(kitchenDivider());
+
   params.items.forEach((item, index) => {
-    if (index > 0) lines.push(rule());
+    if (index > 0) lines.push(kitchenDivider());
     lines.push(...kitchenLines(item));
   });
-  lines.push(...footer());
+
+  const note = params.orderNote?.trim();
+  if (note != null && note.length > 0) {
+    lines.push(kitchenMergeRule());
+    for (const chunk of wrap(`${word('note', lang)}: ${sanitize(note)}`, KITCHEN_WIDE[0] - PAD)) {
+      lines.push(BOLD_ON + framed([cell(chunk, KITCHEN_WIDE[0], 'left')]) + BOLD_OFF);
+    }
+    lines.push(kitchenBottom() + LINE_SPACING_DEFAULT);
+  } else {
+    lines.push(frameRule(KITCHEN_COLS, '└', '┴', '┘') + LINE_SPACING_DEFAULT);
+  }
+
+  lines.push(FEED_AND_CUT);
   return lines.join('\n');
 }
 
@@ -444,7 +528,7 @@ export function buildCancelTicket(params: {
     orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
     ALIGN_LEFT + rule('='),
-    ...kitchenLines({
+    ...calloutLines({
       name: params.itemName,
       quantity: params.quantity,
       note: params.note,
@@ -481,7 +565,7 @@ export function buildAmendTicket(params: {
     stamp(),
     ALIGN_LEFT + rule('='),
     word('nowMake', lang),
-    ...kitchenLines({
+    ...calloutLines({
       name: params.itemName,
       quantity: params.nowQuantity,
       note: params.note,

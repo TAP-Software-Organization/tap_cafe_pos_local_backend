@@ -52,6 +52,17 @@ export class FakePrinter {
     return decodeCp866(Buffer.concat(this.received));
   }
 
+  /// The same, with the bytes the printer acts on rather than prints taken
+  /// out — what a person reads off the paper. Assertions about layout belong
+  /// here: a bold or size escape sitting between two cells is invisible on
+  /// the roll but breaks a match on the raw string.
+  get printedText(): string {
+    return this.printed.replace(
+      /\x1b@|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g,
+      '',
+    );
+  }
+
   reset(): void {
     this.received.length = 0;
     this.status = [0x16, 0x12, 0x12, 0x12];

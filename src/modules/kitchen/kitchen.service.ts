@@ -374,7 +374,15 @@ export class KitchenService {
   }
 
 async printTicketsFor(
-    order: { id: string; orderNumber: number; tableId: string | null; branchId: string },
+    order: {
+      id: string;
+      orderNumber: number;
+      tableId: string | null;
+      branchId: string;
+      /// What the guest asked for about the order as a whole. It reached the
+      /// bill and never the kitchen, which is the one place that acts on it.
+      note?: string | null;
+    },
     items: TicketItem[],
   ): Promise<string[]> {
     if (items.length === 0) return [];
@@ -437,6 +445,7 @@ async printTicketsFor(
         orderNumber: order.orderNumber,
         lang,
         tableLabel: table?.name,
+        orderNote: order.note,
         items: stationJobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
       });
 

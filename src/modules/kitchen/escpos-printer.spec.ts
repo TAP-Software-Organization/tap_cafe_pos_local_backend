@@ -316,26 +316,62 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('sets every dish line double height so it reads off the rail', () => {
-    expect(ticket).toContain('\x1d!\x012x Lemonade');
+  it('is a ruled table, like the bill', () => {
+    const lines = visibleLines(ticket);
+    const heading = lines.find((l) => l.includes('Item'))!;
+    const row = lines.find((l) => l.includes('Lemonade'))!;
+
+    expect(lines.some((l) => l.startsWith('┌'))).toBe(true);
+    expect(lines.some((l) => l.startsWith('└'))).toBe(true);
+    expect(row).toHaveLength(ROLL_WIDTH);
+    // Quantity on the left, name on the right, verticals lining up.
+    const bars = (line: string) =>
+      [...line].map((c, i) => (c === '│' ? i : -1)).filter((i) => i >= 0);
+    expect(bars(row)).toEqual(bars(heading));
+    expect(bars(row)).toHaveLength(3);
+    expect(row.split('│')[1].trim()).toBe('2x');
+    expect(row.split('│')[2].trim()).toBe('Lemonade');
   });
 
-  it('does not bold a dish line that is already double size — it prints muddy', () => {
-    // The header stays bold: it is one short line and has to be found first.
-    // A whole order of double-size bold names is what turned the ticket into
-    // a slab.
-    for (const name of ['2x Lemonade', '1x Espresso']) {
-      expect(ticket).toContain('\x1d!\x01' + name);
-      expect(ticket).not.toContain('\x1d!\x01\x1bE1' + name);
+  it('prints dish names at normal size, so one does not take two lines', () => {
+    // Double height read well from a step back and pushed all but the shortest
+    // names onto a second line. A name split in two is slower to read than a
+    // smaller one that is not.
+    expect(ticket).not.toContain('\x1d!\x012x Lemonade');
+    for (const line of visibleLines(ticket).filter((l) => l.startsWith('│'))) {
+      expect(line).toHaveLength(ROLL_WIDTH);
     }
   });
 
   it('keeps options and notes under their dish', () => {
-    expect(ticket).toContain('   - no ice');
-    expect(ticket).toContain('   ! for the child');
+    const lines = visibleLines(ticket);
+    expect(lines.some((l) => l.includes('no ice'))).toBe(true);
+    expect(lines.some((l) => l.includes('! for the child'))).toBe(true);
+    // Indented in the name column, with the quantity cell left blank.
+    const note = lines.find((l) => l.includes('! for the child'))!;
+    expect(note.split('│')[1].trim()).toBe('');
   });
 
-  it('puts where a dish came from under it, in small', () => {
+  it('carries the order-wide note, which never used to reach the kitchen', () => {
+    const printed = buildTicket({
+      stationName: 'Bar',
+      orderNumber: 11,
+      lang: 'en',
+      orderNote: 'serve everything together',
+      items: [{ name: 'Lemonade', quantity: 1, details: [], note: null }],
+    });
+
+    const lines = visibleLines(printed);
+    expect(lines.some((l) => l.includes('serve everything together'))).toBe(true);
+    // In a row of its own spanning both columns, under the items.
+    expect(lines.some((l) => l.includes('┴'))).toBe(true);
+  });
+
+  it('leaves the note row out when there is no note', () => {
+    expect(visibleLines(ticket).some((l) => l.includes('Note:'))).toBe(false);
+  });
+
+  it('puts where a dish came from under it, in the name column', () => {
     const printed = buildTicket({
       stationName: 'Grill',
       orderNumber: 12,
@@ -351,15 +387,20 @@ describe('the kitchen ticket', () => {
       ],
     });
 
-    // The dish takes the double-height line; the combo is a plain indented
-    // one below it. A cook makes the cheeseburger, not the business lunch.
-    expect(printed).toContain('\x1d!\x011x Cheeseburger');
-    expect(printed).toContain('   (Business Lunch - Main)');
-    expect(printed).not.toContain('\x1d!\x01   (Business');
+    // A cook makes the cheeseburger, not the business lunch: the dish is the
+    // row, the combo an indented line under it.
+    const lines = visibleLines(printed);
+    const row = lines.find((l) => l.includes('Cheeseburger'))!;
+    expect(row.split('│')[1].trim()).toBe('1x');
+    expect(lines.some((l) => l.includes('(Business Lunch - Main)'))).toBe(true);
   });
 
   it('separates dishes so two do not read as one', () => {
-    expect(ticket).toContain('-'.repeat(ROLL_WIDTH));
+    // An item can run to several rows, so without a rule two of them read as
+    // one order line.
+    const lines = visibleLines(ticket);
+    const at = (text: string) => lines.findIndex((l) => l.includes(text));
+    expect(lines[at('Espresso') - 1]!.startsWith('├')).toBe(true);
   });
 
   it('opens on the station name with no blank paper above it', () => {
