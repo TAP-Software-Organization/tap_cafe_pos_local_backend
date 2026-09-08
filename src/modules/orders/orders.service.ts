@@ -50,6 +50,20 @@ const CANCELLABLE_STATUSES = [
   'OUT_FOR_DELIVERY',
 ];
 
+/// Orders that sit on no table, counted per kind: how many are on the go, and
+/// how many of those still want the cashier.
+///
+/// `pending` counts orders nobody has taken yet — an order still in PENDING,
+/// or one with a line no one has accepted. The second half is what an order
+/// arriving over sync looks like: it lands already OPEN, because on the
+/// server that took it the order is finished and paid, yet none of its lines
+/// has been accepted here. Counting by order status alone missed exactly the
+/// orders the card exists to announce.
+export interface TableLessCounts {
+  DELIVERY: { active: number; pending: number };
+  TAKEAWAY: { active: number; pending: number };
+}
+
 const ORDER_INCLUDE = {
   items: {
     include: {
@@ -1733,7 +1747,62 @@ export class OrdersService {
 
     const recipientIds = [...new Set([...assignedWaiterIds, ...deskStaffIds])];
     if (recipientIds.length === 0) return;
-    this.realtime.notifyUsers(recipientIds, { type, order: payload });
+    // The counts ride along. The console showed them by fetching a hundred
+    // orders of each table-less kind after every event, to end up with two
+    // numbers; one grouped count here costs a fraction of that and arrives
+    // with the news it belongs to.
+    this.realtime.notifyUsers(recipientIds, {
+      type,
+      order: payload,
+      counts: await this.tableLessCounts(order.branchId),
+    });
+  }
+
+  /// How much delivery and takeaway is on the go, and how much of it nobody
+  /// has taken yet.
+  ///
+  /// These two are counted rather than listed because they sit on no table:
+  /// the floor plan cannot show them, so a card carries the numbers instead,
+  /// and a card only needs numbers.
+  async tableLessCounts(branchId: string): Promise<TableLessCounts> {
+    const onTheGo: Prisma.OrderWhereInput = {
+      branchId,
+      orderType: { in: ['DELIVERY', 'TAKEAWAY'] },
+      orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
+    };
+
+    const [active, unclaimed] = await Promise.all([
+      this.prisma.order.groupBy({
+        by: ['orderType'],
+        where: onTheGo,
+        _count: { _all: true },
+      }),
+      this.prisma.order.groupBy({
+        by: ['orderType'],
+        where: {
+          ...onTheGo,
+          OR: [
+            { orderStatus: 'PENDING' },
+            { items: { some: { lockedAt: null, cancelledAt: null } } },
+          ],
+        },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const counts: TableLessCounts = {
+      DELIVERY: { active: 0, pending: 0 },
+      TAKEAWAY: { active: 0, pending: 0 },
+    };
+    for (const row of active) {
+      const bucket = counts[row.orderType as keyof TableLessCounts];
+      if (bucket) bucket.active = row._count._all;
+    }
+    for (const row of unclaimed) {
+      const bucket = counts[row.orderType as keyof TableLessCounts];
+      if (bucket) bucket.pending = row._count._all;
+    }
+    return counts;
   }
 
   private async findActiveOrderForTable(tableId: string) {

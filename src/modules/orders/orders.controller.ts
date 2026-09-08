@@ -66,6 +66,15 @@ export class OrdersController {
     return this.ordersService.earnings(ctx);
   }
 
+  @Get('counts')
+  @RequirePermission('orders.view')
+  @ApiOperation({
+    summary: 'How much delivery and takeaway is on the go, and how much is unclaimed',
+  })
+  counts(@CurrentContext() ctx: RequestContext) {
+    return this.ordersService.tableLessCounts(ctx.branchId);
+  }
+
   @Get('active')
   @RequirePermission('orders.view')
   @ApiOperation({
