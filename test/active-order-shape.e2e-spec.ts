@@ -103,4 +103,40 @@ describe('the active order a table hands back', () => {
     const res = await active().expect(200);
     expect(res.body.order).toBeNull();
   });
+
+  /// An order can be live and still be waiting for someone here to take it —
+  /// which is what every order arriving over sync looks like, and what made
+  /// "OPEN" read as "dealt with" on screens that showed the raw status.
+  it('says when an order is still waiting to be taken', async () => {
+    const orderId = await openOrder();
+    await fixture.prisma.orderItem.updateMany({
+      where: { orderId },
+      data: { lockedAt: null },
+    });
+
+    const res = await active().expect(200);
+
+    expect(res.body.order.orderStatus).toBe('OPEN');
+    expect(res.body.order.awaitingAcceptance).toBe(true);
+  });
+
+  it('says nothing is waiting once the lines have been taken', async () => {
+    await openOrder();
+
+    const res = await active().expect(200);
+
+    expect(res.body.order.awaitingAcceptance).toBe(false);
+  });
+
+  it('a line the cashier struck off does not keep an order waiting', async () => {
+    const orderId = await openOrder();
+    await fixture.prisma.orderItem.updateMany({
+      where: { orderId },
+      data: { lockedAt: null, cancelledAt: new Date() },
+    });
+
+    const res = await active().expect(200);
+
+    expect(res.body.order.awaitingAcceptance).toBe(false);
+  });
 });

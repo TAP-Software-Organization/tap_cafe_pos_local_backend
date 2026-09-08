@@ -82,14 +82,24 @@ const ORDER_INCLUDE = {
   table: { select: { id: true, name: true } },
 } satisfies Prisma.OrderInclude;
 
-/// Attaches the derived per-line status and whether the line is still billed.
+/// Attaches the derived per-line status, whether the line is still billed,
+/// and whether the order as a whole is still waiting to be taken.
 ///
-/// Both are computed from columns the client already receives, but working
-/// them out is a precedence question with a right answer — leaving it to three
-/// separate apps is how they come to disagree.
+/// All three are computed from columns the client already receives, but
+/// working them out is a precedence question with a right answer — leaving it
+/// to three separate apps is how they come to disagree.
 function withItemStatus<T extends { items: OrderItemRow[] }>(order: T): T {
   return {
     ...order,
+    // An order can be OPEN and still be waiting for someone here to take it.
+    // That is not a contradiction: the status says the order is live, and this
+    // says nobody on this floor has accepted its lines. An order arriving over
+    // sync is exactly that — on the server that took it the order is finished
+    // and paid, and here not one of its dishes has been agreed to. Screens
+    // showed the raw status and read "OPEN" as "dealt with".
+    awaitingAcceptance: order.items.some(
+      (item) => item.lockedAt === null && item.cancelledAt === null,
+    ),
     items: order.items.map((item) => ({
       ...item,
       status: orderItemStatus(item),
