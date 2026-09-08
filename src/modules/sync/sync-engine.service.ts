@@ -107,22 +107,55 @@ export class SyncEngineService {
    * errors so ordering (and thus FK integrity) is preserved and it is retried
    * next round. Returns how far it got so the caller can advance its cursor.
    */
+  /// Called after a batch lands, with the entries that actually changed
+  /// something here.
+  ///
+  /// A row applied from the peer is invisible to everything else in this
+  /// process: the capture trigger deliberately stays silent for it — writing
+  /// to the outbox would send the change straight back — so nothing downstream
+  /// ever hears that an order arrived. This is the one place that knows, and
+  /// it stays domain-neutral: it says which rows changed, and whoever cares
+  /// about orders decides what that means.
+  onApplied(handler: (entries: OutboxEntry[]) => void): void {
+    this.appliedHandlers.push(handler);
+  }
+
+  private readonly appliedHandlers: ((entries: OutboxEntry[]) => void)[] = [];
+
   async apply(entries: OutboxEntry[], peerNode = this.cfg.peerNode): Promise<ApplyResult> {
     let applied = 0;
     let conflicts = 0;
     let throughId = 0n;
+    const landed: OutboxEntry[] = [];
     for (const e of entries) {
       try {
         const res = await this.applyOne(e, peerNode);
-        if (res === 'applied') applied++;
-        else if (res === 'conflict') conflicts++;
+        if (res === 'applied') {
+          applied++;
+          landed.push(e);
+        } else if (res === 'conflict') conflicts++;
         throughId = e.id;
       } catch (err: any) {
         this.log.error(`apply failed at entry ${e.id} (${e.tableName}): ${err?.message}`);
+        this.announce(landed);
         return { applied, conflicts, throughId, error: err?.message ?? String(err) };
       }
     }
+    this.announce(landed);
     return { applied, conflicts, throughId };
+  }
+
+  /// Handlers must never fail a batch: replication is the job here, and
+  /// telling a screen about it is a courtesy on top.
+  private announce(landed: OutboxEntry[]): void {
+    if (landed.length === 0) return;
+    for (const handler of this.appliedHandlers) {
+      try {
+        handler(landed);
+      } catch (err: any) {
+        this.log.warn(`applied handler threw: ${err?.message ?? err}`);
+      }
+    }
   }
 
   private async applyOne(
