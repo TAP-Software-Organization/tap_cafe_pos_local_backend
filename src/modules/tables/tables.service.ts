@@ -10,6 +10,7 @@ import { UpdateTableDto } from './dto/update-table.dto';
 import { TableQueryDto } from './dto/table-query.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
 import { SetTableStatusDto, TableStatusValue } from './dto/set-table-status.dto';
+import { JoinTablesDto, SplitTablesDto } from './dto/join-tables.dto';
 import { ZERO } from '../../common/utils/money';
 import { Prisma } from '@prisma/client';
 
@@ -52,6 +53,14 @@ export function sortByName<T extends { id: string; name: string }>(rows: T[]): T
 /// Every order a table still owes something on. Counting only PENDING told
 /// the floor which tables needed a waiter but not which ones had a live bill,
 /// which is what a cashier picking a table needs to see.
+/// The tables sitting with this one. Names and seats, because that is what a
+/// card says: "Table 3 + 2" and how many people fit once they are pushed
+/// together.
+const JOINED_TABLES = {
+  select: { id: true, name: true, maxPeople: true },
+  orderBy: { name: 'asc' as const },
+} satisfies Prisma.DiningTable$childTablesArgs;
+
 const LIVE_ORDERS_FOR_TABLE = {
   where: { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
   select: { id: true, orderStatus: true, total: true },
@@ -104,6 +113,7 @@ export class TablesService {
         // once; toTableResponse drops `hall` from the payload again.
         hall: { select: { name: true } },
         waiterAssignments: true,
+        childTables: JOINED_TABLES,
         orders: LIVE_ORDERS_FOR_TABLE,
         tableCalls: {
           where: { status: 'PENDING' },
@@ -143,7 +153,7 @@ export class TablesService {
         parentTableId: dto.parentTableId,
         maxPeople: dto.maxPeople,
       },
-      include: { waiterAssignments: true },
+      include: { waiterAssignments: true, childTables: JOINED_TABLES },
     });
     return this.toTableResponse(table);
   }
@@ -156,7 +166,7 @@ export class TablesService {
     const table = await this.prisma.diningTable.update({
       where: { id },
       data: dto,
-      include: { waiterAssignments: true },
+      include: { waiterAssignments: true, childTables: JOINED_TABLES },
     });
     return this.toTableResponse(table);
   }
@@ -178,6 +188,7 @@ export class TablesService {
       data: { status: dto.status },
       include: {
         waiterAssignments: true,
+        childTables: JOINED_TABLES,
         orders: LIVE_ORDERS_FOR_TABLE,
         tableCalls: {
           where: { status: 'PENDING' },
@@ -199,14 +210,132 @@ export class TablesService {
     return this.toTableResponse(table);
   }
 
+  // ---------------------------------------------------------------------
+  // Joining tables
+  // ---------------------------------------------------------------------
+
+  /// Push tables together for one party — a banquet sat across four tables is
+  /// one bill, not four.
+  ///
+  /// The joined tables point at the head through `parentTableId`, which every
+  /// screen already understands: a floor plan draws the head and leaves the
+  /// rest out, and an order opened at any of them lands on the head's bill.
+  /// Nothing is copied and nothing is renamed, so taking the party apart puts
+  /// the room back exactly as it was.
+  async joinTables(ctx: RequestContext, headId: string, dto: JoinTablesDto) {
+    const head = await this.findOwnedTable(headId, ctx.branchId);
+    if (head.parentTableId) {
+      httpFail(400, `"${head.name}" is itself joined to another table`);
+    }
+
+    const ids = [...new Set(dto.tableIds)].filter((id) => id !== headId);
+    if (ids.length === 0) {
+      httpFail(400, 'Name at least one other table to join');
+    }
+
+    for (const id of ids) {
+      const table = await this.findOwnedTable(id, ctx.branchId);
+      if (table.parentTableId === headId) continue;
+      if (table.hallId !== head.hallId) {
+        httpFail(400, `"${table.name}" is in another hall`);
+      }
+      if (table.parentTableId) {
+        httpFail(400, `"${table.name}" is already joined to another table`);
+      }
+      const carries = await this.prisma.diningTable.count({
+        where: { parentTableId: id },
+      });
+      if (carries > 0) {
+        httpFail(400, `"${table.name}" already has tables joined to it`);
+      }
+      // Money is the reason this is refused rather than merged: a live bill
+      // belongs to the people sitting there, and moving it into someone
+      // else's banquet is a decision no button should make quietly.
+      const live = await this.prisma.order.count({
+        where: {
+          tableId: id,
+          orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] },
+        },
+      });
+      if (live > 0) {
+        httpFail(400, `"${table.name}" still has an open bill — settle it first`);
+      }
+    }
+
+    await this.prisma.diningTable.updateMany({
+      where: { id: { in: ids } },
+      // A joined table takes the head's state: the party is sitting at all of
+      // them, whatever the floor plan said a minute ago.
+      data: { parentTableId: headId, status: head.status },
+    });
+    for (const id of ids) this.realtime.notifyTableStatus(id, head.status);
+    this.realtime.notifyTableStatus(headId, head.status);
+
+    return this.tableWithJoined(headId);
+  }
+
+  /// Pull the party apart again — all of it, or the tables named.
+  ///
+  /// The tables that leave go back to FREE: whatever bill the party ran was
+  /// the head's, so there is nothing left owing at the ones that stood up.
+  async splitTables(ctx: RequestContext, headId: string, dto: SplitTablesDto) {
+    await this.findOwnedTable(headId, ctx.branchId);
+
+    const joined = await this.prisma.diningTable.findMany({
+      where: { parentTableId: headId },
+      select: { id: true },
+    });
+    const wanted = dto.tableIds?.length
+      ? joined.filter((t) => dto.tableIds!.includes(t.id))
+      : joined;
+    if (wanted.length === 0) {
+      httpFail(400, 'None of those tables are joined to this one');
+    }
+
+    await this.releaseJoined(wanted.map((t) => t.id));
+    return this.tableWithJoined(headId);
+  }
+
+  /// The head table, with the tables sitting with it.
+  private async tableWithJoined(headId: string) {
+    const table = await this.prisma.diningTable.findUniqueOrThrow({
+      where: { id: headId },
+      include: {
+        waiterAssignments: true,
+        childTables: JOINED_TABLES,
+        orders: LIVE_ORDERS_FOR_TABLE,
+      },
+    });
+    return this.toTableResponse(table);
+  }
+
+  /// Detach tables and set them free, announcing each one.
+  private async releaseJoined(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.prisma.diningTable.updateMany({
+      where: { id: { in: ids } },
+      data: { parentTableId: null, status: 'FREE' satisfies TableStatusValue },
+    });
+    for (const id of ids) this.realtime.notifyTableStatus(id, 'FREE');
+  }
+
   /// Called from order create — a live order means the table is in use.
   async markOccupied(tableId: string | null | undefined): Promise<void> {
     if (!tableId) return;
-    await this.prisma.diningTable.update({
-      where: { id: tableId },
+    // The tables joined to it are where the same party is sitting, so they
+    // fill up and empty together.
+    await this.prisma.diningTable.updateMany({
+      where: { OR: [{ id: tableId }, { parentTableId: tableId }] },
       data: { status: 'OCCUPIED' satisfies TableStatusValue },
     });
     this.realtime.notifyTableStatus(tableId, 'OCCUPIED');
+    const joined = await this.prisma.diningTable.findMany({
+      where: { parentTableId: tableId },
+      select: { id: true },
+    });
+    for (const table of joined) {
+      this.realtime.notifyTableStatus(table.id, 'OCCUPIED');
+    }
   }
 
   /// Called after cancel/close — update the table only when no live order remains.
@@ -227,6 +356,14 @@ export class TablesService {
         data: { status: status satisfies TableStatusValue },
       });
       this.realtime.notifyTableStatus(tableId, status);
+      // The banquet is paid for, so the party is over: the tables go back to
+      // being their own. Left joined, tomorrow's floor plan would open in
+      // last night's seating and nobody would remember why.
+      const joined = await this.prisma.diningTable.findMany({
+        where: { parentTableId: tableId },
+        select: { id: true },
+      });
+      await this.releaseJoined(joined.map((t) => t.id));
     }
   }
 
@@ -402,6 +539,7 @@ export class TablesService {
         where: { hall: { branchId: ctx.branchId, isActive: true } },
         include: {
           waiterAssignments: true,
+          childTables: JOINED_TABLES,
           orders: LIVE_ORDERS_FOR_TABLE,
           tableCalls: {
             where: { status: 'PENDING' },
@@ -455,11 +593,31 @@ export class TablesService {
       }[];
     } & Record<string, unknown>,
   ) {
-    const { waiterAssignments, orders, tableCalls, hall, ...rest } = table as any;
+    const {
+      waiterAssignments,
+      orders,
+      tableCalls,
+      hall,
+      childTables,
+      ...rest
+    } = table as any;
+    const joined = (childTables ?? []) as {
+      id: string;
+      name: string;
+      maxPeople: number;
+    }[];
     const live = (orders ?? []) as { orderStatus: string; total: unknown }[];
     return {
       ...rest,
       assignedWaiterIds: waiterAssignments.map((a: any) => a.waiterId),
+      // The party's other tables, and what the whole party seats. A client
+      // that knows nothing about joining still reads `maxPeople` and gets the
+      // head table's own seats, which is what it got before.
+      joinedTables: joined,
+      seats: joined.reduce(
+        (total, t) => total + t.maxPeople,
+        (rest.maxPeople as number) ?? 0,
+      ),
       // Unchanged meaning: how many orders are still waiting to be accepted.
       pendingOrdersCount: live.filter((o) => o.orderStatus === 'PENDING').length,
       openOrdersCount: live.length,

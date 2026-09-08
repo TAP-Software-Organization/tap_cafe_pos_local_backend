@@ -170,11 +170,17 @@ export class OrdersService {
 
     const waiterScope = await this.waiterScope(ctx);
 
+    // A table joined into a banquet runs no bill of its own — asking for its
+    // orders means asking for the party's.
+    const tableId = query.tableId
+      ? await this.seatedTableId(query.tableId)
+      : undefined;
+
     const where: Prisma.OrderWhereInput = {
       branchId: ctx.branchId,
       ...waiterScope,
       ...(query.status ? { orderStatus: query.status } : {}),
-      ...(query.tableId ? { tableId: query.tableId } : {}),
+      ...(tableId ? { tableId } : {}),
       ...(query.orderType ? { orderType: query.orderType } : {}),
       ...(Object.keys(createdAt).length > 0 ? { createdAt } : {}),
       ...(search
@@ -302,7 +308,9 @@ export class OrdersService {
         }
       }
 
-      where.tableId = query.tableId;
+      // A table joined into a banquet keeps no orders of its own; listing by
+      // it means listing the party's.
+      where.tableId = table!.parentTableId ?? query.tableId;
     } else if (await this.isWaiterRole(ctx.roleId)) {
       const assignments = await this.prisma.waiterTableAssignment.findMany({
         where: { waiterId: ctx.userId },
@@ -322,6 +330,16 @@ export class OrdersService {
     return this.findOwned(id, ctx.branchId);
   }
 
+  /// Where this table's bill actually lives: itself, or the head of the party
+  /// it has been pushed into.
+  private async seatedTableId(tableId: string): Promise<string> {
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      select: { parentTableId: true },
+    });
+    return table?.parentTableId ?? tableId;
+  }
+
   /// The table's single active order (PENDING/OPEN/in-service), or null — so
   /// the waiter can open a table and see its live order, whatever its status.
   async getActiveForTable(ctx: RequestContext, tableId: string) {
@@ -333,7 +351,9 @@ export class OrdersService {
     if (!table || table.hall.branchId !== ctx.branchId) {
       httpFail(400, 'tableId does not belong to this branch');
     }
-    return this.findActiveOrderForTable(tableId);
+    // Asking about a table joined into a banquet answers with the banquet's
+    // order — that is the bill the people sitting there are running.
+    return this.findActiveOrderForTable(table!.parentTableId ?? table!.id);
   }
 
   async createOrder(ctx: RequestContext, dto: CreateOrderDto) {
@@ -359,6 +379,11 @@ export class OrdersService {
       if (!table || table.hall.branchId !== ctx.branchId) {
         httpFail(400, 'tableId does not belong to this branch');
       }
+
+      // A table joined into a banquet has no bill of its own: the party is
+      // one party, so the order opens at the head table whichever of them
+      // was tapped.
+      dto = { ...dto, tableId: table!.parentTableId ?? table!.id };
 
       // A waiter serves their own section. The same rule already guarded
       // accepting and editing an order; opening one was the way around it.
@@ -1151,11 +1176,19 @@ export class OrdersService {
   // ---------------------------------------------------------------------
 
   async createPublicOrder(dto: PublicCreateOrderDto) {
-    const table = await this.prisma.diningTable.findUnique({
+    const tapped = await this.prisma.diningTable.findUnique({
       where: { id: dto.tableId },
       include: { hall: true },
     });
-    if (!table) throw new NotFoundException('Table not found');
+    if (!tapped) throw new NotFoundException('Table not found');
+    // The tablet on a table joined into a banquet orders onto the banquet's
+    // bill — the guest sitting there is at the same party.
+    const table = tapped.parentTableId
+      ? await this.prisma.diningTable.findUniqueOrThrow({
+          where: { id: tapped.parentTableId },
+          include: { hall: true },
+        })
+      : tapped;
     const branchId = table.hall.branchId;
     const branch = await this.prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
 

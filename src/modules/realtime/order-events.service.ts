@@ -57,10 +57,19 @@ export class OrderEventsService {
     type: OrderEventType,
     payload: unknown,
   ): Promise<void> {
+    // Everyone whose section the party is sitting in. A banquet spans several
+    // tables and the order hangs off the head one, so a waiter whose table was
+    // pushed into it would otherwise hear nothing about the guests in front of
+    // them.
     const assignedWaiterIds = order.tableId
       ? (
           await this.prisma.waiterTableAssignment.findMany({
-            where: { tableId: order.tableId },
+            where: {
+              OR: [
+                { tableId: order.tableId },
+                { table: { parentTableId: order.tableId } },
+              ],
+            },
             select: { waiterId: true },
           })
         ).map((a) => a.waiterId)

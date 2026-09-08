@@ -26,6 +26,7 @@ import { AssignWaiterDto } from './dto/assign-waiter.dto';
 import { AssignTablesDto } from './dto/assign-tables.dto';
 import { TableCallQueryDto } from './dto/table-call-query.dto';
 import { SetTableStatusDto } from './dto/set-table-status.dto';
+import { JoinTablesDto, SplitTablesDto } from './dto/join-tables.dto';
 
 @ApiTags('tables')
 @Controller('tables')
@@ -178,6 +179,32 @@ export class TablesController {
   @ApiOperation({ summary: 'List table calls, filterable by status and waiter' })
   listTableCalls(@CurrentContext() ctx: RequestContext, @Query() query: TableCallQueryDto) {
     return this.tablesService.listTableCalls(ctx, query);
+  }
+
+  // Joining tables
+
+  @Post('tables/:id/join')
+  @RequirePermission('tables.set_status')
+  @ApiOperation({
+    summary: 'Push tables together for one party — one bill across all of them',
+  })
+  joinTables(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: JoinTablesDto,
+  ) {
+    return this.tablesService.joinTables(ctx, id, dto);
+  }
+
+  @Post('tables/:id/split')
+  @RequirePermission('tables.set_status')
+  @ApiOperation({ summary: 'Take the party apart — all of it, or the tables named' })
+  splitTables(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SplitTablesDto,
+  ) {
+    return this.tablesService.splitTables(ctx, id, dto);
   }
 
   // Floor plan
