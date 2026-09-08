@@ -13,6 +13,7 @@ import { TablesModule } from './modules/tables/tables.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { ShiftsModule } from './modules/shifts/shifts.module';
 import { OrdersModule } from './modules/orders/orders.module';
+import { ReservationsModule } from './modules/reservations/reservations.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { PublicModule } from './modules/public/public.module';
@@ -32,6 +33,7 @@ import { SyncModule } from './modules/sync/sync.module';
     SettingsModule,
     ShiftsModule,
     OrdersModule,
+    ReservationsModule,
     KitchenModule,
     PaymentsModule,
     PublicModule,

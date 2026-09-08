@@ -100,6 +100,37 @@ export class OrderEventsService {
     });
   }
 
+  /// Tell the till about a booking.
+  ///
+  /// Same door as an order: the console listens on one socket and tells the
+  /// events apart by type, and a booking arriving from a guest at home has to
+  /// interrupt exactly as much as an order from one does.
+  async reservationChanged(
+    branchId: string,
+    type: 'RESERVATION_CREATED' | 'RESERVATION_UPDATED',
+    reservation: unknown,
+    counts: { today: number; pending: number },
+  ): Promise<void> {
+    const deskStaffIds = (
+      await this.prisma.userRole.findMany({
+        where: {
+          branchId,
+          isActive: true,
+          role: { isActive: true, name: { in: ['CASHIER', 'BRANCH_ADMIN'] } },
+          user: { isActive: true },
+        },
+        select: { userId: true },
+      })
+    ).map((r) => r.userId);
+    if (deskStaffIds.length === 0) return;
+
+    this.realtime.notifyUsers(deskStaffIds, {
+      type,
+      reservation,
+      reservationCounts: counts,
+    });
+  }
+
   /// Nudge every kitchen screen on the branch to re-read its queue.
   ///
   /// Deliberately just a nudge: which items belong to which station is a

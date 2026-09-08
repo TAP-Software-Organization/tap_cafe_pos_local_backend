@@ -1,0 +1,68 @@
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { SyncEngineService } from '../sync/sync-engine.service';
+import { OutboxEntry } from '../sync/sync.types';
+import { ReservationsService } from './reservations.service';
+
+/// Announces bookings that arrive by replication rather than through the API.
+///
+/// A guest booking a table from home reaches the remote server, and sync
+/// carries the row in with raw SQL — the only way to apply a row whose table
+/// is data rather than code. Nothing in this process hears about it, so
+/// without this the till would show the booking only to whoever thought to
+/// refresh. The same hole orders had, plugged the same way.
+@Injectable()
+export class SyncedReservationsService implements OnModuleInit {
+  private readonly log = new Logger(SyncedReservationsService.name);
+
+  constructor(
+    private readonly engine: SyncEngineService,
+    private readonly reservations: ReservationsService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  onModuleInit(): void {
+    this.engine.onApplied((entries) => void this.announce(entries));
+  }
+
+  private async announce(entries: OutboxEntry[]): Promise<void> {
+    const arrived = entries.filter((e) => e.tableName === 'reservations');
+    if (arrived.length === 0) return;
+
+    const seen = new Set<string>();
+    for (const entry of arrived) {
+      const id = this.idOf(entry);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+
+      try {
+        const booking = await this.prisma.reservation.findUnique({ where: { id } });
+        if (!booking) continue;
+        await this.reservations.announce(
+          booking,
+          // A booking turning up is worth an alert; the same booking changing
+          // on the remote only needs the card to catch up.
+          entry.op === 'INSERT' ? 'RESERVATION_CREATED' : 'RESERVATION_UPDATED',
+        );
+        this.log.log(
+          `Reservation for ${booking.customerNameSnapshot} arrived by sync — staff notified`,
+        );
+      } catch (err: any) {
+        // Never fail the batch: the booking is in the database either way, and
+        // a missed banner beats stalled replication.
+        this.log.warn(`could not announce synced reservation ${id}: ${err?.message ?? err}`);
+      }
+    }
+  }
+
+  /// The primary key travels as canonical json — `{"id": "…"}`.
+  private idOf(entry: OutboxEntry): string | null {
+    try {
+      const pk = JSON.parse(entry.rowPk) as Record<string, unknown>;
+      const id = pk['id'];
+      return typeof id === 'string' ? id : null;
+    } catch {
+      return null;
+    }
+  }
+}

@@ -1345,14 +1345,17 @@ model Reservation {
   durationMinutes       Int               @default(90) @map("duration_minutes")
   status                ReservationStatus @default(PENDING)
   notes                 String?           @db.Text
-  createdBy             String            @map("created_by") @db.Uuid
+  /// Who took the booking. Null when nobody here did: a guest booking from
+  /// home reaches the remote server, and the row arrives with no staff member
+  /// behind it — the same reason a tablet's order carries no creator.
+  createdBy             String?           @map("created_by") @db.Uuid
   createdAt             DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
 
   branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
   table         DiningTable? @relation(fields: [tableId], references: [id], onDelete: SetNull)
   customer      Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
   order         Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
-  createdByUser User         @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+  createdByUser User?        @relation(fields: [createdBy], references: [id], onDelete: Restrict)
 
   @@map("reservations")
 }
