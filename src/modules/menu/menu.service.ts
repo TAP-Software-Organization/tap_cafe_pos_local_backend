@@ -20,6 +20,11 @@ import { CreateComboDto } from './dto/create-combo.dto';
 import { UpdateComboDto } from './dto/update-combo.dto';
 import { UpsertComboSlotDto } from './dto/upsert-combo-slot.dto';
 
+/// The bucket dishes belonging to no category are shown in. Stable, so a
+/// client can tell it from a real category and from one another run to the
+/// next.
+export const UNCATEGORIZED_CATEGORY_ID = 'uncategorized';
+
 const DISH_RESPONSE_INCLUDE = {
   dishesExtras: true,
   dishCategories: true,
@@ -621,7 +626,11 @@ export class MenuService {
 
     if (uncategorized.length > 0) {
       categoriesWithContent.push({
-        id: null,
+        // Not a row in the table, but every client has to be able to address
+        // it — select it, key a scroll position on it, remember it was open.
+        // A null id is not a category, and it took the whole catalog down
+        // with it: one hard cast on the client and 282 dishes were gone.
+        id: UNCATEGORIZED_CATEGORY_ID,
         branchId: ctx.branchId,
         parentCategoryId: null,
         imageId: null,
