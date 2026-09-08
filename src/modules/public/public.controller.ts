@@ -1,4 +1,11 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Post,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
@@ -73,8 +80,38 @@ export class PublicController {
 
   /// Only the read endpoints above use this — order creation derives its
   /// branch from tableId instead, see class doc.
+  ///
+  /// `findFirst` with no order was fine while a database held one branch and
+  /// silently wrong once it held more: Postgres is free to return any row, so
+  /// the tablet could be served the catalog of a branch that has none while
+  /// the till, working from its token, saw a full menu. Name the branch
+  /// instead, and say so plainly when there is nothing to name.
   private async localBranchCtx(): Promise<RequestContext> {
-    const branch = await this.prisma.branch.findFirstOrThrow();
+    const configured = process.env.LOCAL_BRANCH_ID ?? process.env.SYNC_BRANCH_ID;
+
+    if (configured) {
+      const branch = await this.prisma.branch.findUnique({ where: { id: configured } });
+      if (!branch) {
+        throw new ServiceUnavailableException(
+          `LOCAL_BRANCH_ID ${configured} is not a branch in this database`,
+        );
+      }
+      return { userId: '', tenantId: branch.tenantId, branchId: branch.id, roleId: '' };
+    }
+
+    // Unset is the normal case for a single-branch till: there is only one
+    // answer, so take it. Two would be a guess, and a wrong guess here looks
+    // like an empty menu rather than an error.
+    const branches = await this.prisma.branch.findMany({ take: 2, orderBy: { id: 'asc' } });
+    if (branches.length === 0) {
+      throw new ServiceUnavailableException('This install has no branch yet');
+    }
+    if (branches.length > 1) {
+      throw new ServiceUnavailableException(
+        'This database holds several branches — set LOCAL_BRANCH_ID to the one this install serves',
+      );
+    }
+    const [branch] = branches;
     return { userId: '', tenantId: branch.tenantId, branchId: branch.id, roleId: '' };
   }
 }
