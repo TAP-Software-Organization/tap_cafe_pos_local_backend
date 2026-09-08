@@ -13,7 +13,11 @@ import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { buildReceipt, isTicketLang, named, sendTicket } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
-import { RealtimeGateway } from '../realtime/realtime.gateway';
+import {
+  OrderEventType,
+  OrderEventsService,
+  TableLessCounts,
+} from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
@@ -49,20 +53,6 @@ const CANCELLABLE_STATUSES = [
   'READY',
   'OUT_FOR_DELIVERY',
 ];
-
-/// Orders that sit on no table, counted per kind: how many are on the go, and
-/// how many of those still want the cashier.
-///
-/// `pending` counts orders nobody has taken yet — an order still in PENDING,
-/// or one with a line no one has accepted. The second half is what an order
-/// arriving over sync looks like: it lands already OPEN, because on the
-/// server that took it the order is finished and paid, yet none of its lines
-/// has been accepted here. Counting by order status alone missed exactly the
-/// orders the card exists to announce.
-export interface TableLessCounts {
-  DELIVERY: { active: number; pending: number };
-  TAKEAWAY: { active: number; pending: number };
-}
 
 const ORDER_INCLUDE = {
   items: {
@@ -154,7 +144,7 @@ export class OrdersService {
     private readonly prisma: PrismaService,
     private readonly kitchen: KitchenService,
     private readonly autoPrint: AutoPrintService,
-    private readonly realtime: RealtimeGateway,
+    private readonly events: OrderEventsService,
     private readonly tables: TablesService,
   ) {}
 
@@ -1701,108 +1691,20 @@ export class OrdersService {
   /// has to announce that — until it did, a waiter's floor plan kept showing a
   /// table as occupied until they pulled to refresh.
   ///
-  /// Only the public (tablet) path used to do this, so an order a waiter opened
-  /// in their own app never reached the cashier screen — it sat there looking
-  /// empty until somebody pulled to refresh. The admin re-fetches on any event
-  /// and only rings for NEW_ORDER_PENDING, which is why staff edits are sent as
-  /// ORDER_UPDATED: the cashier's list stays current without an alert for work
-  /// a waiter is already doing.
+  /// The work itself lives in OrderEventsService: the kitchen pushes through
+  /// the same door when a dish is accepted or comes up ready, and neither
+  /// module should have to reach into the other to do it.
   async notifyOrderChanged(
-    order: { branchId: string; tableId: string | null },
-    type:
-      | 'NEW_ORDER_PENDING'
-      | 'ORDER_UPDATED'
-      | 'GUEST_ITEMS_ADDED'
-      // Told apart from ORDER_UPDATED on purpose: status moving along is
-      // routine, but a dish being taken off or rewritten is something the
-      // waiter carrying it has to hear about.
-      | 'ORDER_ITEM_CANCELLED'
-      | 'ORDER_ITEM_CHANGED'
-      // The other direction: a waiter has asked for a dish to come off and
-      // the money decision is the cashier's. Nobody is coming to the till to
-      // say so, so the console has to raise it on its own.
-      | 'ORDER_ITEM_CANCEL_REQUESTED',
+    order: { id?: string; branchId: string; tableId: string | null },
+    type: OrderEventType,
     payload: unknown,
   ): Promise<void> {
-    const assignedWaiterIds = order.tableId
-      ? (
-          await this.prisma.waiterTableAssignment.findMany({
-            where: { tableId: order.tableId },
-            select: { waiterId: true },
-          })
-        ).map((a) => a.waiterId)
-      : [];
-
-    const deskStaffIds = (
-      await this.prisma.userRole.findMany({
-        where: {
-          branchId: order.branchId,
-          isActive: true,
-          role: { isActive: true, name: { in: ['CASHIER', 'BRANCH_ADMIN'] } },
-          user: { isActive: true },
-        },
-        select: { userId: true },
-      })
-    ).map((r) => r.userId);
-
-    const recipientIds = [...new Set([...assignedWaiterIds, ...deskStaffIds])];
-    if (recipientIds.length === 0) return;
-    // The counts ride along. The console showed them by fetching a hundred
-    // orders of each table-less kind after every event, to end up with two
-    // numbers; one grouped count here costs a fraction of that and arrives
-    // with the news it belongs to.
-    this.realtime.notifyUsers(recipientIds, {
-      type,
-      order: payload,
-      counts: await this.tableLessCounts(order.branchId),
-    });
+    await this.events.orderChanged(order, type, payload);
+    if (order.id) this.events.kitchenQueueChanged(order.branchId, order.id);
   }
 
-  /// How much delivery and takeaway is on the go, and how much of it nobody
-  /// has taken yet.
-  ///
-  /// These two are counted rather than listed because they sit on no table:
-  /// the floor plan cannot show them, so a card carries the numbers instead,
-  /// and a card only needs numbers.
-  async tableLessCounts(branchId: string): Promise<TableLessCounts> {
-    const onTheGo: Prisma.OrderWhereInput = {
-      branchId,
-      orderType: { in: ['DELIVERY', 'TAKEAWAY'] },
-      orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
-    };
-
-    const [active, unclaimed] = await Promise.all([
-      this.prisma.order.groupBy({
-        by: ['orderType'],
-        where: onTheGo,
-        _count: { _all: true },
-      }),
-      this.prisma.order.groupBy({
-        by: ['orderType'],
-        where: {
-          ...onTheGo,
-          OR: [
-            { orderStatus: 'PENDING' },
-            { items: { some: { lockedAt: null, cancelledAt: null } } },
-          ],
-        },
-        _count: { _all: true },
-      }),
-    ]);
-
-    const counts: TableLessCounts = {
-      DELIVERY: { active: 0, pending: 0 },
-      TAKEAWAY: { active: 0, pending: 0 },
-    };
-    for (const row of active) {
-      const bucket = counts[row.orderType as keyof TableLessCounts];
-      if (bucket) bucket.active = row._count._all;
-    }
-    for (const row of unclaimed) {
-      const bucket = counts[row.orderType as keyof TableLessCounts];
-      if (bucket) bucket.pending = row._count._all;
-    }
-    return counts;
+  tableLessCounts(branchId: string): Promise<TableLessCounts> {
+    return this.events.tableLessCounts(branchId);
   }
 
   private async findActiveOrderForTable(tableId: string) {

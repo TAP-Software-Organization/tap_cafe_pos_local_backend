@@ -6,10 +6,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { OrderEventsService } from '../realtime/order-events.service';
 import { RequestContext } from '../../common/types/request-context';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
+import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
+import { RejectItemDto } from './dto/reject-item.dto';
 import {
   KitchenLine,
   PrinterStatus,
@@ -79,7 +82,10 @@ interface StationJob {
 export class KitchenService {
   private readonly logger = new Logger(KitchenService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: OrderEventsService,
+  ) {}
 
   // ---------------------------------------------------------------------
   // Stations
@@ -189,6 +195,142 @@ export class KitchenService {
     });
   }
 
+  /// What one kitchen screen has to make right now.
+  ///
+  /// Not the same thing as [listKitchenOrders], which hands a whole order to
+  /// whoever asks: a station is shown its own work and nothing else, down to
+  /// the individual slots of a combo, because the grill has no use for the
+  /// drink that came with the burger.
+  ///
+  /// Routing is worked out here rather than read off the line, so a combo —
+  /// which has no station of its own — lands on the screens that make its
+  /// parts, exactly as it lands on the printers that print them.
+  async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
+    const orders = await this.prisma.order.findMany({
+      where: {
+        branchId: ctx.branchId,
+        orderStatus: { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
+      },
+      include: {
+        items: {
+          // Accepted, still on the order, still wanted. A line the guest added
+          // to an open order has no lockedAt until a waiter takes it, and the
+          // kitchen should not start on something nobody has agreed to yet.
+          where: {
+            lockedAt: { not: null },
+            cancelledAt: null,
+            kitchenStatus: { not: 'CANCELLED' },
+          },
+          include: {
+            extras: true,
+            comboSlots: { include: { options: { include: { extras: true } } } },
+          },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+        },
+        table: { select: { name: true } },
+      },
+      // Oldest first: a kitchen queue is a queue.
+      orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
+    });
+
+    const tickets: {
+      id: string;
+      orderNumber: number;
+      orderType: string;
+      orderStatus: string;
+      tableName: string | null;
+      note: string | null;
+      sentAt: Date | null;
+      createdAt: Date;
+      items: ReturnType<KitchenService['queueLine']>[];
+    }[] = [];
+    for (const order of orders) {
+      if (order.items.length === 0) continue;
+      const routed = await this.routeToStations(ctx.branchId, order.items);
+
+      const items: ReturnType<KitchenService['queueLine']>[] = [];
+      for (const item of order.items) {
+        const destinations = routed.get(item.id);
+        // Routes to no station at all — a bottle of water the kitchen never
+        // sees. It is on the bill, not on this screen.
+        if (!destinations) continue;
+        for (const [stationId, job] of destinations) {
+          if (query.stationId && stationId !== query.stationId) continue;
+          items.push(this.queueLine(item, stationId, job.slots));
+        }
+      }
+
+      if (items.length === 0) continue;
+      tickets.push({
+        id: order.id,
+        orderNumber: order.orderNumber,
+        orderType: order.orderType,
+        orderStatus: order.orderStatus,
+        tableName: order.table?.name ?? null,
+        note: order.note,
+        sentAt: order.sentAt,
+        createdAt: order.createdAt,
+        items,
+      });
+    }
+    return tickets;
+  }
+
+  /// One line of a station's queue: the order line narrowed to this station's
+  /// share of it. A combo split across two stations produces one of these per
+  /// station, both carrying the same line id — which is what the screen sends
+  /// back, because status belongs to the line, not to the half of it.
+  private queueLine(
+    item: {
+      id: string;
+      itemType: string;
+      nameSnapshot: string;
+      nameRuSnapshot: string | null;
+      nameTmSnapshot: string | null;
+      quantity: number;
+      note: string | null;
+      roundNumber: number;
+      kitchenStatus: string;
+      cancelRequestedAt: Date | null;
+      extras: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }[];
+    },
+    stationId: string,
+    slots: TicketComboSlot[],
+  ) {
+    const name = (n: {
+      nameSnapshot: string;
+      nameRuSnapshot?: string | null;
+      nameTmSnapshot?: string | null;
+    }) => ({
+      nameSnapshot: n.nameSnapshot,
+      nameRuSnapshot: n.nameRuSnapshot ?? null,
+      nameTmSnapshot: n.nameTmSnapshot ?? null,
+    });
+
+    return {
+      id: item.id,
+      stationId,
+      itemType: item.itemType,
+      ...name(item),
+      quantity: item.quantity,
+      note: item.note,
+      roundNumber: item.roundNumber,
+      kitchenStatus: item.kitchenStatus,
+      // A line the kitchen already refused, still on screen until the cashier
+      // settles it. Shown struck through rather than hidden, so nobody cooks
+      // it twice over.
+      cancelRequested: item.cancelRequestedAt !== null,
+      extras: item.extras.map(name),
+      comboSlots: slots.map((slot) => ({
+        ...name(slot),
+        options: slot.options.map((option) => ({
+          ...name(option),
+          extras: (option.extras ?? []).map(name),
+        })),
+      })),
+    };
+  }
+
   async updateItemStatus(
     ctx: RequestContext,
     itemId: string,
@@ -205,10 +347,62 @@ export class KitchenService {
     await this.prisma.orderItem.update({ where: { id: itemId }, data: { kitchenStatus: status } });
     await this.syncOrderStatusFromItems(item.orderId);
 
-    return this.prisma.order.findUniqueOrThrow({
+    const order = await this.prisma.order.findUniqueOrThrow({
       where: { id: item.orderId },
       include: { items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } } },
     });
+
+    // A dish coming up is news for the floor — nobody walks out of the kitchen
+    // to say so. Everything else is the same order moving along.
+    await this.events.orderChanged(
+      order,
+      status === 'READY' ? 'ORDER_ITEM_READY' : 'ORDER_UPDATED',
+      { ...order, changedItemName: item.nameSnapshot },
+    );
+    // And for the other screens: two cooks on one station both see it taken.
+    this.events.kitchenQueueChanged(ctx.branchId, item.orderId);
+    return order;
+  }
+
+  /// The kitchen cannot make this one.
+  ///
+  /// It does not take the line off the order — that is money, and money is the
+  /// cashier\'s. This raises the same request a waiter raises when a guest
+  /// refuses a dish, so it lands in the till\'s existing queue of decisions
+  /// with a reason attached.
+  async rejectItem(ctx: RequestContext, itemId: string, dto: RejectItemDto) {
+    const item = await this.prisma.orderItem.findUnique({
+      where: { id: itemId },
+      include: { order: true },
+    });
+    if (!item || item.order.branchId !== ctx.branchId) {
+      throw new NotFoundException('Order item not found');
+    }
+    if (item.cancelledAt) throw new BadRequestException('This line is already cancelled');
+    if (item.cancelRequestedAt) {
+      throw new BadRequestException('This line is already waiting for a cashier');
+    }
+
+    await this.prisma.orderItem.update({
+      where: { id: itemId },
+      data: {
+        cancelRequestedAt: new Date(),
+        cancelRequestedBy: ctx.userId,
+        cancelReason: dto.reason,
+        cancelNote: dto.note ?? null,
+      },
+    });
+
+    const order = await this.prisma.order.findUniqueOrThrow({
+      where: { id: item.orderId },
+      include: { items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } } },
+    });
+    await this.events.orderChanged(order, 'ORDER_ITEM_CANCEL_REQUESTED', {
+      ...order,
+      changedItemName: item.nameSnapshot,
+    });
+    this.events.kitchenQueueChanged(ctx.branchId, item.orderId);
+    return order;
   }
 
   /// Rolls each item's kitchenStatus up into the parent order's orderStatus
@@ -269,6 +463,9 @@ export class KitchenService {
     const station = await this.prisma.kitchenStation.findUnique({
       where: { id: item.kitchenStationId },
     });
+    // A screen station is told by its queue going quiet — the line simply
+    // leaves it. Nothing to print, and nothing wrong.
+    if (station?.ticketMode === 'SCREEN') return;
     if (!station?.printerIp) {
       this.logger.warn(
         `Station "${station?.name ?? item.kitchenStationId}" has no printerIp — ` +
@@ -320,6 +517,9 @@ export class KitchenService {
     const station = await this.prisma.kitchenStation.findUnique({
       where: { id: before.kitchenStationId },
     });
+    // As with a cancellation: a screen station sees the new quantity the next
+    // time it reads its queue.
+    if (station?.ticketMode === 'SCREEN') return;
     if (!station?.printerIp) {
       this.logger.warn(
         `Station "${station?.name ?? before.kitchenStationId}" has no printerIp — ` +
@@ -424,6 +624,17 @@ async printTicketsFor(
           delivered.set(job.item.id, (delivered.get(job.item.id) ?? 0) + 1);
         }
       };
+
+      if (station.ticketMode === 'SCREEN') {
+        // This station reads its tickets off a tablet. The work is already on
+        // the screen — the queue is built from the order itself — so there is
+        // nothing to send and nothing to wait for.
+        this.logger.log(
+          `Station "${station.name}" is on screen — ${stationJobs.length} item(s) shown, not printed`,
+        );
+        succeed();
+        continue;
+      }
 
       if (!station.printerIp) {
         // Counted as delivered on purpose. A station with no printer means

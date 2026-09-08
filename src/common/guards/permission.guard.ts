@@ -21,23 +21,23 @@ export class PermissionGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const requiredPermission = this.reflector.get<string | undefined>(
+    const required = this.reflector.get<string[] | string | undefined>(
       PERMISSION_KEY,
       context.getHandler(),
     );
+    const permissions = typeof required === 'string' ? [required] : (required ?? []);
 
-    if (!requiredPermission) {
+    if (permissions.length === 0) {
       return true;
     }
 
     const request = context.switchToHttp().getRequest();
     const ctx: RequestContext = request.context;
 
-    const granted = await this.checkPermission(ctx, requiredPermission);
-    if (!granted) {
-      throw new ForbiddenException(`Missing permission: ${requiredPermission}`);
+    for (const permission of permissions) {
+      if (await this.checkPermission(ctx, permission)) return true;
     }
-    return true;
+    throw new ForbiddenException(`Missing permission: ${permissions.join(' or ')}`);
   }
 
   private async checkPermission(

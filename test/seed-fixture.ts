@@ -12,6 +12,10 @@ export interface TestWorld {
   waiterId: string;
   waiterCtx: RequestContext;
   cashierCtx: RequestContext;
+  /// A cook at a screen station: kitchen permissions and nothing else, which
+  /// is what makes it worth having — it proves the kitchen endpoints do not
+  /// quietly need a cashier's rights.
+  kitchenCtx: RequestContext;
   assignedTableId: string;
   otherTableId: string;
   dishId: string;
@@ -54,6 +58,7 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'menu.manage',
     'settings.manage',
   ];
+  const kitchenPermissionNames = ['kitchen.view', 'kitchen.update_status'];
   const permissions = await Promise.all(
     permissionNames.map((name) =>
       prisma.permission.create({ data: { name, groupName: name.split('.')[0] } }),
@@ -64,6 +69,18 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
       data: permissions.map((p) => ({ roleId: role.id, permissionId: p.id })),
     });
   }
+
+  const kitchenRole = await prisma.role.create({
+    data: { name: 'KITCHEN', scope: 'BRANCH' },
+  });
+  const kitchenPermissions = await Promise.all(
+    kitchenPermissionNames.map((name) =>
+      prisma.permission.create({ data: { name, groupName: 'kitchen' } }),
+    ),
+  );
+  await prisma.rolePermission.createMany({
+    data: kitchenPermissions.map((p) => ({ roleId: kitchenRole.id, permissionId: p.id })),
+  });
 
   const waiter = await prisma.user.create({
     data: { tenantId: tenant.id, username: 'Waiter', phone: `+9931${Date.now() % 10000000}` },
@@ -76,6 +93,13 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
   });
   await prisma.userRole.create({
     data: { userId: cashier.id, roleId: cashierRole.id, branchId: branch.id },
+  });
+
+  const cook = await prisma.user.create({
+    data: { tenantId: tenant.id, username: 'Cook', phone: `+9934${Date.now() % 10000000}` },
+  });
+  await prisma.userRole.create({
+    data: { userId: cook.id, roleId: kitchenRole.id, branchId: branch.id },
   });
 
   const hall = await prisma.hall.create({ data: { branchId: branch.id, name: 'Hall' } });
@@ -176,6 +200,12 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
       tenantId: tenant.id,
       branchId: branch.id,
       roleId: cashierRole.id,
+    },
+    kitchenCtx: {
+      userId: cook.id,
+      tenantId: tenant.id,
+      branchId: branch.id,
+      roleId: kitchenRole.id,
     },
     assignedTableId: assigned.id,
     otherTableId: other.id,

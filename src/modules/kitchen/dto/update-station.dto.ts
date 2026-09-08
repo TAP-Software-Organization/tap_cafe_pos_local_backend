@@ -45,4 +45,9 @@ export class UpdateStationDto {
   @IsOptional()
   @IsIn(['en', 'ru', 'tm'])
   language?: string;
+
+  @ApiPropertyOptional({ enum: ['PRINTER', 'SCREEN', 'BOTH'] })
+  @IsOptional()
+  @IsIn(['PRINTER', 'SCREEN', 'BOTH'])
+  ticketMode?: 'PRINTER' | 'SCREEN' | 'BOTH';
 }

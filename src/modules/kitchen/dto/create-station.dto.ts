@@ -44,4 +44,13 @@ export class CreateStationDto {
   @IsOptional()
   @IsIn(['en', 'ru', 'tm'])
   language?: string;
+
+  @ApiPropertyOptional({
+    enum: ['PRINTER', 'SCREEN', 'BOTH'],
+    default: 'PRINTER',
+    description: 'Where this station takes its tickets: paper, a tablet, or both',
+  })
+  @IsOptional()
+  @IsIn(['PRINTER', 'SCREEN', 'BOTH'])
+  ticketMode?: 'PRINTER' | 'SCREEN' | 'BOTH';
 }

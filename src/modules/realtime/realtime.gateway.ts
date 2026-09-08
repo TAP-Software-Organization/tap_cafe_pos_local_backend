@@ -44,6 +44,12 @@ export class RealtimeGateway implements OnGatewayConnection {
       const payload = await this.jwtService.verifyAsync<RequestContext>(token);
       // Room name is historical (`waiter:`) — cashiers/admins join the same way.
       await client.join(`waiter:${payload.userId}`);
+      // Every signed-in device joins the branch's kitchen room as well. Only a
+      // kitchen screen listens for `kitchen-event`, and the events carry an
+      // order id and nothing else — there is nothing here to keep from a
+      // cashier, and a room per station would break the moment a screen is
+      // switched from the grill to the bar mid-shift.
+      await client.join(kitchenRoom(payload.branchId));
       this.logger.log(`Socket connected user=${payload.userId} id=${client.id}`);
     } catch {
       this.logger.warn('WebSocket connection rejected — invalid token');
@@ -63,6 +69,13 @@ export class RealtimeGateway implements OnGatewayConnection {
     this.notifyUsers(waiterIds, payload);
   }
 
+  /// Tell the branch's kitchen screens that their queue moved. Separate event
+  /// name from `waiter-event` so a console listening for orders never has to
+  /// sift kitchen traffic, and vice versa.
+  notifyKitchen(branchId: string, payload: { type: string; [key: string]: unknown }): void {
+    this.server.to(kitchenRoom(branchId)).emit('kitchen-event', payload);
+  }
+
   /// Tell every unauthenticated tablet that a table changed hands.
   ///
   /// Deliberately just an id and a status: anyone on the cafe's wi-fi can open
@@ -78,3 +91,5 @@ export class RealtimeGateway implements OnGatewayConnection {
 /// One room for the whole floor: a local install serves exactly one branch, so
 /// there is nothing to partition by.
 const PUBLIC_TABLES_ROOM = 'public:tables';
+
+const kitchenRoom = (branchId: string) => `kitchen:${branchId}`;

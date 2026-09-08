@@ -20,6 +20,8 @@ import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { UpdateItemStatusDto } from './dto/update-item-status.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
+import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
+import { RejectItemDto } from './dto/reject-item.dto';
 
 @ApiTags('kitchen')
 @Controller('kitchen')
@@ -29,7 +31,8 @@ export class KitchenController {
   constructor(private readonly kitchenService: KitchenService) {}
 
   @Get('stations')
-  @RequirePermission('menu.view')
+  // A kitchen screen reads this too, to know which station it is standing at.
+  @RequirePermission('menu.view', 'kitchen.view')
   @ApiOperation({ summary: 'List kitchen stations' })
   listStations(@CurrentContext() ctx: RequestContext) {
     return this.kitchenService.listStations(ctx);
@@ -72,6 +75,28 @@ export class KitchenController {
   @ApiOperation({ summary: 'Live KDS queue — orders sent to kitchen, cooking, or ready' })
   listKitchenOrders(@CurrentContext() ctx: RequestContext, @Query() query: KitchenOrderQueryDto) {
     return this.kitchenService.listKitchenOrders(ctx, query);
+  }
+
+  @Get('queue')
+  @RequirePermission('kitchen.view')
+  @ApiOperation({
+    summary: "One screen's queue — this station's share of everything sent to the kitchen",
+  })
+  queue(@CurrentContext() ctx: RequestContext, @Query() query: KitchenQueueQueryDto) {
+    return this.kitchenService.queue(ctx, query);
+  }
+
+  @Post('items/:id/reject')
+  @RequirePermission('kitchen.update_status')
+  @ApiOperation({
+    summary: 'The kitchen cannot make this line — asks the cashier to settle it',
+  })
+  rejectItem(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: RejectItemDto,
+  ) {
+    return this.kitchenService.rejectItem(ctx, id, dto);
   }
 
   @Patch('items/:id/status')

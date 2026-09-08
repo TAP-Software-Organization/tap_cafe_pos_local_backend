@@ -95,6 +95,12 @@ enum OrderItemCancelReason {
   OTHER
 }
 
+enum KitchenTicketMode {
+  PRINTER
+  SCREEN
+  BOTH
+}
+
 enum KitchenItemStatus {
   PENDING
   COOKING
@@ -701,6 +707,11 @@ model KitchenStation {
   /// What language this station's tickets print in. Per station, not per
   /// branch: the bar and the kitchen can be staffed by different people.
   language    String  @default("en") @map("language") @db.VarChar(2)
+  /// Where this station's tickets go. A kitchen with a printer takes paper; a
+  /// kitchen with a tablet takes them on screen and answers back — accepted,
+  /// cooking, ready. BOTH is for a screen kitchen that wants paper as well,
+  /// so a tablet that dies mid-service does not take the orders with it.
+  ticketMode  KitchenTicketMode @default(PRINTER) @map("ticket_mode")
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]
