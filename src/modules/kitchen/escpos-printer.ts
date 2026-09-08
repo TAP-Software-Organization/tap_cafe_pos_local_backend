@@ -79,6 +79,9 @@ const WORDS = {
   nowMake: { en: 'NOW MAKE:', ru: 'ТЕПЕРЬ ГОТОВИТЬ:', tm: 'INDI TAÝÝARLAŇ:' },
   was: { en: 'was', ru: 'было', tm: 'öňki' },
   note: { en: 'Note', ru: 'Комментарий', tm: 'Bellik' },
+  moved: { en: '** MOVED **', ru: '** ПЕРЕСЕЛИ **', tm: '** GEÇDILER **' },
+  takeTo: { en: 'TAKE TO:', ru: 'НЕСТИ НА:', tm: 'ELTMELI:' },
+  from: { en: 'was', ru: 'было', tm: 'öňki' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -581,6 +584,35 @@ export function buildAmendTicket(params: {
     FEED_AND_CUT,
   );
   return lines.join('\n');
+}
+
+/// The guests got up and sat somewhere else.
+///
+/// Paper cannot be recalled, so the ticket already on the rail names a table
+/// nobody is sitting at — and the runner walks a plate to an empty seat. This
+/// says where the food goes now, loudly and in one line, which is all a pass
+/// can read while it is working.
+export function buildMoveTicket(params: {
+  stationName: string;
+  orderNumber: number;
+  fromLabel: string;
+  toLabel: string;
+  lang: TicketLang;
+}): string {
+  const lang = params.lang;
+  return [
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('moved', lang) + BOLD_OFF + SIZE_NORMAL,
+    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
+    orderLine(params.orderNumber, lang),
+    stamp(),
+    ALIGN_LEFT + rule('='),
+    word('takeTo', lang),
+    SIZE_BIG + BOLD_ON + sanitize(params.toLabel) + BOLD_OFF + SIZE_NORMAL,
+    rule(),
+    `(${word('from', lang)} ${sanitize(params.fromLabel)})`,
+    rule('='),
+    FEED_AND_CUT,
+  ].join('\n');
 }
 
 // ---------------------------------------------------------------------------

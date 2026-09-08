@@ -21,6 +21,7 @@ import {
 import { TablesService } from '../tables/tables.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { MoveOrderDto } from './dto/move-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
@@ -722,6 +723,79 @@ export class OrdersService {
   /// The kitchen is told straight away — stopping a cook is an operations
   /// question — but the money does not move until a cashier settles it in
   /// [settleItemCancel]. Until then the line is still on the bill.
+  /// The guests have moved to another table.
+  ///
+  /// Everything about the order stays as it is — its number, its lines, what
+  /// the kitchen is already making — because nothing about it has changed
+  /// except where it is sitting. Only the table moves, which is also why this
+  /// is not "close one order and open another": that would lose the round the
+  /// kitchen is halfway through and give the guests a second bill.
+  async moveToTable(ctx: RequestContext, orderId: string, dto: MoveOrderDto) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed');
+    if (order.orderType !== 'DINE_IN' || !order.tableId) {
+      httpFail(400, 'Only a dine-in order sits at a table');
+    }
+    // A waiter may move their own tables' guests; where those guests end up
+    // may well be another waiter's section, which is what actually happens
+    // when a party moves.
+    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    const target = await this.prisma.diningTable.findUnique({
+      where: { id: dto.tableId },
+      include: { hall: true },
+    });
+    if (!target || target.hall.branchId !== ctx.branchId) {
+      httpFail(400, 'tableId does not belong to this branch');
+    }
+    if (target!.id === order.tableId) {
+      httpFail(400, 'The order is already at that table');
+    }
+    // Moving onto a table that has been pushed into a banquet would put this
+    // bill in the middle of somebody else's party. Move to the head of it, or
+    // to a table of its own.
+    if (target!.parentTableId) {
+      httpFail(400, 'That table is joined to another one');
+    }
+    const busy = await this.prisma.order.count({
+      where: {
+        tableId: target!.id,
+        orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
+      },
+    });
+    if (busy > 0) {
+      httpFail(400, `"${target!.name}" already has an open bill`);
+    }
+
+    const from = await this.prisma.diningTable.findUniqueOrThrow({
+      where: { id: order.tableId },
+      select: { name: true },
+    });
+
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: { tableId: target!.id },
+    });
+
+    // Paper cannot be recalled: the ticket on the rail names the table the
+    // guests just left, so the stations still working on this order are told
+    // where the food goes now.
+    const stationIds = order.items
+      .filter((i) => i.printedAt && !i.cancelledAt && i.kitchenStatus !== 'CANCELLED')
+      .map((i) => i.kitchenStationId)
+      .filter((id): id is string => id !== null);
+    if (stationIds.length > 0) {
+      await this.kitchen.printMoveNotice(order, stationIds, from.name, target!.name);
+    }
+
+    await this.tables.markOccupied(target!.id);
+    await this.tables.releaseIfNoActiveOrders(order.tableId);
+
+    const moved = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
+    return moved;
+  }
+
   async requestItemCancel(
     ctx: RequestContext,
     orderId: string,

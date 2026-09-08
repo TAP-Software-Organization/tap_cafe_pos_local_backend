@@ -17,6 +17,7 @@ import { CurrentContext } from '../../common/decorators/current-context.decorato
 import type { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
@@ -136,6 +137,17 @@ export class OrdersController {
     @Param('itemId') itemId: string,
   ) {
     return this.ordersService.removeItem(ctx, id, itemId);
+  }
+
+  @Patch(':id/table')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'The guests moved — carry the order to another free table' })
+  moveToTable(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: MoveOrderDto,
+  ) {
+    return this.ordersService.moveToTable(ctx, id, dto);
   }
 
   @Post(':id/items/:itemId/cancel-request')

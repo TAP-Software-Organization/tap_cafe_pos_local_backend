@@ -22,6 +22,7 @@ import {
   named,
   blockingFault,
   buildAmendTicket,
+  buildMoveTicket,
   buildCancelTicket,
   buildTicket,
   probeStatus,
@@ -175,6 +176,43 @@ export class KitchenService {
       throw new NotFoundException('Kitchen station not found');
     }
     return station;
+  }
+
+  /// Tell the stations still working on an order that its guests have moved.
+  ///
+  /// Only the stations that have something of this order on the rail: a
+  /// kitchen that finished its part half an hour ago has nothing left to
+  /// carry anywhere. A screen station is told by its queue, which re-reads
+  /// the table with everything else.
+  async printMoveNotice(
+    order: { orderNumber: number },
+    stationIds: string[],
+    fromLabel: string,
+    toLabel: string,
+  ): Promise<void> {
+    const stations = await this.prisma.kitchenStation.findMany({
+      where: { id: { in: [...new Set(stationIds)] } },
+    });
+
+    for (const station of stations) {
+      if (station.ticketMode === 'SCREEN' || !station.printerIp) continue;
+      const result = await sendTicket(
+        station.printerIp,
+        station.printerPort,
+        buildMoveTicket({
+          stationName: station.name,
+          orderNumber: order.orderNumber,
+          fromLabel,
+          toLabel,
+          lang: this.langOf(station),
+        }),
+      );
+      if (!result.success) {
+        this.logger.error(
+          `Move notice for order #${order.orderNumber} did not reach ${station.name}: ${result.error}`,
+        );
+      }
+    }
   }
 
   // ---------------------------------------------------------------------
