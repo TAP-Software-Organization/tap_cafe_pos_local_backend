@@ -74,6 +74,8 @@ describe('kitchen screens', () => {
         nameRuSnapshot: string | null;
         quantity: number;
         kitchenStatus: string;
+        startedAt: string | null;
+        readyAt: string | null;
         cancelRequested: boolean;
         comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
       }[];
@@ -280,5 +282,76 @@ describe('kitchen screens', () => {
       .get('/kitchen/queue')
       .set('Authorization', `Bearer ${waiterToken}`)
       .expect(403);
+  });
+
+  /// The status says where a dish is; these say when it got there. A pass
+  /// manages by how long something has been standing, and only a screen can
+  /// answer that — a printer hears nothing back.
+  it('stamps when a dish was taken and when it went up', async () => {
+    await onScreen();
+    await sendToKitchen();
+    const [ticket] = await queue(world.stationId);
+    const line = ticket.items[0].id;
+
+    expect(ticket.items[0].startedAt).toBeNull();
+    expect(ticket.items[0].readyAt).toBeNull();
+
+    await request(server())
+      .patch(`/kitchen/items/${line}/status`)
+      .set('Authorization', `Bearer ${cookToken}`)
+      .send({ status: 'COOKING' })
+      .expect(200);
+
+    const taken = (await queue(world.stationId))[0].items[0];
+    expect(taken.startedAt).not.toBeNull();
+    expect(taken.readyAt).toBeNull();
+
+    await request(server())
+      .patch(`/kitchen/items/${line}/status`)
+      .set('Authorization', `Bearer ${cookToken}`)
+      .send({ status: 'READY' })
+      .expect(200);
+
+    const up = (await queue(world.stationId))[0].items[0];
+    expect(up.readyAt).not.toBeNull();
+    // The moment it was taken does not move when it is finished.
+    expect(up.startedAt).toBe(taken.startedAt);
+  });
+
+  it('a dish put straight up was taken at the same moment', async () => {
+    await onScreen();
+    await sendToKitchen();
+    const [ticket] = await queue(world.stationId);
+
+    await request(server())
+      .patch(`/kitchen/items/${ticket.items[0].id}/status`)
+      .set('Authorization', `Bearer ${cookToken}`)
+      .send({ status: 'READY' })
+      .expect(200);
+
+    const line = (await queue(world.stationId))[0].items[0];
+    expect(line.startedAt).not.toBeNull();
+    expect(line.readyAt).not.toBeNull();
+  });
+
+  it('putting a dish back clears what it claimed to have done', async () => {
+    await onScreen();
+    await sendToKitchen();
+    const [ticket] = await queue(world.stationId);
+    const line = ticket.items[0].id;
+    const set = (status: string) =>
+      request(server())
+        .patch(`/kitchen/items/${line}/status`)
+        .set('Authorization', `Bearer ${cookToken}`)
+        .send({ status })
+        .expect(200);
+
+    await set('READY');
+    // Pressed by mistake: the line is not started, so it has no timings.
+    await set('PENDING');
+
+    const back = (await queue(world.stationId))[0].items[0];
+    expect(back.startedAt).toBeNull();
+    expect(back.readyAt).toBeNull();
   });
 });

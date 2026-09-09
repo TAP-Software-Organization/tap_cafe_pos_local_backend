@@ -868,6 +868,14 @@ model OrderItem {
   totalPrice       Decimal           @map("total_price") @db.Decimal(10, 2)
   note             String?           @db.VarChar(250)
   kitchenStatus    KitchenItemStatus @default(PENDING) @map("kitchen_status")
+  /// When a cook took this line, and when they put it up.
+  ///
+  /// The status says where a dish is; these say when it got there, which is
+  /// the question a pass actually asks — how long has this been standing, and
+  /// how long did it take. Only a kitchen screen can answer it: a printer
+  /// hears nothing back.
+  kitchenStartedAt DateTime?         @map("kitchen_started_at") @db.Timestamptz(6)
+  kitchenReadyAt   DateTime?         @map("kitchen_ready_at") @db.Timestamptz(6)
   /// Whether the waiter has delivered this line to the guest — separate from
   /// the kitchen cook status. Lets the floor see what's out and what's still
   /// pending delivery.

@@ -329,6 +329,8 @@ export class KitchenService {
       note: string | null;
       roundNumber: number;
       kitchenStatus: string;
+      kitchenStartedAt: Date | null;
+      kitchenReadyAt: Date | null;
       cancelRequestedAt: Date | null;
       extras: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }[];
     },
@@ -354,6 +356,10 @@ export class KitchenService {
       note: item.note,
       roundNumber: item.roundNumber,
       kitchenStatus: item.kitchenStatus,
+      // When it was taken and when it went up. The screen shows both: a pass
+      // manages by how long things have been standing, not by their status.
+      startedAt: item.kitchenStartedAt,
+      readyAt: item.kitchenReadyAt,
       // A line the kitchen already refused, still on screen until the cashier
       // settles it. Shown struck through rather than hidden, so nobody cooks
       // it twice over.
@@ -382,7 +388,23 @@ export class KitchenService {
       throw new NotFoundException('Order item not found');
     }
 
-    await this.prisma.orderItem.update({ where: { id: itemId }, data: { kitchenStatus: status } });
+    const now = new Date();
+    await this.prisma.orderItem.update({
+      where: { id: itemId },
+      data: {
+        kitchenStatus: status,
+        // Stamped once, on the way past: a dish taken at 19:45 was taken at
+        // 19:45 even if somebody presses the button twice. Going back to
+        // PENDING is an undo, so it clears both — the line has not been
+        // started after all.
+        kitchenStartedAt:
+          status === 'PENDING'
+            ? null
+            : (item.kitchenStartedAt ?? now),
+        kitchenReadyAt:
+          status === 'READY' ? (item.kitchenReadyAt ?? now) : null,
+      },
+    });
     await this.syncOrderStatusFromItems(item.orderId);
 
     const order = await this.prisma.order.findUniqueOrThrow({
