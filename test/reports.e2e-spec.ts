@@ -1,0 +1,238 @@
+import request from 'supertest';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// The summary an owner opens the console for: what came in, when the room
+/// was full, what sold, and how long the kitchen took.
+describe('the summary report', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let token: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    token = fixture.tokenFor(world.cashierCtx);
+    // The report is an owner's screen; the seeded cashier holds every
+    // permission the fixture grants, reports included.
+    await grantReports();
+  });
+
+  /// The fixture's roles are built from a fixed list that predates this
+  /// screen, so the permission is added here rather than widening every
+  /// other spec's world.
+  async function grantReports() {
+    const permission = await fixture.prisma.permission.create({
+      data: { name: 'reports.view', groupName: 'reports' },
+    });
+    await fixture.prisma.rolePermission.create({
+      data: { roleId: world.cashierCtx.roleId, permissionId: permission.id },
+    });
+  }
+
+  const server = () => fixture.app.getHttpServer();
+
+  const summary = async (period?: string) => {
+    const res = await request(server())
+      .get('/reports/summary')
+      .query(period ? { period } : {})
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    return res.body as {
+      period: string;
+      money: {
+        turnover: string;
+        orders: number;
+        averageCheck: string | null;
+        writeOff: string;
+        cancelledOrders: number;
+      };
+      byHour: { hour: number; orders: number; turnover: string }[];
+      topDishes: { nameSnapshot: string; quantity: number; turnover: string }[];
+      kitchen: {
+        cooked: number;
+        averageMinutes: number | null;
+        refusalsByReason: { reason: string; count: number }[];
+      };
+    };
+  };
+
+  /// A bill that was actually settled, closed at a given moment.
+  async function closedOrder({
+    closedAt,
+    total,
+    dishes = 1,
+  }: {
+    closedAt: Date;
+    total: number;
+    dishes?: number;
+  }) {
+    const order = await fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        shiftId: world.shiftId,
+        tableId: world.assignedTableId,
+        orderNumber: Math.floor(Math.random() * 100000),
+        orderType: 'DINE_IN',
+        orderStatus: 'CLOSED',
+        subtotal: total,
+        total,
+        taxTotal: 0,
+        closedAt,
+        createdAt: closedAt,
+        createdBy: world.cashierCtx.userId,
+      },
+    });
+    await fixture.prisma.orderItem.create({
+      data: {
+        orderId: order.id,
+        itemType: 'DISH',
+        dishId: world.dishId,
+        nameSnapshot: 'Latte',
+        nameRuSnapshot: 'Латте',
+        priceSnapshot: total,
+        unitPrice: total,
+        totalPrice: total,
+        quantity: dishes,
+        lockedAt: closedAt,
+      },
+    });
+    return order;
+  }
+
+  it('counts what was taken, and what a bill came to on average', async () => {
+    await closedOrder({ closedAt: new Date(), total: 100 });
+    await closedOrder({ closedAt: new Date(), total: 50 });
+
+    const report = await summary();
+
+    expect(report.money.orders).toBe(2);
+    expect(report.money.turnover).toBe('150.00');
+    expect(report.money.averageCheck).toBe('75.00');
+  });
+
+  it('says there is no average when nothing was sold', async () => {
+    const report = await summary();
+
+    // Not "0.00": zero would read as food given away, and nothing was.
+    expect(report.money.orders).toBe(0);
+    expect(report.money.averageCheck).toBeNull();
+  });
+
+  it('leaves a live order out of the money — it is not takings yet', async () => {
+    await request(server())
+      .post('/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      })
+      .expect(201);
+
+    expect((await summary()).money.orders).toBe(0);
+  });
+
+  it('keeps a week to the week and a day to the day', async () => {
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 3600_000);
+    await closedOrder({ closedAt: threeDaysAgo, total: 40 });
+    await closedOrder({ closedAt: new Date(), total: 60 });
+
+    expect((await summary('today')).money.turnover).toBe('60.00');
+    expect((await summary('week')).money.turnover).toBe('100.00');
+    expect((await summary('month')).money.turnover).toBe('100.00');
+  });
+
+  it('says which hours the room was full', async () => {
+    // Two hours the day has already had — a bill cannot be closed in an hour
+    // that has not happened, and the window ends at now.
+    const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
+    const quiet = minutesAgo(150);
+    const busy = minutesAgo(90);
+    await closedOrder({ closedAt: quiet, total: 10 });
+    await closedOrder({ closedAt: busy, total: 20 });
+    await closedOrder({ closedAt: busy, total: 30 });
+
+    const hours = (await summary()).byHour;
+
+    expect(hours.find((h) => h.hour === quiet.getHours())?.orders).toBe(1);
+    const busiest = hours.find((h) => h.hour === busy.getHours());
+    expect(busiest?.orders).toBe(2);
+    expect(busiest?.turnover).toBe('50.00');
+    // Hours nothing happened in are absent rather than zero-filled; the
+    // screen draws the day, and empty is a shape it can draw.
+    expect(hours).toHaveLength(2);
+  });
+
+  it('ranks what sold, in every language it was sold under', async () => {
+    await closedOrder({ closedAt: new Date(), total: 30, dishes: 3 });
+    await closedOrder({ closedAt: new Date(), total: 10, dishes: 1 });
+
+    const top = (await summary()).topDishes;
+
+    expect(top[0].nameSnapshot).toBe('Latte');
+    expect(top[0].quantity).toBe(4);
+    expect(top[0].turnover).toBe('40.00');
+    expect((top[0] as { nameRuSnapshot?: string }).nameRuSnapshot).toBe('Латте');
+  });
+
+  it('reports no cooking time from a kitchen that only prints', async () => {
+    await closedOrder({ closedAt: new Date(), total: 10 });
+
+    const kitchen = (await summary()).kitchen;
+
+    // A printer hears nothing back, so there is nothing to average — which is
+    // not the same as "it took no time".
+    expect(kitchen.cooked).toBe(0);
+    expect(kitchen.averageMinutes).toBeNull();
+  });
+
+  it('averages how long the kitchen took, once a screen has answered', async () => {
+    const order = await closedOrder({ closedAt: new Date(), total: 10 });
+    const sentAt = new Date(Date.now() - 20 * 60_000);
+    await fixture.prisma.order.update({
+      where: { id: order.id },
+      data: { sentAt },
+    });
+    await fixture.prisma.orderItem.updateMany({
+      where: { orderId: order.id },
+      data: {
+        kitchenStartedAt: new Date(sentAt.getTime() + 60_000),
+        kitchenReadyAt: new Date(sentAt.getTime() + 12 * 60_000),
+      },
+    });
+
+    const kitchen = (await summary()).kitchen;
+
+    expect(kitchen.cooked).toBe(1);
+    expect(kitchen.averageMinutes).toBe(12);
+  });
+
+  it('counts what the kitchen refused, and why', async () => {
+    const order = await closedOrder({ closedAt: new Date(), total: 10 });
+    await fixture.prisma.orderItem.updateMany({
+      where: { orderId: order.id },
+      data: {
+        cancelRequestedAt: new Date(),
+        cancelReason: 'OUT_OF_STOCK',
+      },
+    });
+
+    const refusals = (await summary()).kitchen.refusalsByReason;
+
+    expect(refusals).toEqual([{ reason: 'OUT_OF_STOCK', count: 1 }]);
+  });
+
+  it('keeps the summary away from someone with no right to reports', async () => {
+    const cookToken = fixture.tokenFor(world.kitchenCtx);
+
+    await request(server())
+      .get('/reports/summary')
+      .set('Authorization', `Bearer ${cookToken}`)
+      .expect(403);
+  });
+});

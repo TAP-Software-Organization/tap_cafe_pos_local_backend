@@ -1,0 +1,193 @@
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { RequestContext } from '../../common/types/request-context';
+import { ZERO } from '../../common/utils/money';
+import { ReportPeriod } from './dto/report-query.dto';
+
+/// The window a report covers, in the branch's own clock. A day here starts at
+/// midnight rather than at the shift, because a manager comparing Tuesday to
+/// Wednesday is not thinking in shifts.
+export function windowFor(period: ReportPeriod, now = new Date()): { from: Date; to: Date } {
+  const from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (period === 'week') from.setDate(from.getDate() - 6);
+  if (period === 'month') from.setDate(from.getDate() - 29);
+  return { from, to: now };
+}
+
+@Injectable()
+export class ReportsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  /// Everything the summary screen shows, in one answer.
+  ///
+  /// One request rather than five: the screen is read at a glance and every
+  /// number on it is about the same window, so they are counted together and
+  /// cannot disagree with each other halfway down the page.
+  async summary(ctx: RequestContext, period: ReportPeriod = 'today') {
+    const { from, to } = windowFor(period);
+    const [money, byHour, topDishes, kitchen, refusals] = await Promise.all([
+      this.money(ctx.branchId, from, to),
+      this.byHour(ctx.branchId, from, to),
+      this.topDishes(ctx.branchId, from, to),
+      this.kitchen(ctx.branchId, from, to),
+      this.refusals(ctx.branchId, from, to),
+    ]);
+
+    return {
+      period,
+      from: from.toISOString(),
+      to: to.toISOString(),
+      money,
+      byHour,
+      topDishes,
+      kitchen: { ...kitchen, refusalsByReason: refusals },
+    };
+  }
+
+  /// What the branch took, off the orders it actually closed.
+  ///
+  /// A live order is not money yet — it can still grow, shrink or be written
+  /// off — so only CLOSED counts, and it counts on the day it was closed.
+  private async money(branchId: string, from: Date, to: Date) {
+    const closed: Prisma.OrderWhereInput = {
+      branchId,
+      orderStatus: 'CLOSED',
+      closedAt: { gte: from, lte: to },
+    };
+
+    const [totals, cancelled] = await Promise.all([
+      this.prisma.order.aggregate({
+        where: closed,
+        _sum: { total: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.order.count({
+        where: {
+          branchId,
+          orderStatus: 'CANCELLED',
+          updatedAt: { gte: from, lte: to },
+        },
+      }),
+    ]);
+
+    const orders = totals._count._all;
+    const turnover = totals._sum.total ?? ZERO;
+
+    return {
+      turnover: turnover.toFixed(2),
+      orders,
+      // Nothing sold is not an average of nothing — it is no average at all,
+      // and a screen showing "0" would read as "we served free food".
+      averageCheck: orders === 0 ? null : turnover.div(orders).toFixed(2),
+      serviceCharge: (totals._sum.taxTotal ?? ZERO).toFixed(2),
+      discounts: (totals._sum.discountTotal ?? ZERO).toFixed(2),
+      writeOff: (totals._sum.writeOffAmount ?? ZERO).toFixed(2),
+      cancelledOrders: cancelled,
+    };
+  }
+
+  /// When the room is full. Grouped in the database's own timezone, which is
+  /// the branch's — a cafe reads its evening in local hours.
+  private async byHour(branchId: string, from: Date, to: Date) {
+    const rows = await this.prisma.$queryRaw<
+      { hour: number; orders: bigint; turnover: Prisma.Decimal }[]
+    >`
+      SELECT EXTRACT(HOUR FROM closed_at)::int AS hour,
+             COUNT(*)                          AS orders,
+             COALESCE(SUM(total), 0)           AS turnover
+      FROM orders
+      WHERE branch_id = ${branchId}::uuid
+        AND order_status = 'CLOSED'
+        AND closed_at BETWEEN ${from} AND ${to}
+      GROUP BY 1
+      ORDER BY 1
+    `;
+    return rows.map((r) => ({
+      hour: r.hour,
+      orders: Number(r.orders),
+      turnover: r.turnover.toFixed(2),
+    }));
+  }
+
+  /// What sells. Counted off the lines of closed orders, and only the lines
+  /// the guest actually paid for: a refused dish written off is not a sale.
+  private async topDishes(branchId: string, from: Date, to: Date) {
+    const rows = await this.prisma.$queryRaw<
+      {
+        name: string;
+        name_ru: string | null;
+        name_tm: string | null;
+        quantity: bigint;
+        turnover: Prisma.Decimal;
+      }[]
+    >`
+      SELECT i.name_snapshot           AS name,
+             MAX(i.name_ru_snapshot)   AS name_ru,
+             MAX(i.name_tm_snapshot)   AS name_tm,
+             SUM(i.quantity)           AS quantity,
+             SUM(i.total_price)        AS turnover
+      FROM order_items i
+      JOIN orders o ON o.id = i.order_id
+      WHERE o.branch_id = ${branchId}::uuid
+        AND o.order_status = 'CLOSED'
+        AND o.closed_at BETWEEN ${from} AND ${to}
+        AND (i.cancelled_at IS NULL OR i.charge_guest)
+      GROUP BY i.name_snapshot
+      ORDER BY quantity DESC, turnover DESC
+      LIMIT 10
+    `;
+    return rows.map((r) => ({
+      nameSnapshot: r.name,
+      nameRuSnapshot: r.name_ru,
+      nameTmSnapshot: r.name_tm,
+      quantity: Number(r.quantity),
+      turnover: r.turnover.toFixed(2),
+    }));
+  }
+
+  /// How long the kitchen takes, measured the way the pass measures it: from
+  /// the order reaching the kitchen to the dish going up. Only dishes that
+  /// were actually put up on a screen can answer — a printer hears nothing
+  /// back, so a paper-only kitchen reports nothing here rather than a zero.
+  private async kitchen(branchId: string, from: Date, to: Date) {
+    const rows = await this.prisma.$queryRaw<
+      { cooked: bigint; avg_seconds: number | null }[]
+    >`
+      SELECT COUNT(*)                                                       AS cooked,
+             AVG(EXTRACT(EPOCH FROM (i.kitchen_ready_at - o.sent_at)))::float AS avg_seconds
+      FROM order_items i
+      JOIN orders o ON o.id = i.order_id
+      WHERE o.branch_id = ${branchId}::uuid
+        AND i.kitchen_ready_at IS NOT NULL
+        AND o.sent_at IS NOT NULL
+        AND i.kitchen_ready_at BETWEEN ${from} AND ${to}
+    `;
+    const row = rows[0];
+    const cooked = Number(row?.cooked ?? 0);
+    return {
+      cooked,
+      averageMinutes:
+        cooked === 0 || row?.avg_seconds == null
+          ? null
+          : Math.round(row.avg_seconds / 60),
+    };
+  }
+
+  /// What the kitchen would not make, and why. Counted where the refusal was
+  /// raised, not where it was settled: the reason belongs to the moment the
+  /// dish was turned down.
+  private async refusals(branchId: string, from: Date, to: Date) {
+    const rows = await this.prisma.orderItem.groupBy({
+      by: ['cancelReason'],
+      where: {
+        order: { branchId },
+        cancelRequestedAt: { gte: from, lte: to },
+      },
+      _count: { _all: true },
+    });
+    return rows
+      .map((r) => ({ reason: r.cancelReason ?? 'OTHER', count: r._count._all }))
+      .sort((a, b) => b.count - a.count);
+  }
+}
