@@ -17,6 +17,22 @@ export interface TableLessCounts {
   TAKEAWAY: { active: number; pending: number };
 }
 
+/// The dish an event is about, named in every language the order captured.
+///
+/// `changedItemName` stays the English snapshot so nothing that already reads
+/// it breaks; the other two ride alongside for clients that know the language
+/// their user is in. Without them a waiter with a Russian phone was told
+/// "Cappuccino is ready".
+export const changedItem = (item: {
+  nameSnapshot: string;
+  nameRuSnapshot?: string | null;
+  nameTmSnapshot?: string | null;
+}) => ({
+  changedItemName: item.nameSnapshot,
+  changedItemNameRu: item.nameRuSnapshot ?? null,
+  changedItemNameTm: item.nameTmSnapshot ?? null,
+});
+
 export type OrderEventType =
   | 'NEW_ORDER_PENDING'
   | 'ORDER_UPDATED'

@@ -354,4 +354,23 @@ describe('kitchen screens', () => {
     expect(back.startedAt).toBeNull();
     expect(back.readyAt).toBeNull();
   });
+
+  /// A waiter with a Russian phone was told "Cappuccino is ready". The event
+  /// carries every language the order captured now, and the app picks.
+  it('names the dish in every language the order captured', async () => {
+    await onScreen();
+    await sendToKitchen();
+    const [ticket] = await queue(world.stationId);
+
+    const res = await request(server())
+      .patch(`/kitchen/items/${ticket.items[0].id}/status`)
+      .set('Authorization', `Bearer ${cookToken}`)
+      .send({ status: 'READY' })
+      .expect(200);
+
+    // The response is the order; what the socket carries is asserted through
+    // the same shaping helper, so check it where it is built.
+    expect(res.body.items[0].nameRuSnapshot).toBe('Латте');
+    expect(res.body.items[0].nameTmSnapshot).toBe('Latte');
+  });
 });

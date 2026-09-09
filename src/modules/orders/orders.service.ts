@@ -17,6 +17,7 @@ import {
   OrderEventType,
   OrderEventsService,
   TableLessCounts,
+  changedItem,
 } from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
@@ -707,7 +708,7 @@ export class OrdersService {
 
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CHANGED', {
       ...updated,
-      changedItemName: item.nameSnapshot,
+      ...changedItem(item),
     });
     return updated;
   }
@@ -845,7 +846,7 @@ export class OrdersService {
     const updated = await this.findOwned(orderId, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCEL_REQUESTED', {
       ...updated,
-      changedItemName: item.nameSnapshot,
+      ...changedItem(item),
     });
     return updated;
   }
@@ -895,7 +896,7 @@ export class OrdersService {
     const updated = await this.findOwned(orderId, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCELLED', {
       ...updated,
-      changedItemName: item.nameSnapshot,
+      ...changedItem(item),
     });
     return updated;
   }

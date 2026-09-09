@@ -6,7 +6,10 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { OrderEventsService } from '../realtime/order-events.service';
+import {
+  OrderEventsService,
+  changedItem,
+} from '../realtime/order-events.service';
 import { RequestContext } from '../../common/types/request-context';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
@@ -417,7 +420,7 @@ export class KitchenService {
     await this.events.orderChanged(
       order,
       status === 'READY' ? 'ORDER_ITEM_READY' : 'ORDER_UPDATED',
-      { ...order, changedItemName: item.nameSnapshot },
+      { ...order, ...changedItem(item) },
     );
     // And for the other screens: two cooks on one station both see it taken.
     this.events.kitchenQueueChanged(ctx.branchId, item.orderId);
@@ -459,7 +462,7 @@ export class KitchenService {
     });
     await this.events.orderChanged(order, 'ORDER_ITEM_CANCEL_REQUESTED', {
       ...order,
-      changedItemName: item.nameSnapshot,
+      ...changedItem(item),
     });
     this.events.kitchenQueueChanged(ctx.branchId, item.orderId);
     return order;
