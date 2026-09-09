@@ -26,9 +26,10 @@ export class ReportsService {
   /// cannot disagree with each other halfway down the page.
   async summary(ctx: RequestContext, period: ReportPeriod = 'today') {
     const { from, to } = windowFor(period);
-    const [money, byHour, topDishes, kitchen, refusals] = await Promise.all([
+    const [money, byHour, byWeekday, topDishes, kitchen, refusals] = await Promise.all([
       this.money(ctx.branchId, from, to),
       this.byHour(ctx.branchId, from, to),
+      this.byWeekday(ctx.branchId, from, to),
       this.topDishes(ctx.branchId, from, to),
       this.kitchen(ctx.branchId, from, to),
       this.refusals(ctx.branchId, from, to),
@@ -40,6 +41,7 @@ export class ReportsService {
       to: to.toISOString(),
       money,
       byHour,
+      byWeekday,
       topDishes,
       kitchen: { ...kitchen, refusalsByReason: refusals },
     };
@@ -105,6 +107,33 @@ export class ReportsService {
     `;
     return rows.map((r) => ({
       hour: r.hour,
+      orders: Number(r.orders),
+      turnover: r.turnover.toFixed(2),
+    }));
+  }
+
+  /// Which days of the week carry the room. Monday is 1 and Sunday is 7, the
+  /// order a week is read in here.
+  ///
+  /// Over a single day this says little — one day is one weekday — but over a
+  /// month it answers the question the hourly chart cannot: which days are
+  /// worth staffing for.
+  private async byWeekday(branchId: string, from: Date, to: Date) {
+    const rows = await this.prisma.$queryRaw<
+      { weekday: number; orders: bigint; turnover: Prisma.Decimal }[]
+    >`
+      SELECT EXTRACT(ISODOW FROM closed_at)::int AS weekday,
+             COUNT(*)                            AS orders,
+             COALESCE(SUM(total), 0)             AS turnover
+      FROM orders
+      WHERE branch_id = ${branchId}::uuid
+        AND order_status = 'CLOSED'
+        AND closed_at BETWEEN ${from} AND ${to}
+      GROUP BY 1
+      ORDER BY 1
+    `;
+    return rows.map((r) => ({
+      weekday: r.weekday,
       orders: Number(r.orders),
       turnover: r.turnover.toFixed(2),
     }));

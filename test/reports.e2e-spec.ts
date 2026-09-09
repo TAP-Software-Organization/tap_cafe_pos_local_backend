@@ -51,6 +51,7 @@ describe('the summary report', () => {
         cancelledOrders: number;
       };
       byHour: { hour: number; orders: number; turnover: string }[];
+      byWeekday: { weekday: number; orders: number; turnover: string }[];
       topDishes: { nameSnapshot: string; quantity: number; turnover: string }[];
       kitchen: {
         cooked: number;
@@ -166,6 +167,27 @@ describe('the summary report', () => {
     // Hours nothing happened in are absent rather than zero-filled; the
     // screen draws the day, and empty is a shape it can draw.
     expect(hours).toHaveLength(2);
+  });
+
+  it('says which days of the week carry the room', async () => {
+    // Two different weekdays inside the month: one busy, one quiet.
+    const daysAgo = (d: number) => new Date(Date.now() - d * 24 * 3600_000);
+    const busy = daysAgo(2);
+    const quiet = daysAgo(5);
+    await closedOrder({ closedAt: busy, total: 20 });
+    await closedOrder({ closedAt: busy, total: 30 });
+    await closedOrder({ closedAt: quiet, total: 10 });
+
+    const days = (await summary('month')).byWeekday;
+
+    // Monday is 1 and Sunday is 7 — the order a week is read in.
+    const isoDow = (d: Date) => (d.getDay() === 0 ? 7 : d.getDay());
+    const busiest = days.find((d) => d.weekday === isoDow(busy));
+    expect(busiest?.orders).toBe(2);
+    expect(busiest?.turnover).toBe('50.00');
+    expect(days.find((d) => d.weekday === isoDow(quiet))?.orders).toBe(1);
+    // A weekday nothing happened on is absent, the same way an empty hour is.
+    expect(days).toHaveLength(2);
   });
 
   it('ranks what sold, in every language it was sold under', async () => {
