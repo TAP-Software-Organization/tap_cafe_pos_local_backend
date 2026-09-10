@@ -405,4 +405,45 @@ describe('reservations', () => {
     expect(booking.appCustomerId).toBe(customer.id);
     expect((await list()).some((b) => b.id === booking.id)).toBe(true);
   });
+
+  it('says when the kitchen will be told, so the card does not guess', () => {
+    // The lead is an environment variable on the server. A card working it out
+    // itself keeps saying 19:45 after someone moves it to half an hour.
+    return (async () => {
+      const { booking } = await arriveWithPreorder(at(4));
+      await request(server())
+        .post(`/reservations/${booking.id}/confirm`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+
+      const [card] = (await list()) as unknown as {
+        preorderDueAt: string | null;
+        reservedFor: string;
+      }[];
+
+      const lead =
+        new Date(card.reservedFor).getTime() -
+        new Date(card.preorderDueAt!).getTime();
+      expect(lead).toBe(15 * 60_000);
+    })();
+  });
+
+  it('has no hour to name once the food is on the pass', async () => {
+    const { booking } = await arriveWithPreorder(at(0.1));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    // Sent already — sentAt is the answer now, not a promise about later.
+    const [card] = (await list()) as unknown as { preorderDueAt: string | null }[];
+    expect(card.preorderDueAt).toBeNull();
+  });
+
+  it('promises nothing for a booking with no food behind it', async () => {
+    await book();
+
+    const [card] = (await list()) as unknown as { preorderDueAt: string | null }[];
+    expect(card.preorderDueAt).toBeNull();
+  });
 });

@@ -78,11 +78,12 @@ export class ReservationsService {
       ...(query.status ? { status: query.status } : {}),
     };
 
-    return this.prisma.reservation.findMany({
+    const rows = await this.prisma.reservation.findMany({
       where,
       include: RESERVATION_INCLUDE,
       orderBy: [{ reservedFor: 'asc' }, { createdAt: 'asc' }],
     });
+    return rows.map((row) => this.present(row));
   }
 
   async counts(branchId: string): Promise<ReservationCounts> {
@@ -152,7 +153,7 @@ export class ReservationsService {
     });
 
     await this.announce(updated, 'RESERVATION_UPDATED');
-    return updated;
+    return this.present(updated);
   }
 
   /// The floor has looked at the room and there is space.
@@ -170,7 +171,7 @@ export class ReservationsService {
     // kitchen still waits for the hour.
     await this.preorders.accept(booking);
     await this.announce(confirmed, 'RESERVATION_UPDATED');
-    return this.findOwned(id, ctx.branchId);
+    return this.present(await this.findOwned(id, ctx.branchId));
   }
 
   /// Turned down, or cancelled by the guest. The reason is kept with the
@@ -194,7 +195,7 @@ export class ReservationsService {
     // ordered.
     await this.preorders.cancel(booking, dto.reason ?? 'Бронь отменена');
     await this.announce(cancelled, 'RESERVATION_UPDATED');
-    return this.findOwned(id, ctx.branchId);
+    return this.present(await this.findOwned(id, ctx.branchId));
   }
 
   /// The guests have arrived and are at the table.
@@ -218,7 +219,7 @@ export class ReservationsService {
     // They are at the table: the hour has come, whatever the booking said.
     await this.preorders.sendNow(booking);
     await this.announce(seated, 'RESERVATION_UPDATED');
-    return this.findOwned(id, ctx.branchId);
+    return this.present(await this.findOwned(id, ctx.branchId));
   }
 
   /// Nobody came.
@@ -234,7 +235,28 @@ export class ReservationsService {
     await this.releaseTable(booking.tableId);
     await this.preorders.cancel(booking, 'Гость не пришёл');
     await this.announce(missed, 'RESERVATION_UPDATED');
-    return missed;
+    return this.present(missed);
+  }
+
+
+  /// A booking as the till reads it: the row, plus when the kitchen will hear
+  /// about the food attached to it.
+  ///
+  /// Null when there is nothing waiting — no preorder, one already sent (its
+  /// own sentAt says when), or one called off.
+  private present<T extends { reservedFor: Date; order: { orderStatus: string; sentAt: Date | null } | null }>(
+    booking: T,
+  ): T & { preorderDueAt: string | null } {
+    const waiting =
+      booking.order !== null &&
+      booking.order.sentAt === null &&
+      booking.order.orderStatus !== 'CANCELLED';
+    return {
+      ...booking,
+      preorderDueAt: waiting
+        ? this.preorders.dueAt(booking.reservedFor).toISOString()
+        : null,
+    };
   }
 
   /// Tell the till, with the numbers its card carries.
@@ -252,7 +274,7 @@ export class ReservationsService {
     await this.events.reservationChanged(
       booking.branchId,
       type,
-      full,
+      full ? this.present(full) : full,
       await this.counts(booking.branchId),
     );
   }

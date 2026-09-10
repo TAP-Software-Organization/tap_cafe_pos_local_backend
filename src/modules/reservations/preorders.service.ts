@@ -50,9 +50,17 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
 
   /// How long before the booking the kitchen hears about it. Long enough to
   /// cook, short enough that the food is not sitting on the pass going cold.
-  private readonly leadMinutes = Number(
-    process.env.PREORDER_KITCHEN_LEAD_MINUTES ?? 15,
-  );
+  readonly leadMinutes = Number(process.env.PREORDER_KITCHEN_LEAD_MINUTES ?? 15);
+
+  /// When the kitchen will be told about a booking at this hour.
+  ///
+  /// The till shows this on the booking card, so it is answered here rather
+  /// than worked out again on the tablet: the lead is an environment variable,
+  /// and a card doing its own arithmetic would keep saying 19:45 after someone
+  /// moved it to half an hour.
+  dueAt(reservedFor: Date): Date {
+    return new Date(reservedFor.getTime() - this.leadMinutes * 60_000);
+  }
 
   private timer: NodeJS.Timeout | null = null;
 
