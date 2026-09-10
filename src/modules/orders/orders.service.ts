@@ -19,7 +19,7 @@ import {
   TableLessCounts,
   changedItem,
 } from '../realtime/order-events.service';
-import { TablesService } from '../tables/tables.service';
+import { BookingHold, TablesService } from '../tables/tables.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
@@ -37,6 +37,11 @@ const EDITABLE_STATUSES = ['PENDING', 'OPEN'];
 /// Tickets now print by themselves, which moves an order to SENT_TO_KITCHEN
 /// while the guest is still at the table. Adding has to survive that, or the
 /// follow-up order the auto-printer is built for could never be taken.
+/// The clock as a room reads it: "19:30", in the branch's own time.
+function hhmm(at: Date): string {
+  return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+}
+
 const APPENDABLE_STATUSES = ['PENDING', 'OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
 /// Items can be marked served once the order is live in service — not while
 /// it's still a draft/pending, cancelled, or closed.
@@ -380,6 +385,7 @@ export class OrdersService {
       httpFail(400, 'deliveryAddress is required for a DELIVERY order');
     }
 
+    let hold: BookingHold | null = null;
     if (dto.orderType === 'DINE_IN') {
       if (!dto.tableId) {
         httpFail(400, 'tableId is required for a DINE_IN order');
@@ -412,6 +418,15 @@ export class OrdersService {
         await this.tables.markOccupied(dto.tableId);
         return active;
       }
+
+      // A table with a booking close enough stops taking anyone else — unless
+      // the waiter says to seat them anyway, in which case the till and the
+      // manager hear about it.
+      hold = await this.assertBookable(
+        ctx,
+        dto.tableId!,
+        dto.overrideBookingHold === true,
+      );
     }
 
     try {
@@ -456,6 +471,7 @@ export class OrdersService {
       this.autoPrint.schedule(created.id);
       await this.tables.markOccupied(withItems.tableId);
       await this.notifyOrderChanged(withItems, 'ORDER_UPDATED', withItems);
+      if (hold) await this.announceOverride(ctx, hold, withItems.orderNumber);
       return withItems;
     } catch (err) {
       // A duplicate order number should be unreachable now that numbers come
@@ -740,6 +756,49 @@ export class OrdersService {
   /// the kitchen is already making — because nothing about it has changed
   /// except where it is sitting. Only the table moves, which is also why this
   /// is not "close one order and open another": that would lose the round the
+  /// Whether this table can take a party right now, and the booking it is
+  /// holding if not.
+  ///
+  /// Refuses by default: a table two hours from its booking belongs to the
+  /// guests who booked it. `override` is the waiter saying they have looked at
+  /// the room and these guests will be gone in time — allowed, and reported.
+  private async assertBookable(
+    ctx: RequestContext,
+    tableId: string,
+    override: boolean,
+  ): Promise<BookingHold | null> {
+    const hold = await this.tables.bookingHold(tableId);
+    if (!hold) return null;
+    if (!override) {
+      httpFail(
+        409,
+        `"${hold.tableName}" is held for ${hold.customerName} at ${hhmm(hold.reservedFor)}`,
+      );
+    }
+    return hold;
+  }
+
+  /// Tell the till and the manager that a held table was taken anyway.
+  private async announceOverride(
+    ctx: RequestContext,
+    hold: BookingHold,
+    orderNumber: number | null,
+  ): Promise<void> {
+    const who = ctx.userId
+      ? await this.prisma.user.findUnique({
+          where: { id: ctx.userId },
+          select: { username: true },
+        })
+      : null;
+    await this.events.bookingHoldOverridden(ctx.branchId, {
+      tableName: hold.tableName,
+      customerName: hold.customerName,
+      reservedFor: hold.reservedFor,
+      orderNumber,
+      by: who?.username ?? null,
+    });
+  }
+
   /// kitchen is halfway through and give the guests a second bill.
   async moveToTable(ctx: RequestContext, orderId: string, dto: MoveOrderDto) {
     const order = await this.findOwned(orderId, ctx.branchId);
@@ -777,6 +836,11 @@ export class OrdersService {
     if (busy > 0) {
       httpFail(400, `"${target!.name}" already has an open bill`);
     }
+    const hold = await this.assertBookable(
+      ctx,
+      target!.id,
+      dto.overrideBookingHold === true,
+    );
 
     const from = await this.prisma.diningTable.findUniqueOrThrow({
       where: { id: order.tableId },
@@ -804,6 +868,7 @@ export class OrdersService {
 
     const moved = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
+    if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
   }
 

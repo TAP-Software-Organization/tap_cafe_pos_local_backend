@@ -4,6 +4,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
@@ -29,6 +30,17 @@ export class CreateOrderDto {
   @ValidateNested({ each: true })
   @Type(() => AddItemDto)
   items!: AddItemDto[];
+
+  /// Seat them even though a booking is holding this table.
+  ///
+  /// The waiter is in the room and can see whether these guests will be gone
+  /// before the booked ones arrive. Saying so explicitly is what separates a
+  /// judgement call from a mistake — and the till and the manager are told
+  /// either way.
+  @ApiProperty({ required: false, description: 'Seat despite a booking holding the table' })
+  @IsOptional()
+  @IsBoolean()
+  overrideBookingHold?: boolean;
 
   @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY'] })
   @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])

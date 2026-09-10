@@ -14,6 +14,22 @@ import { JoinTablesDto, SplitTablesDto } from './dto/join-tables.dto';
 import { ZERO } from '../../common/utils/money';
 import { Prisma } from '@prisma/client';
 
+
+/// A booking standing in the way of seating anyone else at a table.
+export interface BookingHold {
+  id: string;
+  reservedFor: Date;
+  customerName: string;
+  tableName: string;
+}
+
+/// How long before a booking a table stops taking anyone else.
+///
+/// Two hours by default: a party that sits down further out than that will
+/// have eaten and gone, and holding the table all afternoon for an evening
+/// booking is how a full room looks empty.
+const HOLD_MINUTES = Number(process.env.TABLE_HOLD_BEFORE_BOOKING_MINUTES ?? 120);
+
 const ACTIVE_ORDER_STATUSES_EXCLUDED = ['CLOSED', 'CANCELLED'] as const;
 
 /// Splits a name into digit and non-digit runs so "Table 2" sorts before
@@ -317,6 +333,61 @@ export class TablesService {
       data: { parentTableId: null, status: 'FREE' satisfies TableStatusValue },
     });
     for (const id of ids) this.realtime.notifyTableStatus(id, 'FREE');
+  }
+
+  /// The booking that holds this table right now, if any.
+  ///
+  /// A table is held from [HOLD_MINUTES] before the booking until the booking's
+  /// own window runs out. Outside that it takes walk-ins like any other table:
+  /// an evening booking should not cost the cafe its lunch.
+  ///
+  /// Returns the hold rather than throwing, because seating anyway is allowed —
+  /// the waiter can see the guests and the room, and the till is told after the
+  /// fact rather than standing in the way.
+  async bookingHold(tableId: string): Promise<BookingHold | null> {
+    const now = Date.now();
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      select: { id: true, name: true },
+    });
+    if (!table) return null;
+
+    // Everything that could be in the way: the window opens HOLD_MINUTES early
+    // and closes at reservedFor + durationMinutes, and the far end cannot be
+    // filtered in the query, so the candidates are narrowed by time and the
+    // exact overlap is settled here.
+    const candidates = await this.prisma.reservation.findMany({
+      where: {
+        tableId,
+        status: { in: ['PENDING', 'CONFIRMED'] },
+        reservedFor: {
+          gte: new Date(now - 10 * 60 * 60_000),
+          lte: new Date(now + HOLD_MINUTES * 60_000),
+        },
+      },
+      orderBy: { reservedFor: 'asc' },
+      select: {
+        id: true,
+        reservedFor: true,
+        durationMinutes: true,
+        customerNameSnapshot: true,
+      },
+    });
+
+    for (const booking of candidates) {
+      const from = booking.reservedFor.getTime() - HOLD_MINUTES * 60_000;
+      const to =
+        booking.reservedFor.getTime() + booking.durationMinutes * 60_000;
+      if (now >= from && now <= to) {
+        return {
+          id: booking.id,
+          reservedFor: booking.reservedFor,
+          customerName: booking.customerNameSnapshot,
+          tableName: table.name,
+        };
+      }
+    }
+    return null;
   }
 
   /// Called from order create — a live order means the table is in use.

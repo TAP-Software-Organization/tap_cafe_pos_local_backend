@@ -147,6 +147,41 @@ export class OrderEventsService {
     });
   }
 
+  /// A waiter has seated guests at a table a booking was holding.
+  ///
+  /// Not a refusal and not an error: the waiter is standing in the room and
+  /// can see whether the guests will be gone in time. But the till and the
+  /// manager own the booking, so they hear about it the moment it happens
+  /// rather than when the booked guests arrive to a taken table.
+  async bookingHoldOverridden(
+    branchId: string,
+    payload: {
+      tableName: string;
+      customerName: string;
+      reservedFor: Date;
+      orderNumber: number | null;
+      by: string | null;
+    },
+  ): Promise<void> {
+    const deskStaffIds = (
+      await this.prisma.userRole.findMany({
+        where: {
+          branchId,
+          isActive: true,
+          role: { isActive: true, name: { in: ['CASHIER', 'BRANCH_ADMIN'] } },
+          user: { isActive: true },
+        },
+        select: { userId: true },
+      })
+    ).map((r) => r.userId);
+    if (deskStaffIds.length === 0) return;
+
+    this.realtime.notifyUsers(deskStaffIds, {
+      type: 'TABLE_BOOKING_OVERRIDDEN',
+      hold: { ...payload, reservedFor: payload.reservedFor.toISOString() },
+    });
+  }
+
   /// Nudge every kitchen screen on the branch to re-read its queue.
   ///
   /// Deliberately just a nudge: which items belong to which station is a
