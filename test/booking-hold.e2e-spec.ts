@@ -60,9 +60,12 @@ describe('a table held for a booking', () => {
     const res = await seat().expect(409);
 
     // The refusal names who and when, or the waiter cannot explain it to the
-    // guests standing there.
-    expect(res.body.message).toContain('Maral');
-    expect(res.body.message).toContain('held');
+    // guests standing there — and it says so in fields, so the phone writes
+    // the sentence in its own language rather than showing English prose.
+    expect(res.body.error).toBe('TABLE_HELD_FOR_BOOKING');
+    expect(res.body.hold.customerName).toBe('Maral');
+    expect(res.body.hold.tableName).toBeTruthy();
+    expect(Date.parse(res.body.hold.reservedFor)).toBeGreaterThan(Date.now());
   });
 
   it('seats them anyway when the waiter says so', async () => {
@@ -103,7 +106,7 @@ describe('a table held for a booking', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({ tableId: world.assignedTableId })
       .expect(409);
-    expect(refused.body.message).toContain('Maral');
+    expect(refused.body.hold.customerName).toBe('Maral');
 
     await request(server())
       .patch(`/orders/${opened.body.id}/table`)

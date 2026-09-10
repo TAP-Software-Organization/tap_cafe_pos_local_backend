@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -770,9 +770,22 @@ export class OrdersService {
     const hold = await this.tables.bookingHold(tableId);
     if (!hold) return null;
     if (!override) {
-      httpFail(
+      // Structured, not just prose: the waiter's phone writes its own sentence
+      // in its own language, and needs the hour and the name to do it. The
+      // message stays for anything reading the API by hand.
+      throw new HttpException(
+        {
+          statusCode: 409,
+          error: 'TABLE_HELD_FOR_BOOKING',
+          message: `"${hold.tableName}" is held for ${hold.customerName} at ${hhmm(hold.reservedFor)}`,
+          hold: {
+            reservationId: hold.id,
+            tableName: hold.tableName,
+            customerName: hold.customerName,
+            reservedFor: hold.reservedFor.toISOString(),
+          },
+        },
         409,
-        `"${hold.tableName}" is held for ${hold.customerName} at ${hhmm(hold.reservedFor)}`,
       );
     }
     return hold;
