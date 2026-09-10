@@ -1110,6 +1110,10 @@ export class OrdersService {
       serviceChargePercent: order.taxPercent ?? 0,
       total: selection.total.toFixed(2),
       currency: 'TMT',
+      // Scan the receipt QR to add this bill to your app account (cashback).
+      // The order id is the same UUID that syncs to the cloud, so the cloud
+      // /claim/<id> resolves it.
+      qrUrl: `${process.env.MENU_BASE_URL || 'https://menu.shuglabilim.com'}/claim/${order.id}`,
     });
 
     if (branch.receiptPrinterIp) {

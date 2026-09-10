@@ -622,6 +622,22 @@ export function buildMoveTicket(params: {
 /// The guest's bill. Unlike a kitchen ticket this is a document a person
 /// checks against what they ate, so it carries prices, any discount that was
 /// applied, and a total that stands out from the lines above it.
+/// Native ESC/POS QR (`GS ( k`, model 2). Every command byte and the whole URL
+/// stay below 0x80 for a short ASCII link, so the sequence rides through
+/// `encodeTicket` unchanged. `len` is the stored-data length + 3 (< 256 here).
+function qrCommand(url: string, moduleSize = 6): string {
+  const k = `${GS}(k`;
+  const len = url.length + 3;
+  const b = (n: number) => String.fromCharCode(n & 0xff);
+  return (
+    `${k}\x04\x00\x31\x41\x32\x00` + // model 2
+    `${k}\x03\x00\x31\x43${b(moduleSize)}` + // module size
+    `${k}\x03\x00\x31\x45\x31` + // error correction: M
+    `${k}${b(len)}${b(len >> 8)}\x31\x50\x30${url}` + // store the URL
+    `${k}\x03\x00\x31\x51\x30` // print
+  );
+}
+
 export function buildReceipt(params: {
   branchName: string;
   orderNumber: number;
@@ -643,6 +659,9 @@ export function buildReceipt(params: {
   serviceChargePercent: number;
   total: string;
   currency: string;
+  /// A URL to print as a QR at the foot of the bill — the diner scans it to
+  /// add the order to their app account (cashback). Omit for no QR.
+  qrUrl?: string;
 }): string {
   const lang = params.lang;
   const lines = header(params.branchName, params.orderNumber, lang, params.tableLabel);
@@ -710,6 +729,12 @@ export function buildReceipt(params: {
       BOLD_OFF,
   );
   lines.push(tableBottom() + LINE_SPACING_DEFAULT);
+  if (params.qrUrl) {
+    lines.push('');
+    lines.push(ALIGN_CENTER + qrCommand(params.qrUrl));
+    lines.push('Skanla we bonus topla');
+    lines.push(ALIGN_LEFT);
+  }
   lines.push(ALIGN_CENTER + word('thanks', lang) + ALIGN_LEFT, FEED_AND_CUT);
   return lines.join('\n');
 }
