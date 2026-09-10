@@ -1345,6 +1345,12 @@ model Reservation {
   branchId              String            @map("branch_id") @db.Uuid
   tableId               String?           @map("table_id") @db.Uuid
   customerId            String?           @map("customer_id") @db.Uuid
+  /// Set when a guest booked from the qr menu at home, the way an online order
+  /// carries app_customer_id. A booking taken here leaves it null and knows the
+  /// guest by the snapshots below.
+  appCustomerId         String?           @map("app_customer_id") @db.Uuid
+  /// The food ordered ahead of the visit, if any. Priced and created on the
+  /// remote server and replicated here with the booking.
   orderId               String?           @unique @map("order_id") @db.Uuid
   customerNameSnapshot  String            @map("customer_name_snapshot") @db.VarChar(50)
   customerPhoneSnapshot String            @map("customer_phone_snapshot") @db.VarChar(20)
@@ -1362,9 +1368,11 @@ model Reservation {
   branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
   table         DiningTable? @relation(fields: [tableId], references: [id], onDelete: SetNull)
   customer      Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  appCustomer   AppCustomer? @relation(fields: [appCustomerId], references: [id], onDelete: SetNull)
   order         Order?       @relation(fields: [orderId], references: [id], onDelete: SetNull)
   createdByUser User?        @relation(fields: [createdBy], references: [id], onDelete: Restrict)
 
+  @@index([appCustomerId])
   @@map("reservations")
 }
 
@@ -1562,9 +1570,10 @@ model AppCustomer {
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  orders    Order[]
-  reviews   OrderReview[]
-  favorites CustomerFavorite[]
+  orders       Order[]
+  reviews      OrderReview[]
+  favorites    CustomerFavorite[]
+  reservations Reservation[]
 
   @@map("app_customers")
 }

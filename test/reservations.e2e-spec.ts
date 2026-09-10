@@ -73,6 +73,53 @@ describe('reservations', () => {
       },
     });
 
+
+  /// A booking made from home with the food chosen ahead of it: the remote
+  /// server prices the cart, creates a PENDING dine-in order and points the
+  /// booking at it. Both rows reach us by replication.
+  const arriveWithPreorder = async (reservedFor = at(4)) => {
+    const order = await fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        orderNumber: Math.floor(Math.random() * 100000),
+        orderType: 'DINE_IN',
+        orderStatus: 'PENDING',
+        subtotal: 40,
+        total: 40,
+        note: 'Preorder for a reservation',
+        items: {
+          create: {
+            itemType: 'DISH',
+            dishId: world.dishId,
+            nameSnapshot: 'Latte',
+            priceSnapshot: 20,
+            unitPrice: 20,
+            totalPrice: 40,
+            quantity: 2,
+          },
+        },
+      },
+    });
+    const booking = await fixture.prisma.reservation.create({
+      data: {
+        branchId: world.branchId,
+        customerNameSnapshot: 'Maral',
+        customerPhoneSnapshot: '+99365111111',
+        guestsCount: 2,
+        reservedFor: new Date(reservedFor),
+        status: 'PENDING',
+        createdBy: null,
+        tableId: world.assignedTableId,
+        orderId: order.id,
+      },
+    });
+    return { booking, order };
+  };
+
+  const orderNow = (id: string) =>
+    fixture.prisma.order.findUniqueOrThrow({ where: { id } });
+
   it('takes a booking at the till, already confirmed', async () => {
     const res = await book().expect(201);
 
@@ -247,5 +294,115 @@ describe('reservations', () => {
       .get('/reservations')
       .set('Authorization', `Bearer ${cookToken}`)
       .expect(403);
+  });
+
+  it('shows the till what was ordered ahead of the booking', async () => {
+    await arriveWithPreorder();
+
+    const [card] = (await list()) as unknown as {
+      order: { total: string; items: { nameSnapshot: string; quantity: number }[] } | null;
+    }[];
+
+    // Confirming a booking blind to the nine dishes behind it is how a
+    // kitchen gets ambushed.
+    expect(card.order?.items).toHaveLength(1);
+    expect(card.order?.items[0].nameSnapshot).toBe('Latte');
+    expect(card.order?.items[0].quantity).toBe(2);
+  });
+
+  it('accepts the food when it accepts the booking, without cooking it', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    // No longer a request nobody answered...
+    expect(after.orderStatus).toBe('OPEN');
+    // ...but the pass hears nothing for another few hours.
+    expect(after.sentAt).toBeNull();
+  });
+
+  it('sends a preorder to the kitchen when its hour has nearly come', async () => {
+    // Inside the lead window: the guests are practically at the door.
+    const { booking, order } = await arriveWithPreorder(at(0.1));
+
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(after.sentAt).not.toBeNull();
+  });
+
+  it('starts cooking as soon as the guests actually sit down', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    // Early or not, they are at the table — the clock stops mattering.
+    expect((await orderNow(order.id)).orderStatus).toBe('SENT_TO_KITCHEN');
+  });
+
+  it('cancels the food with the booking', async () => {
+    const { booking, order } = await arriveWithPreorder();
+
+    await request(server())
+      .post(`/reservations/${booking.id}/cancel`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'Гость передумал' })
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('CANCELLED');
+    expect(after.cancelledReason).toBe('Гость передумал');
+  });
+
+  it('drops the food when nobody comes', async () => {
+    const { booking, order } = await arriveWithPreorder();
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    await request(server())
+      .post(`/reservations/${booking.id}/no-show`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    expect((await orderNow(order.id)).orderStatus).toBe('CANCELLED');
+  });
+
+  it('keeps a booking a guest made from home, with the guest on it', async () => {
+    // The remote server started sending this column; without it here the whole
+    // replication batch behind the booking fails to land.
+    const customer = await fixture.prisma.appCustomer.create({
+      data: { phone: '+99365999999', name: 'Maral' },
+    });
+    const booking = await fixture.prisma.reservation.create({
+      data: {
+        branchId: world.branchId,
+        customerNameSnapshot: 'Maral',
+        customerPhoneSnapshot: '+99365999999',
+        reservedFor: new Date(at(3)),
+        status: 'PENDING',
+        createdBy: null,
+        appCustomerId: customer.id,
+      },
+    });
+
+    expect(booking.appCustomerId).toBe(customer.id);
+    expect((await list()).some((b) => b.id === booking.id)).toBe(true);
   });
 });

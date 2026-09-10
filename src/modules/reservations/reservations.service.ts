@@ -5,6 +5,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import { RequestContext } from '../../common/types/request-context';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
+import { PreordersService } from './preorders.service';
 import {
   CancelReservationDto,
   CreateReservationDto,
@@ -22,6 +23,31 @@ export interface ReservationCounts {
 const RESERVATION_INCLUDE = {
   table: { select: { id: true, name: true } },
   customer: { select: { id: true, fullName: true, phone: true } },
+  /// The food ordered ahead of the visit, when there is any. The till has to
+  /// see it before it says yes: a booking for two with nine dishes behind it
+  /// is a different answer from a booking for two.
+  order: {
+    select: {
+      id: true,
+      orderNumber: true,
+      orderStatus: true,
+      total: true,
+      sentAt: true,
+      items: {
+        where: { cancelledAt: null },
+        select: {
+          id: true,
+          nameSnapshot: true,
+          nameRuSnapshot: true,
+          nameTmSnapshot: true,
+          quantity: true,
+          totalPrice: true,
+          note: true,
+        },
+        orderBy: [{ roundNumber: 'asc' }, { sortOrder: 'asc' }],
+      },
+    },
+  },
 } satisfies Prisma.ReservationInclude;
 
 /// Statuses a booking can still be worked on from. The rest are history.
@@ -35,6 +61,7 @@ export class ReservationsService {
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
     private readonly tables: TablesService,
+    private readonly preorders: PreordersService,
   ) {}
 
   /// The book, oldest booking first. Defaults to everything from the start of
@@ -139,8 +166,11 @@ export class ReservationsService {
       data: { status: 'CONFIRMED' },
       include: RESERVATION_INCLUDE,
     });
+    // Saying yes to the booking says yes to the food that came with it. The
+    // kitchen still waits for the hour.
+    await this.preorders.accept(booking);
     await this.announce(confirmed, 'RESERVATION_UPDATED');
-    return confirmed;
+    return this.findOwned(id, ctx.branchId);
   }
 
   /// Turned down, or cancelled by the guest. The reason is kept with the
@@ -160,8 +190,11 @@ export class ReservationsService {
     // The table is only held while a booking is live, so letting one go
     // releases it.
     await this.releaseTable(booking.tableId);
+    // Food ordered ahead of a booking nobody is coming to is food nobody
+    // ordered.
+    await this.preorders.cancel(booking, dto.reason ?? 'Бронь отменена');
     await this.announce(cancelled, 'RESERVATION_UPDATED');
-    return cancelled;
+    return this.findOwned(id, ctx.branchId);
   }
 
   /// The guests have arrived and are at the table.
@@ -182,8 +215,10 @@ export class ReservationsService {
       include: RESERVATION_INCLUDE,
     });
     await this.tables.markOccupied(booking.tableId);
+    // They are at the table: the hour has come, whatever the booking said.
+    await this.preorders.sendNow(booking);
     await this.announce(seated, 'RESERVATION_UPDATED');
-    return seated;
+    return this.findOwned(id, ctx.branchId);
   }
 
   /// Nobody came.
@@ -197,6 +232,7 @@ export class ReservationsService {
       include: RESERVATION_INCLUDE,
     });
     await this.releaseTable(booking.tableId);
+    await this.preorders.cancel(booking, 'Гость не пришёл');
     await this.announce(missed, 'RESERVATION_UPDATED');
     return missed;
   }
