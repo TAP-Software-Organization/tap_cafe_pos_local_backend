@@ -44,12 +44,29 @@ describe('auto-printing kitchen tickets', () => {
       include: { items: true },
     });
 
-  it('leaves a new order OPEN until the ticket goes out', async () => {
-    const orderId = await openOrder();
+  /// The ticket goes out on a timer of its own, so the test waits for it
+  /// rather than assuming the exact tick it lands on.
+  async function settled(id: string) {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const order = await reload(id);
+      if (order.orderStatus === 'SENT_TO_KITCHEN') return order;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return reload(id);
+  }
 
-    const order = await reload(orderId);
-    expect(order.orderStatus).toBe('OPEN');
-    expect(order.items[0].printedAt).toBeNull();
+  it('prints a new order without anyone waiting for it', async () => {
+    // The cafe's own setting: no pause at all.
+    const previous = process.env.KITCHEN_TICKET_QUIET_MS;
+    process.env.KITCHEN_TICKET_QUIET_MS = '0';
+    const orderId = await openOrder();
+    process.env.KITCHEN_TICKET_QUIET_MS = previous;
+
+    // No quiet period any more: the pass hears about a walk-in as it is
+    // ordered, not half a minute later.
+    const order = await settled(orderId);
+    expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(order.items[0].printedAt).not.toBeNull();
   });
 
   it('moves the order to SENT_TO_KITCHEN once everything is printed', async () => {
@@ -132,16 +149,38 @@ describe('auto-printing kitchen tickets', () => {
   });
 
   it('does nothing for a cancelled order', async () => {
-    const orderId = await openOrder();
-    await request(fixture.app.getHttpServer())
-      .post(`/orders/${orderId}/cancel`)
-      .set('Authorization', `Bearer ${token}`)
-      .send({ reason: 'test' })
-      .expect(201);
+    // Built straight in the database rather than opened and then cancelled:
+    // with no quiet period an order opened through the API is on paper before
+    // the cancel could arrive, which is the point of removing the pause.
+    const cancelled = await fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        shiftId: world.shiftId,
+        tableId: world.otherTableId,
+        orderNumber: 998,
+        orderType: 'DINE_IN',
+        orderStatus: 'CANCELLED',
+        items: {
+          create: [
+            {
+              itemType: 'DISH',
+              dishId: world.dishId,
+              nameSnapshot: 'Latte',
+              priceSnapshot: 10,
+              quantity: 1,
+              unitPrice: 10,
+              totalPrice: 10,
+              kitchenStationId: world.stationId,
+            },
+          ],
+        },
+      },
+    });
 
-    await autoPrint.flush(orderId);
+    await autoPrint.flush(cancelled.id);
 
-    const order = await reload(orderId);
+    const order = await reload(cancelled.id);
     expect(order.orderStatus).toBe('CANCELLED');
     expect(order.items[0].printedAt).toBeNull();
   });

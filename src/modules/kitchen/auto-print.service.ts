@@ -3,10 +3,21 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { KitchenService } from './kitchen.service';
 
-/// How long the order has to sit still before its ticket goes out. A waiter
-/// taps dishes in one after another; without the pause the kitchen would get a
-/// separate slip per dish.
-const QUIET_PERIOD_MS = 30_000;
+/// How long the order has to sit still before its ticket goes out.
+///
+/// None by default: the kitchen should see a walk-in the moment it is ordered,
+/// and half a minute of nothing happening is half a minute the pass is not
+/// cooking. The pause existed because a waiter tapping dishes one after
+/// another would have produced a slip per dish — the waiter's app now sends
+/// the whole tray in one request, so there is nothing left to batch.
+///
+/// KITCHEN_TICKET_QUIET_MS brings it back for anyone who still adds dishes one
+/// at a time.
+/// Read per call rather than at import, so a test can set it around the app it
+/// builds.
+function quietPeriodMs(): number {
+  return Number(process.env.KITCHEN_TICKET_QUIET_MS ?? 0);
+}
 
 /// A printer that is merely unplugged for a moment should not cost the kitchen
 /// the order, so a failed ticket is retried before anyone is told.
@@ -48,7 +59,7 @@ export class AutoPrintService implements OnModuleInit {
 
   /// Restart the quiet period for an order. Called every time its contents
   /// change, so a waiter still adding dishes keeps pushing the ticket back.
-  schedule(orderId: string, delayMs: number = QUIET_PERIOD_MS): void {
+  schedule(orderId: string, delayMs: number = quietPeriodMs()): void {
     // Fresh activity on the order is a reason to try again, and to let staff
     // be told again if it still cannot print.
     this.alerted.delete(orderId);

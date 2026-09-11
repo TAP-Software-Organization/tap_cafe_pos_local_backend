@@ -15,6 +15,13 @@ export class AppFixture {
   private tables: string[] = [];
 
   async start(): Promise<void> {
+    // Tickets go out with no pause in a real cafe. A suite that let them fire
+    // on their own timer would race every test that looks at an order between
+    // opening it and sending it, so here the pause is put back and `flush` is
+    // the only thing that prints. The spec that covers printing straight away
+    // sets this to zero for itself.
+    process.env.KITCHEN_TICKET_QUIET_MS ??= '30000';
+
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
