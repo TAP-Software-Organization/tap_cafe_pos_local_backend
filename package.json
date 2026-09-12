@@ -1,7 +1,7 @@
 {
   "name": "cafe-pos-local-backend",
   "version": "0.1.0",
-  "description": "Cafe POS local backend \u2014 single-process NestJS + Prisma + PostgreSQL, runs on in-cafe hardware, no internet dependency, no sync yet",
+  "description": "Cafe POS local backend — single-process NestJS + Prisma + PostgreSQL, runs on in-cafe hardware, no internet dependency, no sync yet",
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
@@ -41,6 +41,7 @@
     "@nestjs/throttler": "^6.2.1",
     "@nestjs/websockets": "^11.0.1",
     "@prisma/client": "^6.2.1",
+    "@types/pngjs": "^6.0.5",
     "bcrypt": "^5.1.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
@@ -51,6 +52,7 @@
     "pg": "^8.23.0",
     "pino-http": "^10.3.0",
     "pino-pretty": "^11.2.2",
+    "pngjs": "^7.0.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "socket.io": "^4.8.0",

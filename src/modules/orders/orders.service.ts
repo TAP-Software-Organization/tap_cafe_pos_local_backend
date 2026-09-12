@@ -11,7 +11,8 @@ import {
 } from '../promotions/promotion-engine';
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
-import { buildReceipt, isTicketLang, named, sendTicket } from '../kitchen/escpos-printer';
+import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
+import { buildReceipt, encodeTicket, isTicketLang, named, sendTicket } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import {
   OrderEventType,
@@ -163,6 +164,7 @@ export class OrdersService {
     private readonly autoPrint: AutoPrintService,
     private readonly events: OrderEventsService,
     private readonly tables: TablesService,
+    private readonly receiptLogo: ReceiptLogoService,
   ) {}
 
   /// Paged, filtered and searched on the server.
@@ -1195,10 +1197,17 @@ export class OrdersService {
     });
 
     if (branch.receiptPrinterIp) {
+      // The cafe's logo goes on the paper ahead of everything else, when the
+      // cafe has given us one. Binary, so the text is encoded separately and
+      // the two are handed to the socket as bytes.
+      const logo = await this.receiptLogo.command();
+      const paper = logo
+        ? Buffer.concat([logo, encodeTicket(receipt)])
+        : receipt;
       const result = await sendTicket(
         branch.receiptPrinterIp,
         branch.receiptPrinterPort,
-        receipt,
+        paper,
       );
       if (!result.success) {
         this.logger.warn(

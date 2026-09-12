@@ -853,10 +853,15 @@ export function blockingFault(status: PrinterStatus): string | null {
 
 /// Best-effort raw TCP send — a printer being offline should never block
 /// the kitchen from cooking. Callers log/inspect the result but never throw.
+/// Sends a ticket, text or raw bytes.
+///
+/// A Buffer goes out untouched: a raster logo is binary, and running it
+/// through the CP866 table would turn every byte above 0x7f into a question
+/// mark — a page of noise instead of a picture.
 export function sendTicket(
   ip: string,
   port: number,
-  ticket: string,
+  ticket: string | Buffer,
   timeoutMs = 3000,
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
@@ -876,7 +881,8 @@ export function sendTicket(
       finish({ success: false, error: err.message });
     });
     socket.connect(port, ip, () => {
-      socket.write(encodeTicket(ticket), (err) => {
+      const payload = Buffer.isBuffer(ticket) ? ticket : encodeTicket(ticket);
+      socket.write(payload, (err) => {
         if (err) finish({ success: false, error: err.message });
         else finish({ success: true });
       });

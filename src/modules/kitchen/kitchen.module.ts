@@ -3,11 +3,13 @@ import { RealtimeModule } from '../realtime/realtime.module';
 import { AutoPrintService } from './auto-print.service';
 import { KitchenController } from './kitchen.controller';
 import { KitchenService } from './kitchen.service';
+import { ReceiptLogoController } from './receipt-logo.controller';
+import { ReceiptLogoService } from './receipt-logo.service';
 
 @Module({
   imports: [RealtimeModule],
-  controllers: [KitchenController],
-  providers: [KitchenService, AutoPrintService],
-  exports: [KitchenService, AutoPrintService],
+  controllers: [KitchenController, ReceiptLogoController],
+  providers: [KitchenService, AutoPrintService, ReceiptLogoService],
+  exports: [KitchenService, AutoPrintService, ReceiptLogoService],
 })
 export class KitchenModule {}
