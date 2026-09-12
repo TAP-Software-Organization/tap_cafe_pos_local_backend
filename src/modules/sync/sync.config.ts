@@ -20,6 +20,14 @@ export interface SyncConfig {
   /** This node's branch id. When set, the client only pulls remote changes
    *  scoped to this branch (downstream isolation on a shared remote). */
   branchId?: string;
+  /**
+   * Base URL the remote serves image files from, e.g.
+   * https://api.example.com/media. The `images` table rows sync like any other,
+   * but the file bytes live on the remote's disk — the mirror downloads them
+   * here so photos render on the cafe LAN with no internet. Defaults to the
+   * remote origin + /media when only REMOTE_SYNC_URL is set.
+   */
+  remoteMediaUrl?: string;
   /** Max outbox rows shipped/applied per batch. */
   batchSize: number;
   /** Idle gap between upstream drains when the outbox is empty (ms). */
@@ -64,6 +72,7 @@ export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfi
     remoteUrl: env.REMOTE_SYNC_URL?.replace(/\/+$/, ''),
     branchToken: env.BRANCH_SYNC_TOKEN,
     branchId: env.SYNC_BRANCH_ID,
+    remoteMediaUrl: resolveMediaUrl(env.REMOTE_MEDIA_URL, env.REMOTE_SYNC_URL),
     batchSize: Number(env.SYNC_BATCH_SIZE ?? 200),
     pushIntervalMs: Number(env.SYNC_PUSH_INTERVAL_MS ?? 500),
     longPollSeconds: Number(env.SYNC_LONGPOLL_SECONDS ?? 25),
@@ -72,4 +81,20 @@ export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfi
     socketCatchUpMs: Number(env.SYNC_SOCKET_CATCHUP_MS ?? 60000),
     databaseUrl: env.DATABASE_URL,
   };
+}
+
+/**
+ * Where to download image files from. An explicit REMOTE_MEDIA_URL wins;
+ * otherwise fall back to the sync remote's origin + /media, which is how the
+ * remote serves its media tree. Returns undefined when neither is set (the
+ * mirror then no-ops rather than guessing).
+ */
+function resolveMediaUrl(explicit?: string, remoteSyncUrl?: string): string | undefined {
+  if (explicit) return explicit.replace(/\/+$/, '');
+  if (!remoteSyncUrl) return undefined;
+  try {
+    return `${new URL(remoteSyncUrl).origin}/media`;
+  } catch {
+    return undefined;
+  }
 }

@@ -8,6 +8,7 @@ import { SyncGateway } from './sync.gateway';
 import { SyncController } from './sync.controller';
 import { SetupController } from './setup.controller';
 import { ProvisioningService } from './provisioning.service';
+import { ImageMirrorService } from './image-mirror.service';
 import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
 
 /**
@@ -38,7 +39,8 @@ import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
     SyncClientService,
     SyncGateway,
     ProvisioningService,
+    ImageMirrorService,
   ],
-  exports: [SyncEngineService, SyncClientService, SyncTokensService],
+  exports: [SyncEngineService, SyncClientService, SyncTokensService, ImageMirrorService],
 })
 export class SyncModule {}

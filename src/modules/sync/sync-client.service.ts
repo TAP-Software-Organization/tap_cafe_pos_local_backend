@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { SyncEngineService } from './sync-engine.service';
 import { SyncNotifyService } from './sync-notify.service';
+import { ImageMirrorService } from './image-mirror.service';
 import { HttpSyncTransport } from './sync-http.transport';
 import { SocketSyncTransport } from './sync-socket.transport';
 import { SYNC_CONFIG } from './sync.config';
@@ -37,6 +38,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly engine: SyncEngineService,
     private readonly notify: SyncNotifyService,
+    private readonly images: ImageMirrorService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -84,6 +86,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.transport.onReconnect(() => {
       this.kick();
       void this.catchUp();
+      void this.images.reconcile(); // repair any downloads missed while offline
     });
 
     await this.transport.start();
@@ -93,6 +96,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
     void this.pushLoop();
     void this.pullLoop();
+
+    // Catch up any image files this branch is missing, so photos render offline.
+    void this.images.reconcile();
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
@@ -243,6 +249,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     if (!res?.entries?.length) return;
     const entries = res.entries.map(fromWire);
     const applied = await this.engine.apply(entries);
+    // Pull down any image files these rows reference (fire-and-forget).
+    void this.images.onEntries(entries);
     // On a partial failure, only advance as far as actually landed, so the
     // rest is re-delivered rather than skipped. But never *rewind*: a batch
     // that fails on its very first entry reports throughId 0 (nothing landed),

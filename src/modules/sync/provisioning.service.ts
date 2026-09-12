@@ -1,6 +1,7 @@
 import { BadGatewayException, Inject, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { SyncClientService } from './sync-client.service';
 import { SyncEngineService } from './sync-engine.service';
+import { ImageMirrorService } from './image-mirror.service';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 
@@ -23,6 +24,7 @@ export class ProvisioningService {
   constructor(
     private readonly client: SyncClientService,
     private readonly engine: SyncEngineService,
+    private readonly images: ImageMirrorService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -57,6 +59,7 @@ export class ProvisioningService {
     this.log.warn(`provisioning box for branch ${body.branchName} (${body.branchId}) — wiping local data`);
     await this.client.stop();
     await this.engine.resetForProvision();
+    await this.images.clearLocal(); // drop the previous branch's photos
     this.client.applyProvisionedConfig({
       branchId: body.branchId,
       branchToken: body.syncToken,
