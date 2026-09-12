@@ -271,6 +271,53 @@ export class SyncEngineService {
     this.log.warn('sync: local data wiped and cursor reset for re-provision');
   }
 
+  /**
+   * Load a branch snapshot from the remote in one shot — the fast, consistent
+   * alternative to replaying the whole change-log from cursor 0. Runs in a
+   * single transaction under `session_replication_role = replica` so foreign
+   * keys and the capture trigger are off: rows load in any order without FK
+   * jams and nothing echoes back to the remote as local writes. Each row is
+   * also recorded in sync_row_state (origin 'remote') so a later bootstrap
+   * won't mistake snapshot data for local-authored rows and push it back.
+   * Finally the pull cursor is set to the snapshot's, so live sync resumes from
+   * there. Expects an already-reset (empty) database.
+   */
+  async applySnapshot(snap: { cursor: string; tables: { name: string; rows: unknown[] }[] }): Promise<number> {
+    let total = 0;
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL session_replication_role = replica`);
+        for (const t of snap.tables) {
+          if (!/^[a-z_]+$/.test(t.name)) continue; // only our own table names
+          const rows = t.rows ?? [];
+          if (rows.length === 0) continue;
+          const json = JSON.stringify(rows);
+          await tx.$executeRawUnsafe(
+            `INSERT INTO "${t.name}" SELECT * FROM jsonb_populate_recordset(NULL::"${t.name}", $1::jsonb)`,
+            json,
+          );
+          await tx.$executeRawUnsafe(
+            `INSERT INTO sync_row_state(table_name, row_pk, row_version, updated_at, origin)
+               SELECT $2, sync_pick(elem, sync_pk_cols($2)), 1, now(), 'remote'
+               FROM jsonb_array_elements($1::jsonb) elem
+             ON CONFLICT (table_name, row_pk) DO NOTHING`,
+            json,
+            t.name,
+          );
+          total += rows.length;
+        }
+        await tx.$executeRawUnsafe(
+          `UPDATE sync_state SET last_pulled_cursor = $1::bigint, last_pushed_id = 0,
+                 last_error = NULL, updated_at = now() WHERE id = 'singleton'`,
+          String(snap.cursor),
+        );
+      },
+      { timeout: 180_000 },
+    );
+    this.log.warn(`sync: applied snapshot — ${total} rows across ${snap.tables.length} tables, cursor=${snap.cursor}`);
+    return total;
+  }
+
   async getStatus(): Promise<SyncStatus> {
     const [state] = await this.prisma.$queryRawUnsafe<any[]>(`SELECT * FROM sync_state WHERE id = 'singleton'`);
     const pending = await this.pendingCount();

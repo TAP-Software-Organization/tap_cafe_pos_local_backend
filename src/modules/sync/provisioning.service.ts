@@ -66,7 +66,20 @@ export class ProvisioningService {
       branchName: body.branchName,
       mediaUrl: body.mediaUrl,
     });
-    await this.client.start(); // bootstrap + pull the new branch from zero
+
+    // Bootstrap from a consistent snapshot of the branch's current state rather
+    // than replaying the whole remote change-log — instant, no orphan/FK jams,
+    // and only this branch's data. Falls back to a from-zero pull if the remote
+    // is too old to offer a snapshot.
+    const snap = await this.fetchSnapshot(body.syncToken);
+    if (snap) {
+      const n = await this.engine.applySnapshot(snap);
+      this.log.warn(`provisioning: applied snapshot (${n} rows) for branch ${body.branchName}`);
+    } else {
+      this.log.warn('provisioning: no snapshot available — falling back to full pull from zero');
+    }
+
+    await this.client.start(); // live sync from the snapshot cursor (or zero)
 
     return {
       needsBranch: false as const,
@@ -74,6 +87,27 @@ export class ProvisioningService {
       branchName: body.branchName,
       tenantName: body.tenantName ?? null,
     };
+  }
+
+  /** Pull the branch snapshot from the remote sync surface. Returns null if the
+   *  endpoint is absent (older remote) so provisioning can fall back. */
+  private async fetchSnapshot(
+    branchToken: string,
+  ): Promise<{ cursor: string; tables: { name: string; rows: unknown[] }[] } | null> {
+    try {
+      const res = await fetch(`${this.cfg.remoteUrl}/sync/snapshot`, {
+        headers: { Authorization: `Bearer ${branchToken}` },
+      });
+      if (res.status === 404) return null; // remote predates snapshot support
+      if (!res.ok) {
+        this.log.warn(`snapshot fetch failed (${res.status}) — will pull from zero`);
+        return null;
+      }
+      return (await res.json()) as { cursor: string; tables: { name: string; rows: unknown[] }[] };
+    } catch (e: any) {
+      this.log.warn(`snapshot fetch error: ${e?.message ?? e} — will pull from zero`);
+      return null;
+    }
   }
 
   async status() {
