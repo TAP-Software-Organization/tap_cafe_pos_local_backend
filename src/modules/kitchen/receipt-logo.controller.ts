@@ -1,7 +1,9 @@
-import { Body, Controller, Delete, Get, Post, Res } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, Post, Res, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { IsString } from 'class-validator';
+import { AuthGuard } from '../../common/guards/auth.guard';
+import { PermissionGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { httpFail } from '../../common/utils/http-fail';
 import { ReceiptLogoService } from './receipt-logo.service';
@@ -14,6 +16,8 @@ class SaveLogoDto {
 }
 
 @ApiTags('printers')
+@ApiBearerAuth()
+@UseGuards(AuthGuard, PermissionGuard)
 @Controller('printers/receipt-logo')
 export class ReceiptLogoController {
   constructor(private readonly logo: ReceiptLogoService) {}

@@ -12,6 +12,13 @@ import { AppModule } from './app.module';
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
+  // The receipt logo is posted as a base64 PNG in a JSON body; express's 100KB
+  // default rejects any real logo with 413 (base64 adds ~33% on top). Lift the
+  // JSON/urlencoded limit to 5MB — comfortably above the logo service's own 2MB
+  // cap, which then does the actual size check with a clear message.
+  app.useBodyParser('json', { limit: '5mb' });
+  app.useBodyParser('urlencoded', { limit: '5mb', extended: true });
+
   // Ensure Socket.IO shares the same HTTP server (required for Nest gateways).
   app.useWebSocketAdapter(new IoAdapter(app));
 
