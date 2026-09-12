@@ -5,3 +5,11 @@ coverage/
 *.log
 .DS_Store
 generated/
+
+# Per-branch image cache downloaded by the sync image mirror (ImageMirrorService).
+# The committed seed images under dishes/ categories/ combos/ extras/ stay tracked.
+/public/images/*/
+!/public/images/categories/
+!/public/images/combos/
+!/public/images/dishes/
+!/public/images/extras/
