@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { existsSync } from 'fs';
-import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { SYNC_CONFIG } from './sync.config';
@@ -142,9 +142,25 @@ export class ImageMirrorService {
     }
   }
 
-  /** Wipe the mirrored files — used when a box is re-provisioned to a new branch. */
+  /**
+   * Drop the mirrored per-branch caches when a box is re-provisioned to a new
+   * branch. Only the downloaded `<branchId>/…` folders are removed — the flat
+   * seed folders (dishes/categories/combos/extras) ship with the app and are
+   * left in place.
+   */
   async clearLocal(): Promise<void> {
-    await rm(this.localRoot(), { recursive: true, force: true }).catch(() => undefined);
+    const seed = new Set(['dishes', 'categories', 'combos', 'extras']);
+    let entries: string[] = [];
+    try {
+      entries = await readdir(this.localRoot());
+    } catch {
+      return; // nothing mirrored yet
+    }
+    await Promise.all(
+      entries
+        .filter((name) => !seed.has(name))
+        .map((name) => rm(join(this.localRoot(), name), { recursive: true, force: true }).catch(() => undefined)),
+    );
   }
 
   // ---------------------------------------------------------------------
