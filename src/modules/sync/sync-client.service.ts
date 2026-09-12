@@ -119,11 +119,20 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   /** Persist a branch + token from provisioning and point the live config at
    *  it. Callers reset the database and call {@link restart} afterwards. */
-  applyProvisionedConfig(c: { branchId: string; branchToken: string; branchName?: string; remoteUrl?: string }) {
+  applyProvisionedConfig(c: {
+    branchId: string;
+    branchToken: string;
+    branchName?: string;
+    remoteUrl?: string;
+    mediaUrl?: string;
+  }) {
     fs.writeFileSync(this.configPath(), JSON.stringify(c, null, 2), 'utf8');
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
     if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
+    // The server tells us where its media lives — the media host is not the
+    // sync host, so this cannot be derived from remoteUrl.
+    if (c.mediaUrl) this.cfg.remoteMediaUrl = c.mediaUrl.replace(/\/+$/, '');
   }
 
   /** The persisted provisioning record (branch id/name), or null if the box
@@ -146,6 +155,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       if (c.branchId) this.cfg.branchId = c.branchId;
       if (c.branchToken) this.cfg.branchToken = c.branchToken;
       if (c.remoteUrl) this.cfg.remoteUrl = String(c.remoteUrl).replace(/\/+$/, '');
+      if (c.mediaUrl) this.cfg.remoteMediaUrl = String(c.mediaUrl).replace(/\/+$/, '');
       this.log.log(`sync: using provisioned config (branch ${this.cfg.branchId})`);
     } catch {
       // No persisted config — fall back to whatever env provided.

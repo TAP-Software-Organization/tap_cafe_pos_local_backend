@@ -64,6 +64,7 @@ export class ProvisioningService {
       branchId: body.branchId,
       branchToken: body.syncToken,
       branchName: body.branchName,
+      mediaUrl: body.mediaUrl,
     });
     await this.client.start(); // bootstrap + pull the new branch from zero
 
