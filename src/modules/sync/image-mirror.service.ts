@@ -67,6 +67,37 @@ export class ImageMirrorService {
     return join(this.localRoot(), img.folderName, `${img.id}.${img.ext}`);
   }
 
+  /**
+   * The images this box should hold: those its own branch's menu references —
+   * dish/category/combo photos, the branch logo/cover, and any variant children
+   * of them. A cafe box is one branch, so mirroring another branch's photos
+   * (the sync feed is not branch-scoped for the images table) would waste disk
+   * and bandwidth for pictures it can never show.
+   *
+   * With no branch configured we fall back to every image, so a non-provisioned
+   * or test setup still works.
+   */
+  private async branchImages(): Promise<ImageRef[]> {
+    const branchId = this.cfg.branchId;
+    if (!branchId) {
+      return this.prisma.image.findMany({ select: { id: true, folderName: true, ext: true } });
+    }
+    const referenced = `(
+      SELECT image_id FROM dishes     WHERE branch_id = $1::uuid AND image_id IS NOT NULL
+      UNION SELECT image_id FROM categories WHERE branch_id = $1::uuid AND image_id IS NOT NULL
+      UNION SELECT image_id FROM combos      WHERE branch_id = $1::uuid AND image_id IS NOT NULL
+      UNION SELECT logo_image_id  FROM branches WHERE id = $1::uuid AND logo_image_id  IS NOT NULL
+      UNION SELECT cover_image_id FROM branches WHERE id = $1::uuid AND cover_image_id IS NOT NULL
+    )`;
+    return this.prisma.$queryRawUnsafe<ImageRef[]>(
+      `SELECT i.id, i.folder_name AS "folderName", i.ext
+         FROM images i
+        WHERE i.id IN ${referenced}
+           OR i.parent_image_id IN ${referenced}`,
+      branchId,
+    );
+  }
+
   /** Download the images referenced by a freshly applied batch, if any. */
   async onEntries(entries: OutboxEntry[]): Promise<void> {
     const base = this.mediaBase();
@@ -76,7 +107,7 @@ export class ImageMirrorService {
       if (e.tableName !== 'images') continue;
       if (e.op === 'DELETE' || !e.payload) continue; // orphan files are harmless; a sweep can prune later
       const ref = this.refFromPayload(e.payload);
-      if (ref) wanted.push(ref);
+      if (ref && this.isMyBranch(ref)) wanted.push(ref);
     }
     if (wanted.length) await this.download(base, wanted);
   }
@@ -97,9 +128,7 @@ export class ImageMirrorService {
     try {
       do {
         this.sweepQueued = false;
-        const all = await this.prisma.image.findMany({
-          select: { id: true, folderName: true, ext: true },
-        });
+        const all = await this.branchImages();
         const missing = all.filter((i) => !existsSync(this.localPath(i)));
         if (missing.length) {
           const { ok, fail } = await this.download(base, missing);
@@ -211,6 +240,20 @@ export class ImageMirrorService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * On the live path we can't cheaply join to menu tables (the referencing row
+   * may not have been applied yet), so scope by the folder convention: the
+   * remote stores a branch's images under "<branchId>/<kind>". A flat folder
+   * (no "/") is shared seed / a local upload — kept. Anything under a different
+   * branch's prefix is skipped; the next {@link reconcile} is the authority.
+   */
+  private isMyBranch(ref: ImageRef): boolean {
+    const branchId = this.cfg.branchId;
+    if (!branchId) return true;
+    if (!ref.folderName.includes('/')) return true; // flat (seed / local upload)
+    return ref.folderName.startsWith(`${branchId}/`);
   }
 
   private refFromPayload(p: Record<string, unknown>): ImageRef | null {
