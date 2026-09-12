@@ -250,6 +250,27 @@ export class SyncEngineService {
     return n;
   }
 
+  /**
+   * Wipe all local business data and reset the pull cursor so the next
+   * connection re-fetches a freshly provisioned branch from zero. Sync
+   * bookkeeping is cleared too — TRUNCATE does not fire the row-capture
+   * trigger, so nothing is queued back to the remote as deletes.
+   */
+  async resetForProvision(): Promise<void> {
+    const rows = await this.prisma.$queryRawUnsafe<{ tablename: string }[]>(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public'
+         AND tablename <> '_prisma_migrations'
+         AND tablename NOT LIKE 'sync_%'`,
+    );
+    const tables = rows.map((r) => `"${r.tablename}"`).join(', ');
+    if (tables) await this.prisma.$executeRawUnsafe(`TRUNCATE ${tables} RESTART IDENTITY CASCADE`);
+    await this.prisma.$executeRawUnsafe(`TRUNCATE sync_outbox, sync_row_state, sync_conflicts RESTART IDENTITY`);
+    await this.prisma.$executeRawUnsafe(
+      `UPDATE sync_state SET last_pulled_cursor = 0, last_pushed_id = 0, last_error = NULL, updated_at = now() WHERE id = 'singleton'`,
+    );
+    this.log.warn('sync: local data wiped and cursor reset for re-provision');
+  }
+
   async getStatus(): Promise<SyncStatus> {
     const [state] = await this.prisma.$queryRawUnsafe<any[]>(`SELECT * FROM sync_state WHERE id = 'singleton'`);
     const pending = await this.pendingCount();

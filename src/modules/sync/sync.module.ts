@@ -6,6 +6,8 @@ import { SyncNotifyService } from './sync-notify.service';
 import { SyncTokensService } from './sync-tokens.service';
 import { SyncGateway } from './sync.gateway';
 import { SyncController } from './sync.controller';
+import { SetupController } from './setup.controller';
+import { ProvisioningService } from './provisioning.service';
 import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
 
 /**
@@ -24,7 +26,7 @@ import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
  */
 @Module({
   imports: [PrismaModule],
-  controllers: [SyncController],
+  controllers: [SyncController, SetupController],
   providers: [
     {
       provide: SYNC_CONFIG,
@@ -35,6 +37,7 @@ import { buildSyncConfig, SYNC_CONFIG } from './sync.config';
     SyncTokensService,
     SyncClientService,
     SyncGateway,
+    ProvisioningService,
   ],
   exports: [SyncEngineService, SyncClientService, SyncTokensService],
 })

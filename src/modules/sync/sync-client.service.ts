@@ -1,4 +1,6 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
 import { SyncEngineService } from './sync-engine.service';
 import { SyncNotifyService } from './sync-notify.service';
 import { HttpSyncTransport } from './sync-http.transport';
@@ -39,6 +41,28 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit() {
+    // A box provisioned through the app keeps its branch + token on disk; that
+    // overrides whatever env shipped with the build.
+    this.loadPersistedConfig();
+
+    if (this.cfg.role === 'client' && this.cfg.enabled) {
+      // Drain the instant a local write lands. Set up once — the LISTEN session
+      // outlives branch switches, so it must not be re-registered on restart.
+      await this.notify.start(this.cfg.databaseUrl).catch(() => false);
+      this.notify.on((node) => {
+        if (node === this.cfg.selfNode) this.kick();
+      });
+    }
+
+    await this.start();
+  }
+
+  /**
+   * (Re)start the push/pull loops for the current config. Safe to call again
+   * after {@link stop} — provisioning switches branch mid-process by resetting
+   * the database, pointing the config at the new branch, and calling this.
+   */
+  async start() {
     if (this.cfg.role !== 'client' || !this.cfg.enabled) {
       this.log.log(`sync client disabled (role=${this.cfg.role}, enabled=${this.cfg.enabled})`);
       return;
@@ -47,17 +71,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       this.log.warn('sync client not started: REMOTE_SYNC_URL / BRANCH_SYNC_TOKEN not set');
       return;
     }
+    this.stopped = false;
 
     // Initial full sync of any pre-existing rows, then run forever.
     await this.engine.bootstrap().catch((e) => this.log.error(`bootstrap: ${e.message}`));
-
-    // Drain the instant a local write lands, rather than on the next tick of a
-    // timer. Writes the peer authored arrive tagged with the peer's node and
-    // must not wake the push loop — they are not ours to ship back.
-    await this.notify.start(this.cfg.databaseUrl).catch(() => false);
-    this.notify.on((node) => {
-      if (node === this.cfg.selfNode) this.kick();
-    });
 
     this.transport = this.cfg.transport === 'http'
       ? new HttpSyncTransport(this.cfg)
@@ -71,17 +88,66 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
     await this.transport.start();
     this.log.log(
-      `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode})`,
+      `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode}, branch=${this.cfg.branchId})`,
     );
 
     void this.pushLoop();
     void this.pullLoop();
   }
 
-  async onModuleDestroy() {
+  /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
+  async stop() {
     this.stopped = true;
     this.pushWake?.();
-    this.transport?.stop();
+    try {
+      this.transport?.stop();
+    } catch {}
+    this.transport = undefined;
+  }
+
+  async restart() {
+    await this.stop();
+    await this.sleep(200);
+    await this.start();
+  }
+
+  /** Persist a branch + token from provisioning and point the live config at
+   *  it. Callers reset the database and call {@link restart} afterwards. */
+  applyProvisionedConfig(c: { branchId: string; branchToken: string; branchName?: string; remoteUrl?: string }) {
+    fs.writeFileSync(this.configPath(), JSON.stringify(c, null, 2), 'utf8');
+    this.cfg.branchId = c.branchId;
+    this.cfg.branchToken = c.branchToken;
+    if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
+  }
+
+  /** The persisted provisioning record (branch id/name), or null if the box
+   *  has never been provisioned through the app. */
+  readProvisioned(): { branchId?: string; branchName?: string } | null {
+    try {
+      return JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  private configPath(): string {
+    return process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+  }
+
+  private loadPersistedConfig() {
+    try {
+      const c = JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
+      if (c.branchId) this.cfg.branchId = c.branchId;
+      if (c.branchToken) this.cfg.branchToken = c.branchToken;
+      if (c.remoteUrl) this.cfg.remoteUrl = String(c.remoteUrl).replace(/\/+$/, '');
+      this.log.log(`sync: using provisioned config (branch ${this.cfg.branchId})`);
+    } catch {
+      // No persisted config — fall back to whatever env provided.
+    }
+  }
+
+  async onModuleDestroy() {
+    await this.stop();
   }
 
   /** Nudge the push loop to drain right now. */
