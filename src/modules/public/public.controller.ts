@@ -6,6 +6,8 @@ import {
   Post,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
@@ -87,7 +89,12 @@ export class PublicController {
   /// the till, working from its token, saw a full menu. Name the branch
   /// instead, and say so plainly when there is nothing to name.
   private async localBranchCtx(): Promise<RequestContext> {
-    const configured = process.env.LOCAL_BRANCH_ID ?? process.env.SYNC_BRANCH_ID;
+    // A box provisioned through the app keeps its branch in sync-config.json,
+    // which overrides env — the same precedence the sync client and auth use.
+    // Without this, provisioning to a new branch would leave the public menu
+    // pointed at whatever branch shipped in env.
+    const configured =
+      this.provisionedBranchId() ?? process.env.LOCAL_BRANCH_ID ?? process.env.SYNC_BRANCH_ID;
 
     if (configured) {
       const branch = await this.prisma.branch.findUnique({ where: { id: configured } });
@@ -113,5 +120,19 @@ export class PublicController {
     }
     const [branch] = branches;
     return { userId: '', tenantId: branch.tenantId, branchId: branch.id, roleId: '' };
+  }
+
+  /// The branch a box was provisioned for through the app (sync-config.json),
+  /// or null if it runs on env alone. Same source the sync client and
+  /// AuthService use, so all three agree on which branch this install serves.
+  private provisionedBranchId(): string | null {
+    try {
+      const p = process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+      const c = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (c.branchId) return String(c.branchId);
+    } catch {
+      // no provisioned config
+    }
+    return null;
   }
 }
