@@ -63,12 +63,18 @@ export class PermissionGuard implements CanActivate {
     const roleGrant = await this.prisma.userRole.findFirst({
       where: {
         userId: ctx.userId,
-        branchId: ctx.branchId,
         isActive: true,
         role: {
           isActive: true,
           rolePermissions: { some: { permissionId: permission.id } },
         },
+        // A role assigned to this branch, or a company-scope role (no branch)
+        // for this branch's tenant — the tenant owner running one of their
+        // branches. Matches the login scoping in AuthService.
+        OR: [
+          { branchId: ctx.branchId },
+          { branchId: null, tenantId: ctx.tenantId },
+        ],
       },
     });
     return !!roleGrant;

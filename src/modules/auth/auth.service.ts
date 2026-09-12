@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { randomBytes, createHash } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import dayjs from 'dayjs';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
@@ -124,26 +126,50 @@ export class AuthService {
     return [...granted];
   }
 
-  /// A local install only ever holds one branch's worth of roles, so unlike
-  /// remote there's no select-role step — the user's first active
-  /// BRANCH-scope role assignment is used directly. Revisit if a single
-  /// local user ever legitimately needs two roles at the one branch.
+  /// A local install only ever serves one branch — the one it is provisioned
+  /// for. Two kinds of login are accepted for it:
+  ///   - a BRANCH-scope role assigned to this very branch (cashier, waiter,
+  ///     branch admin), used directly; and
+  ///   - a COMPANY-scope role (the tenant owner/admin) for the tenant that
+  ///     owns this branch — scoped down to this branch on the way in, so an
+  ///     owner can run any of their branches' tills without a per-branch user.
   private async issueTokensForUser(
     userId: string,
   ): Promise<TokenPair & { mustChangePin: boolean }> {
-    const userRole = await this.prisma.userRole.findFirst({
+    const roles = await this.prisma.userRole.findMany({
       where: { userId, isActive: true, role: { isActive: true } },
       orderBy: { createdAt: 'asc' },
     });
-    if (!userRole || !userRole.tenantId || !userRole.branchId) {
-      throw new UnauthorizedException('User has no active role at a branch');
+
+    const localBranchId = this.localBranchId();
+    const branch = localBranchId
+      ? await this.prisma.branch.findUnique({
+          where: { id: localBranchId },
+          select: { tenantId: true },
+        })
+      : null;
+
+    // Prefer a role assigned to this exact branch; otherwise accept a
+    // company-scope role for this branch's tenant and scope it to the branch.
+    const branchRole = roles.find((r) => r.branchId && r.branchId === localBranchId);
+    const companyRole = roles.find(
+      (r) => !r.branchId && r.tenantId && branch && r.tenantId === branch.tenantId,
+    );
+    const chosen = branchRole ?? companyRole;
+
+    if (!chosen || !chosen.tenantId) {
+      throw new UnauthorizedException('User has no active role for this branch');
+    }
+    const effectiveBranchId = chosen.branchId ?? localBranchId;
+    if (!effectiveBranchId) {
+      throw new UnauthorizedException('User has no active role for this branch');
     }
 
     const payload: RequestContext = {
       userId,
-      tenantId: userRole.tenantId,
-      branchId: userRole.branchId,
-      roleId: userRole.roleId,
+      tenantId: chosen.tenantId,
+      branchId: effectiveBranchId,
+      roleId: chosen.roleId,
     };
 
     const accessToken = await this.jwtService.signAsync(payload);
@@ -151,6 +177,20 @@ export class AuthService {
     const user = await this.prisma.user.findUniqueOrThrow({ where: { id: userId } });
 
     return { accessToken, refreshToken, mustChangePin: user.mustChangePin };
+  }
+
+  /// The branch this box is provisioned for. A box provisioned through the app
+  /// keeps it in sync-config.json (which overrides env); otherwise it comes
+  /// from SYNC_BRANCH_ID. Same resolution the sync client uses.
+  private localBranchId(): string | null {
+    try {
+      const p = process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+      const c = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (c.branchId) return String(c.branchId);
+    } catch {
+      // no provisioned config — fall back to env
+    }
+    return process.env.SYNC_BRANCH_ID || null;
   }
 
   private async issueRefreshToken(userId: string): Promise<string> {
