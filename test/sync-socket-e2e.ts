@@ -20,6 +20,7 @@ import { PrismaModule } from '../src/common/prisma/prisma.module';
 import { SyncModule } from '../src/modules/sync/sync.module';
 import { SyncEngineService } from '../src/modules/sync/sync-engine.service';
 import { SyncNotifyService } from '../src/modules/sync/sync-notify.service';
+import { ImageMirrorService } from '../src/modules/sync/image-mirror.service';
 import { SyncClientService } from '../src/modules/sync/sync-client.service';
 import type { SyncConfig } from '../src/modules/sync/sync.config';
 
@@ -114,7 +115,13 @@ async function main() {
   };
   const clientEngine = new SyncEngineService(local as any, clientCfg);
   const clientNotify = new SyncNotifyService();
-  const client = new SyncClientService(clientEngine, clientNotify, clientCfg);
+  const clientImages = new ImageMirrorService(local as any, clientCfg);
+  const client = new SyncClientService(
+    clientEngine,
+    clientNotify,
+    clientImages,
+    clientCfg,
+  );
   await client.onModuleInit();
   await sleep(800); // let the socket connect and the first catch-up land
 
