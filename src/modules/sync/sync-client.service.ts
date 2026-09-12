@@ -87,6 +87,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       this.kick();
       void this.catchUp();
       void this.images.reconcile(); // repair any downloads missed while offline
+      void this.images.reconcileUpstream(); // and any uploads missed while offline
     });
 
     await this.transport.start();
@@ -97,8 +98,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     void this.pushLoop();
     void this.pullLoop();
 
-    // Catch up any image files this branch is missing, so photos render offline.
+    // Catch up any image files this branch is missing, so photos render offline,
+    // and push up any locally-authored photo the remote is still missing.
     void this.images.reconcile();
+    void this.images.reconcileUpstream();
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
@@ -201,8 +204,11 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const res = await this.transport.push(this.cfg.selfNode, batch.map(toWire));
     const ackId = BigInt(res.ackId);
     // Mark only through what the peer acknowledged; anything beyond is retried.
-    const acked = batch.filter((e) => e.id <= ackId).map((e) => e.id);
+    const ackedEntries = batch.filter((e) => e.id <= ackId);
+    const acked = ackedEntries.map((e) => e.id);
     await this.engine.markSynced(acked);
+    // Upload the files for any image rows we just pushed (fire-and-forget).
+    void this.images.uploadForEntries(ackedEntries);
     await this.engine.patchState({
       lastPushedId: acked.length ? acked[acked.length - 1] : undefined,
       lastPushAt: new Date(),

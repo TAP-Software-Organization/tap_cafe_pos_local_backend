@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { existsSync } from 'fs';
-import { mkdir, rename, rm, writeFile } from 'fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { SYNC_CONFIG } from './sync.config';
@@ -39,6 +39,8 @@ export class ImageMirrorService {
   private readonly concurrency = 6;
   private sweeping = false;
   private sweepQueued = false;
+  private uploading = false;
+  private uploadQueued = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -114,6 +116,101 @@ export class ImageMirrorService {
   /** Wipe the mirrored files — used when a box is re-provisioned to a new branch. */
   async clearLocal(): Promise<void> {
     await rm(this.localRoot(), { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  // ---------------------------------------------------------------------
+  // Upstream: a photo created on this box → the remote's media tree
+  // ---------------------------------------------------------------------
+
+  /** Upload the files for image rows this box just pushed, so a dish created
+   *  offline shows its photo everywhere once the box is back online. */
+  async uploadForEntries(entries: OutboxEntry[]): Promise<void> {
+    if (!this.canUpload()) return;
+    for (const e of entries) {
+      if (e.tableName !== 'images' || e.op === 'DELETE' || !e.payload) continue;
+      const ref = this.refFromPayload(e.payload);
+      if (ref) await this.uploadOne(ref);
+    }
+  }
+
+  /**
+   * Push up any locally-authored image whose file the remote is still missing.
+   * Backfills photos created before this feature, or whose upload failed after
+   * the row had already synced. Single-flight, same as {@link reconcile}.
+   *
+   * Only images this box authored are considered: those use a flat folder
+   * (dishes/categories/…), whereas files pulled from the remote live under
+   * "<branchId>/<kind>" and are the remote's to serve, not ours to push back.
+   */
+  async reconcileUpstream(): Promise<void> {
+    if (this.uploading) {
+      this.uploadQueued = true;
+      return;
+    }
+    if (!this.canUpload()) return;
+    const mediaBase = this.mediaBase();
+    this.uploading = true;
+    try {
+      do {
+        this.uploadQueued = false;
+        const all = await this.prisma.image.findMany({
+          select: { id: true, folderName: true, ext: true },
+        });
+        const mine = all.filter((i) => !i.folderName.includes('/') && existsSync(this.localPath(i)));
+        let up = 0;
+        let fail = 0;
+        for (const ref of mine) {
+          if (mediaBase && (await this.remoteHas(mediaBase, ref))) continue; // already there
+          (await this.uploadOne(ref)) ? up++ : fail++;
+        }
+        if (up || fail) this.log.log(`image mirror ↑: ${up} uploaded, ${fail} pending`);
+      } while (this.uploadQueued);
+    } catch (e: any) {
+      this.log.warn(`image upstream sweep: ${e?.message ?? e}`);
+    } finally {
+      this.uploading = false;
+    }
+  }
+
+  private canUpload(): boolean {
+    return !!this.cfg.remoteUrl && !!this.cfg.branchToken;
+  }
+
+  /** Is the file already on the remote's media host? */
+  private async remoteHas(mediaBase: string, ref: ImageRef): Promise<boolean> {
+    try {
+      const res = await fetch(`${mediaBase}/${ref.folderName}/${ref.id}.${ref.ext}`, { method: 'HEAD' });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** POST one file to the remote sync host's media endpoint. */
+  private async uploadOne(ref: ImageRef): Promise<boolean> {
+    const src = this.localPath(ref);
+    if (!existsSync(src)) return false; // can't upload what we don't have
+    const base = this.cfg.remoteUrl; // the sync host accepts the upload (writes the media tree)
+    if (!base || !this.cfg.branchToken) return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30_000);
+    try {
+      const buf = await readFile(src);
+      const form = new FormData();
+      form.append('file', new Blob([buf]), `${ref.id}.${ref.ext}`);
+      const q = `folder=${encodeURIComponent(ref.folderName)}&id=${encodeURIComponent(ref.id)}&ext=${encodeURIComponent(ref.ext)}`;
+      const res = await fetch(`${base}/sync/media?${q}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.cfg.branchToken}` },
+        body: form,
+        signal: ctrl.signal,
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private refFromPayload(p: Record<string, unknown>): ImageRef | null {
