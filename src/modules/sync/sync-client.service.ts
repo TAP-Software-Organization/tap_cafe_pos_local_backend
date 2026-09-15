@@ -262,6 +262,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async applyIncoming(res: PullResponse): Promise<void> {
+    if (res?.reset) return this.onReset();
     if (!res?.entries?.length) return;
     const entries = res.entries.map(fromWire);
     const applied = await this.engine.apply(entries);
@@ -280,6 +281,21 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       ...(stalled ? {} : { lastPulledCursor: next }),
     });
     if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
+  }
+
+  /**
+   * The remote pruned history past our cursor, so we can't catch up
+   * incrementally without a gap. Applying `applySnapshot` in place would need
+   * an empty database (it INSERTs, not upserts) and could drop this box's own
+   * un-pushed writes — so we don't auto-wipe. We surface it loudly and hold;
+   * the box is re-provisioned (owner login) to bootstrap a fresh snapshot. The
+   * throttle keeps an HTTP client from spinning on the immediate reset reply.
+   */
+  private async onReset(): Promise<void> {
+    const msg = 'fell behind the remote retention window — re-provision this box to bootstrap a fresh snapshot';
+    this.log.error(`sync: RESET from remote — ${msg}`);
+    await this.engine.patchState({ lastPullAt: new Date(), lastError: `sync: ${msg}` });
+    await this.sleep(this.cfg.reconnectMs);
   }
 
   // ---------------------------------------------------------------------

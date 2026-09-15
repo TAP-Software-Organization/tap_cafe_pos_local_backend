@@ -39,6 +39,9 @@ export interface PullResponse {
   entries: WireEntry[];
   /** Cursor to pass as `since` on the next pull. */
   nextCursor: string;
+  /** The remote pruned past our cursor: we can't catch up incrementally and
+   *  must re-bootstrap from a snapshot (re-provision this box). */
+  reset?: boolean;
 }
 
 export interface ApplyResult {
