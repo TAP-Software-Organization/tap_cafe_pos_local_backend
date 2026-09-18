@@ -262,6 +262,19 @@ describe('the receipt', () => {
     expect(printed).not.toContain('Service');
   });
 
+  it('gives the courier a number to call, on a delivery bill', () => {
+    const printed = receipt({
+      deliveryAddress: 'Ashgabat, Garassyzlyk shayoly 145',
+      customerPhone: '+99363310313',
+    });
+    expect(printed).toContain('Phone: +99363310313');
+    expect(printed).toContain('Garassyzlyk');
+  });
+
+  it('does not print a phone back at a guest sitting in the room', () => {
+    expect(receipt()).not.toContain('Phone');
+  });
+
   it('wraps a delivery address rather than cutting it short', () => {
     const printed = receipt({
       deliveryAddress: 'Ashgabat, Garassyzlyk shayoly 145, flat 12, second entrance',
@@ -574,5 +587,42 @@ describe('names as they were ordered', () => {
     // The columns are nullable for exactly this: orders taken before the
     // migration have only the one name.
     expect(named({ nameSnapshot: 'Cake' }, 'tm')).toBe('Cake');
+  });
+});
+
+describe('where the order is going', () => {
+  const kitchen = (
+    overrides: Partial<Parameters<typeof buildTicket>[0]> = {},
+  ) =>
+    buildTicket({
+      stationName: 'Hot line',
+      orderNumber: 7,
+      lang: 'ru',
+      items: [{ name: 'Plov', quantity: 1, details: [], note: null }],
+      ...overrides,
+    });
+
+  it('says DELIVERY on the kitchen ticket of a courier order', () => {
+    expect(kitchen({ orderType: 'DELIVERY' })).toContain('** ДОСТАВКА **');
+  });
+
+  it('says the hall when the plate goes to a table', () => {
+    // An order with no table is not automatically a delivery, so the ticket
+    // says which it is rather than leaving the pass to infer it.
+    expect(kitchen({ orderType: 'DINE_IN', tableLabel: 'Стол 3' })).toContain('** В ЗАЛ **');
+  });
+
+  it('tells takeaway apart from delivery', () => {
+    expect(kitchen({ orderType: 'TAKEAWAY' })).toContain('** С СОБОЙ **');
+  });
+
+  it('prints the type in the printer\'s own language', () => {
+    expect(kitchen({ lang: 'en', orderType: 'DELIVERY' })).toContain('** DELIVERY **');
+    expect(kitchen({ lang: 'tm', orderType: 'DELIVERY' })).toContain('** ELTIP BERMEK **');
+  });
+
+  it('leaves the ticket as it was when nobody said', () => {
+    const printed = kitchen();
+    expect(printed).not.toContain('**');
   });
 });

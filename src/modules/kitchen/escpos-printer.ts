@@ -72,6 +72,9 @@ const WORDS = {
   total: { en: 'TOTAL', ru: 'ИТОГО', tm: 'JEMI' },
   thanks: { en: 'Thank you!', ru: 'Спасибо!', tm: 'Sag boluň!' },
   deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
+  dineIn: { en: 'DINE-IN', ru: 'В ЗАЛ', tm: 'ZALDA' },
+  takeaway: { en: 'TAKEAWAY', ru: 'С СОБОЙ', tm: 'ÖZI BILEN' },
+  phone: { en: 'Phone', ru: 'Телефон', tm: 'Telefon' },
   cancel: { en: '** CANCEL **', ru: '** ОТМЕНА **', tm: '** GOÝBOLSUN **' },
   doNotMake: { en: 'DO NOT MAKE', ru: 'НЕ ГОТОВИТЬ', tm: 'TAÝÝARLAMAŇ' },
   reason: { en: 'Reason', ru: 'Причина', tm: 'Sebäbi' },
@@ -353,6 +356,14 @@ function stamp(at: Date = new Date()): string {
   );
 }
 
+/// Where the order is going. A cook reads the rail in seconds and has to tell
+/// a table from a courier bag without hunting for the table number — and an
+/// order with no table is not automatically a delivery, it can be takeaway.
+export type TicketOrderType = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+
+const orderTypeWord = (type: TicketOrderType, lang: TicketLang) =>
+  word(type === 'DELIVERY' ? 'deliveryTo' : type === 'TAKEAWAY' ? 'takeaway' : 'dineIn', lang);
+
 /// `Order #12` and the table it belongs to, as one line the eye can scan.
 const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =>
   `${word('order', lang)} #${orderNumber}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
@@ -471,6 +482,8 @@ export function buildTicket(params: {
   orderNumber: number;
   lang: TicketLang;
   tableLabel?: string;
+  /// Hall, counter or courier. Printed loud under the order number.
+  orderType?: TicketOrderType;
   items: KitchenLine[];
   /// What the guest asked for about the order as a whole — not about any one
   /// dish. It reached the bill and never the kitchen, which is the one place
@@ -479,6 +492,15 @@ export function buildTicket(params: {
 }): string {
   const lang = params.lang;
   const lines = header(params.stationName, params.orderNumber, lang, params.tableLabel);
+
+  if (params.orderType) {
+    lines.push(
+      ALIGN_CENTER + SIZE_TALL + BOLD_ON +
+        `** ${orderTypeWord(params.orderType, lang)} **` +
+        BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
+    );
+    lines.push(rule('='));
+  }
 
   lines.push(LINE_SPACING_TIGHT + kitchenTop());
   lines.push(
@@ -652,6 +674,9 @@ export function buildReceipt(params: {
   }[];
   /// Set on a delivery order; printed under the header so the courier has it.
   deliveryAddress?: string | null;
+  /// The number the courier calls when they are at the door. Printed with the
+  /// address, on a delivery bill only.
+  customerPhone?: string | null;
   deliveryFee?: string;
   subtotal: string;
   discountTotal: string;
@@ -666,11 +691,14 @@ export function buildReceipt(params: {
   const lang = params.lang;
   const lines = header(params.branchName, params.orderNumber, lang, params.tableLabel);
 
-  if (params.deliveryAddress) {
+  if (params.deliveryAddress || params.customerPhone) {
     lines.push(BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
     // Wrapped to the roll rather than truncated — half an address is worse
     // than no address.
-    lines.push(...wrap(sanitize(params.deliveryAddress)));
+    if (params.deliveryAddress) lines.push(...wrap(sanitize(params.deliveryAddress)));
+    if (params.customerPhone) {
+      lines.push(BOLD_ON + `${word('phone', lang)}: ${sanitize(params.customerPhone)}` + BOLD_OFF);
+    }
     lines.push(rule());
   }
 

@@ -1,4 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Test } from '@nestjs/testing';
 import { PrismaClient } from '@prisma/client';
 import { JwtService } from '@nestjs/jwt';
@@ -21,6 +23,14 @@ export class AppFixture {
     // the only thing that prints. The spec that covers printing straight away
     // sets this to zero for itself.
     process.env.KITCHEN_TICKET_QUIET_MS ??= '30000';
+
+    // A box that has been provisioned keeps its branch in sync-config.json at
+    // the working directory, and the app reads it ahead of the environment.
+    // Run the suite on such a box and every test inherits that cafe's branch —
+    // the public-endpoint specs fail on a machine that is simply in use. Point
+    // the lookup at a path that does not exist so the tests get the empty box
+    // they describe.
+    process.env.SYNC_CONFIG_PATH ??= join(tmpdir(), 'sync-config.tests-have-no-branch.json');
 
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],

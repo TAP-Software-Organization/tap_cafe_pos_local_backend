@@ -31,6 +31,7 @@ import {
   probeStatus,
   sendTicket,
 } from './escpos-printer';
+import type { TicketOrderType } from './escpos-printer';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -39,6 +40,7 @@ type OrderWithItems = {
   orderNumber: number;
   tableId: string | null;
   branchId: string;
+  orderType?: TicketOrderType;
   items: {
     id: string;
     itemType: string;
@@ -642,6 +644,9 @@ async printTicketsFor(
       orderNumber: number;
       tableId: string | null;
       branchId: string;
+      /// Hall, counter or courier — printed on the ticket so the pass knows
+      /// where the plate is going before it looks for a table number.
+      orderType?: TicketOrderType;
       /// What the guest asked for about the order as a whole. It reached the
       /// bill and never the kitchen, which is the one place that acts on it.
       note?: string | null;
@@ -719,6 +724,7 @@ async printTicketsFor(
         orderNumber: order.orderNumber,
         lang,
         tableLabel: table?.name,
+        orderType: order.orderType,
         orderNote: order.note,
         items: stationJobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
       });
@@ -917,6 +923,7 @@ async printTicketsFor(
         orderNumber: order.orderNumber,
         lang,
         tableLabel: table?.name,
+        orderType: order.orderType,
         items: items.map((i) => ({
           name: named(i, lang),
           quantity: i.quantity,

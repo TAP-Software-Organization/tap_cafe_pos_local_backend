@@ -1163,6 +1163,9 @@ export class OrdersService {
       orderNumber: order.orderNumber,
       lang,
       tableLabel: table?.name,
+      // The courier needs a number to call from the door; a dine-in guest does
+      // not need their own phone printed back at them.
+      customerPhone: order.orderType === 'DELIVERY' ? order.customerPhone : null,
       // A written-off dish is not on the bill, so it is not on the paper
       // either — a guest reading a line they are not paying for would ask.
       items: selection.lines.map(({ item: i, quantity }) => ({
