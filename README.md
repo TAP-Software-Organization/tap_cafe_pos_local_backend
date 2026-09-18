@@ -33,6 +33,24 @@ npm run start:dev
 
 `GET /health` — liveness check. `GET /docs` — Swagger UI.
 
+## Database role: snapshot privilege
+
+Binding a box to a branch (`POST /setup/provision`) loads the branch snapshot
+inside a transaction that runs `SET session_replication_role = replica` so
+foreign keys and the sync-capture trigger are off during the bulk load. That is
+a superuser-level privilege. A dev box that connects as a superuser (e.g. your
+local `postgres`/owner role) has it already; a hardened till that connects as a
+least-privileged role (e.g. `pos_local`) does **not**, and provisioning refuses
+up front with a clear message (nothing is wiped). Grant it once, as a superuser:
+
+```sql
+GRANT SET ON PARAMETER session_replication_role TO pos_local;  -- PostgreSQL 15+
+```
+
+On PostgreSQL < 15 the connecting role must be a superuser instead. The box also
+logs this at boot if the privilege is missing, so it is visible before anyone
+tries to (re)provision.
+
 ## Tests
 
 ```bash

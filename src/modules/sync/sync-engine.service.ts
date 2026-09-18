@@ -136,6 +136,22 @@ export class SyncEngineService {
         } else if (res === 'conflict') conflicts++;
         throughId = e.id;
       } catch (err: any) {
+        // One row whose foreign key points at a parent we don't have — and may
+        // never get, e.g. an order referencing an app_customer that isn't yet
+        // in our sync set — would otherwise freeze the whole queue behind it
+        // forever. If the offending reference is a NULLABLE column, apply the
+        // row with that column nulled and log the drop, so the feed keeps
+        // moving; the link re-heals if the parent later arrives. A NOT NULL
+        // reference still blocks: that is a real ordering/integrity problem
+        // worth surfacing rather than papering over.
+        const salvaged = await this.applyWithNulledFk(e, peerNode, err).catch(() => false);
+        if (salvaged) {
+          applied++;
+          conflicts++;
+          landed.push(e);
+          throughId = e.id;
+          continue;
+        }
         this.log.error(`apply failed at entry ${e.id} (${e.tableName}): ${err?.message}`);
         this.announce(landed);
         return { applied, conflicts, throughId, error: err?.message ?? String(err) };
@@ -143,6 +159,78 @@ export class SyncEngineService {
     }
     this.announce(landed);
     return { applied, conflicts, throughId };
+  }
+
+  /**
+   * Recover from a foreign-key violation on apply by nulling the offending
+   * reference, when — and only when — that column is nullable. Returns true if
+   * the row was salvaged and written (with a sync_conflicts note recording what
+   * was dropped), false if it cannot be salvaged (not an FK error, a NOT NULL
+   * reference, a DELETE, or no payload), in which case the caller blocks the
+   * batch as before.
+   */
+  private async applyWithNulledFk(e: OutboxEntry, peerNode: string, err: any): Promise<boolean> {
+    if (e.op === 'DELETE' || !e.payload) return false;
+    const message: string = err?.meta?.message ?? err?.message ?? '';
+    // Postgres reports FK violations as SQLSTATE 23503, naming the constraint.
+    const m = /foreign key constraint "([^"]+)"/i.exec(message);
+    if (!m) return false;
+    const constraint = m[1];
+
+    // Which column(s) does this constraint cover, and are they all nullable?
+    const cols = await this.prisma.$queryRawUnsafe<{ attname: string; attnotnull: boolean }[]>(
+      `SELECT a.attname, a.attnotnull
+         FROM pg_constraint c
+         JOIN unnest(c.conkey) WITH ORDINALITY k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+        WHERE c.conname = $1 AND c.contype = 'f' AND c.conrelid = $2::regclass`,
+      constraint,
+      e.tableName,
+    );
+    if (cols.length === 0 || cols.some((c) => c.attnotnull)) return false;
+
+    // Outbox payload keys are raw DB column names, so this matches attname.
+    const patched: Record<string, unknown> = { ...e.payload };
+    const nulled = cols.map((c) => c.attname);
+    for (const name of nulled) patched[name] = null;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        `INSERT INTO sync_conflicts
+           (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::timestamptz, $6::timestamptz, $7)`,
+        e.tableName,
+        e.rowPk,
+        e.origin,
+        e.op,
+        JSON.stringify(e.payload),
+        e.occurredAt.toISOString(),
+        `unresolved-fk ${constraint}: applied with ${nulled.join(', ')}=NULL (parent missing)`,
+      );
+      await this.write(tx, { ...e, payload: patched }, peerNode);
+    });
+    this.log.warn(
+      `apply: entry ${e.id} (${e.tableName}) had unresolved FK ${constraint}; applied with ${nulled.join(', ')}=NULL`,
+    );
+    return true;
+  }
+
+  /**
+   * Whether this DB role may switch to `session_replication_role = replica`,
+   * which {@link applySnapshot} needs to load a provisioning snapshot with
+   * foreign keys and the capture trigger off. A superuser has it; a plain role
+   * needs `GRANT SET ON PARAMETER session_replication_role TO <role>` (PG 15+).
+   * Probed by trying it inside a transaction that is immediately rolled back.
+   */
+  async canReplicate(): Promise<boolean> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SET LOCAL session_replication_role = replica`);
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /// Handlers must never fail a batch: replication is the job here, and

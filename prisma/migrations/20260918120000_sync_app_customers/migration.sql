@@ -1,0 +1,16 @@
+-- app_customers must sync. A delivery order placed on the customer site
+-- references the guest card (orders.app_customer_id, FK ON DELETE SET NULL).
+-- The table was left out of the CDC set, so the card never reached a till: the
+-- order's foreign key failed on apply and — because the engine advances only
+-- through what applied — the whole pull queue stalled behind that one row, and
+-- every later change stopped arriving too.
+--
+-- Attach the capture trigger so guests replicate like any other shared row.
+-- app_customers has no branch_id, so sync_row_branch() returns NULL and the
+-- rows broadcast to every branch (the same treatment as tenants/permissions).
+-- For a freshly provisioned box the directory arrives up front in the snapshot
+-- (app_customers is listed as global in the snapshot scope); for an already
+-- running box, existing guests are enqueued by sync_bootstrap() on the server.
+--
+-- sync_attach() drops-then-creates, so this is idempotent.
+SELECT sync_attach('app_customers');

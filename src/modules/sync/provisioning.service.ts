@@ -1,4 +1,11 @@
-import { BadGatewayException, Inject, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import {
+  BadGatewayException,
+  Inject,
+  Injectable,
+  Logger,
+  PreconditionFailedException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { SyncClientService } from './sync-client.service';
 import { SyncEngineService } from './sync-engine.service';
 import { ImageMirrorService } from './image-mirror.service';
@@ -56,28 +63,50 @@ export class ProvisioningService {
       throw new BadGatewayException('Server did not return a branch credential');
     }
 
+    // Refuse before touching anything if this box can't actually load a
+    // snapshot: applySnapshot needs `session_replication_role = replica`, a
+    // superuser-level privilege. Checking here means a missing grant is a clean
+    // "nothing was wiped, fix this" instead of wiping the box and only then
+    // failing — which used to leave it empty yet marked provisioned.
+    if (!(await this.engine.canReplicate())) {
+      throw new PreconditionFailedException(
+        "This box's database role cannot load a provisioning snapshot: it lacks permission to set " +
+          'session_replication_role. Run once as a database superuser, then retry:  ' +
+          'GRANT SET ON PARAMETER session_replication_role TO <db_role>;  ' +
+          '(PostgreSQL 15+; on older versions the role must be a superuser.) Nothing was wiped.',
+      );
+    }
+
+    // Fetch the new branch's snapshot BEFORE wiping. A network or server error
+    // here must not leave the box empty-but-"provisioned"; held in memory, the
+    // snapshot is only applied once the box has been reset.
+    const snap = await this.fetchSnapshot(body.syncToken);
+
     this.log.warn(`provisioning box for branch ${body.branchName} (${body.branchId}) — wiping local data`);
     await this.client.stop();
     await this.engine.resetForProvision();
     await this.images.clearLocal(); // drop the previous branch's photos
-    this.client.applyProvisionedConfig({
-      branchId: body.branchId,
-      branchToken: body.syncToken,
-      branchName: body.branchName,
-      mediaUrl: body.mediaUrl,
-    });
 
     // Bootstrap from a consistent snapshot of the branch's current state rather
     // than replaying the whole remote change-log — instant, no orphan/FK jams,
     // and only this branch's data. Falls back to a from-zero pull if the remote
     // is too old to offer a snapshot.
-    const snap = await this.fetchSnapshot(body.syncToken);
     if (snap) {
       const n = await this.engine.applySnapshot(snap);
       this.log.warn(`provisioning: applied snapshot (${n} rows) for branch ${body.branchName}`);
     } else {
       this.log.warn('provisioning: no snapshot available — falling back to full pull from zero');
     }
+
+    // Mark the box provisioned only now that its data is actually in place, so a
+    // failed load above leaves /setup/status honest (not provisioned) rather
+    // than pointing at a branch with an empty database.
+    this.client.applyProvisionedConfig({
+      branchId: body.branchId,
+      branchToken: body.syncToken,
+      branchName: body.branchName,
+      mediaUrl: body.mediaUrl,
+    });
 
     await this.client.start(); // live sync from the snapshot cursor (or zero)
 

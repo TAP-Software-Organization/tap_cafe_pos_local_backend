@@ -47,6 +47,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // overrides whatever env shipped with the build.
     this.loadPersistedConfig();
 
+    // Warn loudly at boot if this box can't load a snapshot, so the missing
+    // grant is seen before someone tries to (re)provision rather than after the
+    // box has already been wiped.
+    if (this.cfg.role === 'client' && this.cfg.enabled && !(await this.engine.canReplicate())) {
+      this.log.error(
+        'sync: this DB role cannot set session_replication_role — provisioning a branch will fail. ' +
+          'Fix once as a superuser: GRANT SET ON PARAMETER session_replication_role TO <db_role>;',
+      );
+    }
+
     if (this.cfg.role === 'client' && this.cfg.enabled) {
       // Drain the instant a local write lands. Set up once — the LISTEN session
       // outlives branch switches, so it must not be re-registered on restart.
