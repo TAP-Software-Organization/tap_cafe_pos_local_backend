@@ -57,6 +57,9 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'menu.view',
     'menu.manage',
     'settings.manage',
+    'delivery.assign',
+    'delivery.update_status',
+    'iam.manage_users',
   ];
   const kitchenPermissionNames = ['kitchen.view', 'kitchen.update_status'];
   const permissions = await Promise.all(
