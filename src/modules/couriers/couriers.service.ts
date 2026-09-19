@@ -1,7 +1,35 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 import type { RequestContext } from '../../common/types/request-context';
+import type { CreateCourierDto, UpdateCourierDto } from './couriers.dto';
+
+// FOOT is the app's word; ON_FOOT is the enum. Kept in step with the remote.
+const VEHICLES: Record<string, 'BIKE' | 'CAR' | 'ON_FOOT'> = {
+  BIKE: 'BIKE',
+  CAR: 'CAR',
+  FOOT: 'ON_FOOT',
+  ON_FOOT: 'ON_FOOT',
+};
+
+/** Turkmenistan phone normalization — identical to the remote's, so a courier
+ *  created here logs in to the remote courier app under the same number. */
+function normalizePhone(raw: string): string {
+  let p = (raw || '').replace(/[^\d+]/g, '');
+  if (p.startsWith('00')) p = '+' + p.slice(2);
+  if (!p.startsWith('+')) {
+    if (p.startsWith('993')) p = '+' + p;
+    else if (p.length === 8) p = '+993' + p;
+    else p = '+' + p;
+  }
+  return p;
+}
 
 /// Courier assignment on the local POS box.
 ///
@@ -28,6 +56,79 @@ export class CouriersService {
       orderBy: [{ isOnline: 'desc' }, { isAvailable: 'desc' }],
     });
     return couriers.map((c) => this.courierDto(c));
+  }
+
+  /** Create a courier for this branch: a login User (phone + password) plus a
+   *  Courier profile, both of which sync up to the remote so the courier can
+   *  sign in to the courier app. Mirrors the remote's create. */
+  async create(ctx: RequestContext, dto: CreateCourierDto) {
+    const phone = normalizePhone(dto.phone);
+    if (await this.prisma.user.findUnique({ where: { phone } })) {
+      throw new ConflictException('Phone already in use');
+    }
+    const courier = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          tenantId: ctx.tenantId,
+          phone,
+          username: dto.name,
+          passwordHash: await bcrypt.hash(dto.password, 10),
+          mustChangePin: false,
+        },
+      });
+      return tx.courier.create({
+        data: {
+          userId: user.id,
+          branchId: ctx.branchId,
+          vehicleType: VEHICLES[(dto.vehicle ?? 'BIKE').toUpperCase()] ?? 'BIKE',
+        },
+        include: { user: { select: { username: true, phone: true } } },
+      });
+    });
+    return this.courierDto(courier);
+  }
+
+  /** Edit a courier — name/password live on the User, vehicle/active on the
+   *  Courier. */
+  async update(ctx: RequestContext, id: string, dto: UpdateCourierDto) {
+    const existing = await this.require(ctx, id);
+
+    const userData: { username?: string; isActive?: boolean; passwordHash?: string } = {};
+    if (dto.name !== undefined) userData.username = dto.name;
+    if (dto.isActive !== undefined) userData.isActive = dto.isActive;
+    if (dto.password) userData.passwordHash = await bcrypt.hash(dto.password, 10);
+    if (Object.keys(userData).length > 0) {
+      await this.prisma.user.update({ where: { id: existing.userId }, data: userData });
+    }
+
+    const courierData: { vehicleType?: 'BIKE' | 'CAR' | 'ON_FOOT'; isActive?: boolean } = {};
+    if (dto.vehicle !== undefined) {
+      courierData.vehicleType = VEHICLES[dto.vehicle.toUpperCase()] ?? 'BIKE';
+    }
+    if (dto.isActive !== undefined) courierData.isActive = dto.isActive;
+
+    const courier = await this.prisma.courier.update({
+      where: { id },
+      data: courierData,
+      include: { user: { select: { username: true, phone: true } } },
+    });
+    return this.courierDto(courier);
+  }
+
+  /** Deactivate a courier (not deleted — deliveries reference it). */
+  async remove(ctx: RequestContext, id: string) {
+    const existing = await this.require(ctx, id);
+    await this.prisma.$transaction([
+      this.prisma.courier.update({ where: { id }, data: { isActive: false, isOnline: false } }),
+      this.prisma.user.update({ where: { id: existing.userId }, data: { isActive: false } }),
+    ]);
+    return { ok: true as const };
+  }
+
+  private async require(ctx: RequestContext, id: string) {
+    const c = await this.prisma.courier.findFirst({ where: { id, branchId: ctx.branchId } });
+    if (!c) throw new NotFoundException('Courier not found');
+    return c;
   }
 
   /** Attach a courier to a delivery order (directed assignment). Creates or
