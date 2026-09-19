@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
@@ -6,7 +6,7 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import type { RequestContext } from '../../common/types/request-context';
 import { CouriersService } from './couriers.service';
-import { AssignCourierDto } from './couriers.dto';
+import { AssignCourierDto, CreateCourierDto, UpdateCourierDto } from './couriers.dto';
 
 @ApiTags('couriers')
 @Controller('couriers')
@@ -20,6 +20,34 @@ export class CouriersController {
   @ApiOperation({ summary: "This branch's active couriers, for the assignment picker" })
   list(@CurrentContext() ctx: RequestContext) {
     return this.couriers.list(ctx);
+  }
+
+  @Post()
+  @RequirePermission('delivery.assign')
+  @ApiOperation({
+    summary:
+      'Create a courier (login + profile). Syncs to the remote so they can sign in to the courier app.',
+  })
+  create(@CurrentContext() ctx: RequestContext, @Body() dto: CreateCourierDto) {
+    return this.couriers.create(ctx, dto);
+  }
+
+  @Patch(':id')
+  @RequirePermission('delivery.assign')
+  @ApiOperation({ summary: 'Edit a courier (name/vehicle/active/password)' })
+  update(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateCourierDto,
+  ) {
+    return this.couriers.update(ctx, id, dto);
+  }
+
+  @Delete(':id')
+  @RequirePermission('delivery.assign')
+  @ApiOperation({ summary: 'Deactivate a courier' })
+  remove(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.couriers.remove(ctx, id);
   }
 
   @Post('assign')
