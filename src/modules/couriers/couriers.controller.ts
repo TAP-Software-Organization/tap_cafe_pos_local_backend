@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
@@ -17,9 +17,12 @@ export class CouriersController {
 
   @Get()
   @RequirePermission('delivery.assign')
-  @ApiOperation({ summary: "This branch's active couriers, for the assignment picker" })
-  list(@CurrentContext() ctx: RequestContext) {
-    return this.couriers.list(ctx);
+  @ApiOperation({
+    summary:
+      "This branch's couriers — active only by default; ?includeInactive=true returns the full roster (deactivated ones can then be switched back on via PATCH).",
+  })
+  list(@CurrentContext() ctx: RequestContext, @Query('includeInactive') includeInactive?: string) {
+    return this.couriers.list(ctx, includeInactive === 'true');
   }
 
   @Post()

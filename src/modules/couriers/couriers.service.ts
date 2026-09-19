@@ -48,12 +48,14 @@ export class CouriersService {
     private readonly events: OrderEventsService,
   ) {}
 
-  /** The branch's active couriers, for the assignment picker. */
-  async list(ctx: RequestContext) {
+  /** The branch's couriers. Active only by default (the assignment picker);
+   *  pass includeInactive to get the full roster — the only way a courier taken
+   *  off the line becomes visible again so PATCH can switch them back on. */
+  async list(ctx: RequestContext, includeInactive = false) {
     const couriers = await this.prisma.courier.findMany({
-      where: { branchId: ctx.branchId, isActive: true },
+      where: { branchId: ctx.branchId, ...(includeInactive ? {} : { isActive: true }) },
       include: { user: { select: { username: true, phone: true } } },
-      orderBy: [{ isOnline: 'desc' }, { isAvailable: 'desc' }],
+      orderBy: [{ isActive: 'desc' }, { isOnline: 'desc' }, { isAvailable: 'desc' }],
     });
     return couriers.map((c) => this.courierDto(c));
   }
