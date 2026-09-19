@@ -1240,8 +1240,11 @@ enum VehicleType {
 }
 
 enum DeliveryStatus {
+  PENDING_ACCEPTANCE
   ASSIGNED
+  REJECTED
   PICKED_UP
+  ON_THE_ROAD
   DELIVERED
   FAILED
 }

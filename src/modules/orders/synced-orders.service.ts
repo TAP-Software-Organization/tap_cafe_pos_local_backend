@@ -36,8 +36,6 @@ export class SyncedOrdersService implements OnModuleInit {
     // items arrive as rows of their own that would each announce the same
     // order again.
     const arrived = entries.filter((e) => e.tableName === 'orders' && e.op === 'INSERT');
-    if (arrived.length === 0) return;
-
     const ids = [
       ...new Set(arrived.map((e) => this.idOf(e)).filter((id): id is string => id !== null)),
     ];
@@ -58,6 +56,56 @@ export class SyncedOrdersService implements OnModuleInit {
         // Never let this fail the batch: the order is in the database either
         // way, and a missed banner is better than stalled replication.
         this.log.warn(`could not announce synced order ${id}: ${err?.message ?? err}`);
+      }
+    }
+
+    await this.announceDeliveries(entries);
+  }
+
+  /// A courier accepting, rejecting, starting or finishing happens on the remote
+  /// and arrives here as a `deliveries` row (the order's own OUT_FOR_DELIVERY /
+  /// DELIVERED status rides in on the order row separately). Neither goes through
+  /// OrdersService, so — like a synced order — the delivery board would only see
+  /// it on a manual refresh. Announce each changed delivery to the desk.
+  private async announceDeliveries(entries: OutboxEntry[]): Promise<void> {
+    const orderIds = [
+      ...new Set(
+        entries
+          .filter((e) => e.tableName === 'deliveries' && (e.op === 'INSERT' || e.op === 'UPDATE'))
+          .map((e) => (e.payload?.['order_id'] as string | undefined) ?? null)
+          .filter((id): id is string => typeof id === 'string'),
+      ),
+    ];
+
+    for (const orderId of orderIds) {
+      try {
+        const order = await this.prisma.order.findUnique({
+          where: { id: orderId },
+          select: { id: true, branchId: true, tableId: true, orderNumber: true },
+        });
+        if (!order) continue;
+        const delivery = await this.prisma.delivery.findUnique({
+          where: { orderId },
+          include: {
+            courier: { include: { user: { select: { username: true, phone: true } } } },
+          },
+        });
+        await this.orders.notifyOrderChanged(order, 'DELIVERY_UPDATED', {
+          orderId,
+          status: delivery?.status ?? null,
+          courier: delivery?.courier
+            ? {
+                id: delivery.courier.id,
+                name: delivery.courier.user.username ?? delivery.courier.user.phone,
+                phone: delivery.courier.user.phone,
+                lat: delivery.courier.lat,
+                lng: delivery.courier.lng,
+              }
+            : null,
+        });
+        this.log.log(`Delivery for order #${order.orderNumber} changed by sync — desk notified`);
+      } catch (err: any) {
+        this.log.warn(`could not announce synced delivery for ${orderId}: ${err?.message ?? err}`);
       }
     }
   }
