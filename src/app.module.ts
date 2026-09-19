@@ -19,6 +19,7 @@ import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { PublicModule } from './modules/public/public.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
+import { CouriersModule } from './modules/couriers/couriers.module';
 import { SyncModule } from './modules/sync/sync.module';
 
 @Module({
@@ -40,6 +41,7 @@ import { SyncModule } from './modules/sync/sync.module';
     PaymentsModule,
     PublicModule,
     PromotionsModule,
+    CouriersModule,
     SyncModule,
   ],
   controllers: [AppController],

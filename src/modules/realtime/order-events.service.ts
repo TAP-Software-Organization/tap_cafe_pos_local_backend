@@ -48,7 +48,11 @@ export type OrderEventType =
   | 'ORDER_ITEM_CANCEL_REQUESTED'
   // The kitchen's own news: a dish is up. The floor has to hear it without
   // anyone walking out to say so.
-  | 'ORDER_ITEM_READY';
+  | 'ORDER_ITEM_READY'
+  // A delivery order's courier leg moved — assigned, accepted, rejected, on the
+  // road, delivered. The assignment happens here or on the remote dashboard and
+  // the courier acts on the remote; either way the delivery board wants to know.
+  | 'DELIVERY_UPDATED';
 
 /// Who hears about an order, and what the kitchen hears.
 ///
