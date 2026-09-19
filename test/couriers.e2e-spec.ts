@@ -143,6 +143,30 @@ describe('assigning a courier', () => {
 
       await auth(request(server()).get('/couriers')).expect(200).expect([]);
     });
+
+    it('still shows them to whoever is keeping the roster', async () => {
+      const courier = (await create().expect(201)).body;
+      await auth(request(server()).delete(`/couriers/${courier.id}`)).expect(200);
+
+      const res = await auth(
+        request(server()).get('/couriers?includeInactive=true'),
+      ).expect(200);
+      expect(res.body).toHaveLength(1);
+      expect(res.body[0].isActive).toBe(false);
+    });
+
+    it('can be put back on the line', async () => {
+      const courier = (await create().expect(201)).body;
+      await auth(request(server()).delete(`/couriers/${courier.id}`)).expect(200);
+
+      await auth(request(server()).patch(`/couriers/${courier.id}`))
+        .send({ isActive: true })
+        .expect(200);
+
+      // Back in the picker, which is the list that matters.
+      const res = await auth(request(server()).get('/couriers')).expect(200);
+      expect(res.body).toHaveLength(1);
+    });
   });
 
   describe('the picker', () => {
