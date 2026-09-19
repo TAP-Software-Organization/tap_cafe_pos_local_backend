@@ -68,6 +68,83 @@ describe('assigning a courier', () => {
   const assign = (orderId: string, courierId: string) =>
     auth(request(server()).post('/couriers/assign')).send({ orderId, courierId });
 
+  describe('the roster', () => {
+    const create = (body: Record<string, unknown> = {}) =>
+      auth(request(server()).post('/couriers')).send({
+        name: 'Merdan',
+        phone: '65000001',
+        password: 'ride1234',
+        vehicle: 'BIKE',
+        ...body,
+      });
+
+    it('takes a courier on with a login they can use', async () => {
+      const res = await create().expect(201);
+
+      expect(res.body).toMatchObject({ name: 'Merdan', vehicle: 'BIKE' });
+      // Eight local digits become the full number the remote knows them by,
+      // or the courier app would not find the account.
+      expect(res.body.phone).toBe('+99365000001');
+
+      const user = await fixture.prisma.user.findUniqueOrThrow({
+        where: { phone: '+99365000001' },
+      });
+      expect(user.passwordHash).not.toBeNull();
+    });
+
+    it('takes the number however it is typed', async () => {
+      await create({ phone: '+993 65 000002' }).expect(201);
+      expect(
+        await fixture.prisma.user.findUnique({ where: { phone: '+99365000002' } }),
+      ).not.toBeNull();
+    });
+
+    it('refuses a number that already belongs to somebody', async () => {
+      await create().expect(201);
+      await create({ name: 'Someone else' }).expect(409);
+    });
+
+    it('will not take a password too short to be one', async () => {
+      await create({ password: '12' }).expect(400);
+    });
+
+    it('edits the name and what they ride', async () => {
+      const courier = (await create().expect(201)).body;
+
+      const res = await auth(request(server()).patch(`/couriers/${courier.id}`))
+        .send({ name: 'Merdan A.', vehicle: 'CAR' })
+        .expect(200);
+
+      expect(res.body).toMatchObject({ name: 'Merdan A.', vehicle: 'CAR' });
+    });
+
+    it('lets one go without losing the runs they carried', async () => {
+      const courier = (await create().expect(201)).body;
+      const order = (await placeDelivery().expect(201)).body;
+      await assign(order.id, courier.id).expect(201);
+
+      await auth(request(server()).delete(`/couriers/${courier.id}`)).expect(200);
+
+      // Deactivated, not deleted: the delivery still points at them.
+      const stored = await fixture.prisma.courier.findUniqueOrThrow({
+        where: { id: courier.id },
+      });
+      expect(stored.isActive).toBe(false);
+
+      const run = await auth(
+        request(server()).get(`/couriers/order/${order.id}`),
+      ).expect(200);
+      expect(run.body.courier.id).toBe(courier.id);
+    });
+
+    it('drops a deactivated courier out of the picker', async () => {
+      const courier = (await create().expect(201)).body;
+      await auth(request(server()).delete(`/couriers/${courier.id}`)).expect(200);
+
+      await auth(request(server()).get('/couriers')).expect(200).expect([]);
+    });
+  });
+
   describe('the picker', () => {
     it('offers the branch active couriers', async () => {
       await makeCourier();
