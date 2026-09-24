@@ -22,6 +22,22 @@ export class SettingsController {
     return this.settingsService.get(ctx);
   }
 
+  @Post('receipt-preview')
+  @RequirePermission('settings.manage')
+  @ApiOperation({
+    summary: 'A sample bill, laid out exactly as the printer would set it',
+    description:
+      'Takes the same body as PATCH /settings, so the console can show an ' +
+      'edit before it is saved. Fields left out fall back to what the branch ' +
+      'has stored.',
+  })
+  receiptPreview(
+    @CurrentContext() ctx: RequestContext,
+    @Body() dto: UpdateBranchSettingsDto,
+  ) {
+    return this.settingsService.receiptPreview(ctx, dto);
+  }
+
   @Post('receipt-printer/test')
   @RequirePermission('settings.manage')
   @ApiOperation({ summary: 'Ask the receipt printer how it is — paper, cover, errors' })

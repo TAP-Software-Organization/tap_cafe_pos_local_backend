@@ -7,8 +7,13 @@ import {
   buildCancelTicket,
   buildReceipt,
   buildTicket,
+  composeReceipt,
   encodeTicket,
+  renderPreview,
   sanitize,
+  sizeIsFree,
+  styleOf,
+  type ReceiptDesign,
 } from './escpos-printer';
 
 /// Everything the printer acts on rather than prints, removed — what is left
@@ -624,5 +629,351 @@ describe('where the order is going', () => {
   it('leaves the ticket as it was when nobody said', () => {
     const printed = kitchen();
     expect(printed).not.toContain('**');
+  });
+});
+
+describe('how a branch dresses its bill', () => {
+  it('prints the slogan between the name and the order', () => {
+    const lines = visibleLines(
+      receipt({ design: { slogan: 'Fresh every morning' } }),
+    );
+    const name = lines.findIndex((line) => line.includes('MAIN BRANCH'));
+    const slogan = lines.findIndex((line) => line.includes('Fresh every morning'));
+    const order = lines.findIndex((line) => line.includes('#11'));
+
+    expect(slogan).toBeGreaterThan(name);
+    expect(slogan).toBeLessThan(order);
+  });
+
+  it('wraps a long slogan instead of letting the roll cut it', () => {
+    const slogan =
+      'Open from seven in the morning until midnight, every day of the week';
+    const lines = visibleLines(receipt({ design: { slogan } }));
+
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(ROLL_WIDTH);
+    // Every word survives the wrap, which is the point of wrapping.
+    const printed = lines.join(' ');
+    for (const word of slogan.split(' ')) expect(printed).toContain(word);
+  });
+
+  /// A double-size line is half as many characters wide. Wrapped against the
+  /// full roll it would run off the paper — the printer does not know the
+  /// text was meant to fit.
+  it('wraps a double-size slogan against half the roll', () => {
+    const lines = visibleLines(
+      receipt({
+        design: {
+          slogan: 'Fresh every morning and every evening too',
+          styles: { slogan: { size: 'BIG' } },
+        },
+      }),
+    ).filter((line) => line.includes('Fresh') || line.includes('evening'));
+
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) {
+      expect(line.trim().length).toBeLessThanOrEqual(Math.floor(ROLL_WIDTH / 2));
+    }
+  });
+
+  it('puts the address and phone under the name', () => {
+    const lines = visibleLines(
+      receipt({ design: { address: 'Garassyzlyk 12', phone: '+993 12 000000' } }),
+    );
+    expect(lines.some((line) => line.includes('Garassyzlyk 12'))).toBe(true);
+    expect(lines.some((line) => line.includes('+993 12 000000'))).toBe(true);
+  });
+
+  /// Each has its own field in the console, so each is its own block: a
+  /// phone loud enough to read across a counter should not drag the street
+  /// address up with it.
+  it('styles the address and the phone apart from each other', () => {
+    const bill = composeReceipt({
+      branchName: 'Main Branch',
+      orderNumber: 11,
+      lang: 'en',
+      items: [
+        { name: 'Lemonade', quantity: 1, unitPrice: '22.00', totalPrice: '22.00', details: [] },
+      ],
+      subtotal: '22.00',
+      discountTotal: '0.00',
+      serviceCharge: '0.00',
+      serviceChargePercent: 0,
+      total: '22.00',
+      currency: 'TMT',
+      design: {
+        address: 'Garassyzlyk 12',
+        phone: '+993 12 000000',
+        styles: { phone: { bold: true, size: 'TALL' } },
+      },
+    });
+    const lines = renderPreview(bill.ticket, bill.elements);
+
+    const address = lines.find((line) => line.element === 'address');
+    const phone = lines.find((line) => line.element === 'phone');
+
+    expect(address).toMatchObject({ bold: false, size: 'NORMAL' });
+    expect(phone).toMatchObject({ bold: true, size: 'TALL' });
+    expect(address?.text).toContain('Garassyzlyk 12');
+    expect(phone?.text).toContain('+993 12 000000');
+  });
+
+  /// Two sign-offs read as a mistake, so the branch's own replaces the
+  /// built-in one rather than joining it.
+  it('lets the branch sign off in its own words, instead of the stock thanks', () => {
+    const lines = visibleLines(receipt({ design: { footer: 'See you soon' } }));
+    expect(lines.some((line) => line.includes('See you soon'))).toBe(true);
+    expect(lines.some((line) => line.includes('Thank you'))).toBe(false);
+  });
+
+  it('keeps the stock thanks when the branch has written nothing', () => {
+    const lines = visibleLines(receipt({ design: {} }));
+    expect(lines.some((line) => line.toLowerCase().includes('thank'))).toBe(true);
+  });
+
+  it('drops the QR when the branch has turned it off', () => {
+    const on = receipt({ qrUrl: 'https://example.test/claim/1' });
+    const off = receipt({
+      qrUrl: 'https://example.test/claim/1',
+      design: { showQr: false },
+    });
+
+    expect(on).toContain('Skanla we bonus topla');
+    expect(off).not.toContain('Skanla we bonus topla');
+  });
+
+  /// The slogan arrives from a console field. It goes through the same
+  /// sanitiser as a guest's dish note: a receipt must not be a way to send
+  /// the printer a cut, a drawer-open or a page feed.
+  it('will not let a slogan smuggle printer commands', () => {
+    const ticket = receipt({ design: { slogan: 'Hi\x1bmthere\x1bd\x08' } });
+
+    // Control bytes are replaced by spaces rather than dropped: the words
+    // stay where the author put them, and nothing reaches the printer as a
+    // command. \x1bm is the cut — a slogan that could cut the paper mid-bill
+    // would be a way to lose every receipt after it.
+    expect(ticket).toContain('Hi mthere');
+    expect(ticket.split('\n').some((line) => line.includes('there\x1bd'))).toBe(false);
+  });
+});
+
+describe('the preview the console shows', () => {
+  it('reports the styling the paper will carry, not the reset after it', () => {
+    const lines = renderPreview(
+      receipt({ design: { slogan: 'Hello', styles: { slogan: { size: 'TALL' } } } }),
+    );
+
+    const name = lines.find((line) => line.text.includes('MAIN BRANCH'));
+    expect(name).toMatchObject({ size: 'BIG', bold: true, align: 'center' });
+
+    const slogan = lines.find((line) => line.text === 'Hello');
+    expect(slogan).toMatchObject({ size: 'TALL', align: 'center' });
+  });
+
+  it('shows the table rules as the ink they are, at full width', () => {
+    const lines = renderPreview(receipt());
+    const framed = lines.filter((line) => line.text.startsWith('│'));
+
+    expect(framed.length).toBeGreaterThan(0);
+    for (const line of framed) expect(line.text).toHaveLength(ROLL_WIDTH);
+  });
+
+  it('marks the QR block instead of printing its bytes', () => {
+    const lines = renderPreview(receipt({ qrUrl: 'https://example.test/claim/1' }));
+    const qr = lines.filter((line) => line.qr);
+
+    expect(qr).toHaveLength(1);
+    expect(lines.every((line) => !line.text.includes('\x1d'))).toBe(true);
+  });
+
+  it('ends on the last words, not on the cutter feed', () => {
+    const lines = renderPreview(receipt({ design: { footer: 'See you soon' } }));
+    expect(lines[lines.length - 1].text).toBe('See you soon');
+  });
+});
+
+
+/// Which block each line of the bill belongs to, and what it wears.
+///
+/// The console's design screen is built entirely on this: a manager taps a
+/// line of the preview, and the block behind that line is what the switches
+/// change. A line tagged with the wrong block means a switch that moves
+/// something else.
+describe('styling the bill block by block', () => {
+  const dressed = (styles: ReceiptDesign['styles']) =>
+    composeReceipt({
+      branchName: 'Main Branch',
+      orderNumber: 11,
+      lang: 'en',
+      tableLabel: 'Table 3',
+      items: [
+        { name: 'Lemonade', quantity: 2, unitPrice: '22.00', totalPrice: '44.00', details: [] },
+      ],
+      subtotal: '44.00',
+      discountTotal: '0.00',
+      serviceCharge: '4.40',
+      serviceChargePercent: 10,
+      total: '48.40',
+      currency: 'TMT',
+      design: { styles },
+    });
+
+  const preview = (styles: ReceiptDesign['styles']) => {
+    const bill = dressed(styles);
+    return renderPreview(bill.ticket, bill.elements);
+  };
+
+  const find = (lines: ReturnType<typeof preview>, element: string) =>
+    lines.find((line) => line.element === element);
+
+  /// The defaults are not neutral values — they are the bill as it printed
+  /// before any of this existed. A branch that has never opened the screen
+  /// must get byte-for-byte the same paper.
+  it('prints the old bill exactly when nothing has been chosen', () => {
+    expect(dressed(undefined).ticket).toBe(dressed({}).ticket);
+    expect(dressed(undefined).ticket).toBe(receipt());
+  });
+
+  it('tags each line with the block it came from', () => {
+    const lines = preview({});
+
+    expect(find(lines, 'name')?.text).toContain('MAIN BRANCH');
+    expect(find(lines, 'order')?.text).toContain('#11');
+    expect(find(lines, 'total')?.text).toContain('48.40');
+    expect(find(lines, 'items')?.text).toContain('Lemonade');
+    expect(find(lines, 'summary')?.text).toContain('44.00');
+    // The frame is structure, not a block: nothing about it is the
+    // branch's to change, so it is tagged with nothing.
+    expect(lines.find((line) => line.text.startsWith('┌'))?.element).toBeNull();
+  });
+
+  /// The complaint this was built for: on a small bill a bold total reads
+  /// as shouting, and there was no way to turn it down.
+  it('lets a branch take the weight off the total', () => {
+    expect(find(preview({}), 'total')?.bold).toBe(true);
+
+    const quiet = find(preview({ total: { bold: false } }), 'total');
+    expect(quiet?.bold).toBe(false);
+    expect(quiet?.text).toContain('48.40');
+
+    // And it is gone from the bytes, not merely from the picture.
+    expect(dressed({ total: { bold: false } }).ticket).not.toContain(
+      '\x1bE1' + '│TOTAL',
+    );
+  });
+
+  it('lets a branch put weight on a block that had none', () => {
+    expect(find(preview({ items: { bold: true } }), 'items')?.bold).toBe(true);
+    expect(find(preview({ stamp: { bold: true } }), 'stamp')?.bold).toBe(true);
+  });
+
+  /// Size inside the frame is not on offer. BIG halves the columns and TALL
+  /// stretches `│` past the rules above and below, either way leaving a box
+  /// that does not meet at its corners — so a size sent for a framed block
+  /// is ignored rather than honoured into a broken bill.
+  it('refuses to resize anything inside the frame', () => {
+    expect(sizeIsFree('total')).toBe(false);
+    expect(sizeIsFree('items')).toBe(false);
+    expect(sizeIsFree('slogan')).toBe(true);
+
+    const lines = preview({ total: { size: 'BIG' }, items: { size: 'TALL' } });
+    expect(find(lines, 'total')?.size).toBe('NORMAL');
+    expect(find(lines, 'items')?.size).toBe('NORMAL');
+
+    for (const line of lines.filter((l) => l.text.startsWith('│'))) {
+      expect(line.text).toHaveLength(ROLL_WIDTH);
+    }
+  });
+
+  it('resizes the blocks that stand on their own', () => {
+    expect(find(preview({ stamp: { size: 'TALL' } }), 'stamp')?.size).toBe('TALL');
+    expect(find(preview({ order: { size: 'NORMAL' } }), 'order')?.size).toBe('NORMAL');
+    expect(find(preview({ name: { size: 'NORMAL' } }), 'name')?.size).toBe('NORMAL');
+  });
+
+  /// Double-width characters fit half as many to the roll. A sign-off
+  /// wrapped against the full width would run off the paper, and the
+  /// manager would only find out on a guest's bill.
+  it('wraps a double-size sign-off against half the roll', () => {
+    const bill = composeReceipt({
+      branchName: 'Main Branch',
+      orderNumber: 11,
+      lang: 'en',
+      items: [
+        { name: 'Lemonade', quantity: 1, unitPrice: '22.00', totalPrice: '22.00', details: [] },
+      ],
+      subtotal: '22.00',
+      discountTotal: '0.00',
+      serviceCharge: '0.00',
+      serviceChargePercent: 0,
+      total: '22.00',
+      currency: 'TMT',
+      design: {
+        footer: 'Come back and see us again very soon indeed',
+        styles: { footer: { size: 'BIG' } },
+      },
+    });
+    const lines = renderPreview(bill.ticket, bill.elements).filter(
+      (line) => line.element === 'footer',
+    );
+
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) {
+      expect(line.text.trim().length).toBeLessThanOrEqual(Math.floor(ROLL_WIDTH / 2));
+    }
+  });
+
+  /// The styling map is stored as free JSON. The DTO is what refuses a bad
+  /// one; by the time it reaches here a stale key must cost the branch
+  /// nothing at all.
+  it('ignores a block name the bill does not have', () => {
+    const odd = { subtotal: { bold: true } } as unknown as ReceiptDesign['styles'];
+    expect(dressed(odd).ticket).toBe(dressed({}).ticket);
+  });
+
+  it('falls back a setting at a time, not a block at a time', () => {
+    // Asking only for weight leaves the block's own size alone — the order
+    // line is double-height by default and must stay that way.
+    expect(styleOf({ styles: { order: { bold: true } } }, 'order')).toEqual({
+      bold: true,
+      size: 'TALL',
+    });
+  });
+});
+
+
+/// CP866 has no ä, ň, ö, ş, ü or ý, and the printer answers a character it
+/// has no glyph for with a question mark. Guest text has always gone through
+/// the sanitiser; the printer's own built-in words had not, and the Turkmen
+/// ones came off the paper broken.
+describe('the printer\'s own words on a Turkmen roll', () => {
+  const paper = (ticket: string) => encodeTicket(ticket).toString('latin1');
+
+  it('prints the stock sign-off without a question mark in it', () => {
+    const ticket = receipt({ lang: 'tm' });
+
+    expect(paper(ticket)).toContain('Sag bolun!');
+    expect(paper(ticket)).not.toContain('Sag bolu?');
+  });
+
+  it('prints the kitchen banners the same way', () => {
+    const cancelled = buildCancelTicket({
+      stationName: 'Kitchen',
+      orderNumber: 4,
+      lang: 'tm',
+      itemName: 'Cay',
+      quantity: 1,
+      reason: 'myhman pikirini uytgetdi',
+      note: null,
+    });
+
+    expect(paper(cancelled)).toContain('GOYBOLSUN');
+    expect(paper(cancelled)).not.toContain('?');
+  });
+
+  /// Russian is in the code page and must come through untouched — the
+  /// sanitiser is there for what the printer cannot set, not for everything
+  /// that is not English.
+  it('leaves Russian alone', () => {
+    expect(visibleLines(receipt({ lang: 'ru' })).join('\n')).toContain('Спасибо!');
   });
 });

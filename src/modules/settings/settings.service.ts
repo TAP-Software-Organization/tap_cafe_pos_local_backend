@@ -1,12 +1,34 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import {
+  PreviewLine,
   PrinterStatus,
+  ROLL_WIDTH,
   blockingFault,
+  composeReceipt,
+  isTicketLang,
   probeStatus,
+  renderPreview,
 } from '../kitchen/escpos-printer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
-import { UpdateBranchSettingsDto } from './dto/update-settings.dto';
+import {
+  ReceiptStylesMap,
+  UpdateBranchSettingsDto,
+} from './dto/update-settings.dto';
+
+/// The styling column as the receipt builder wants it.
+///
+/// Prisma hands back `JsonValue`, which is anything at all. The shape was
+/// checked by the DTO on the way in, and a row written before this column
+/// existed is null — either way what the builder needs is a plain object or
+/// nothing, and an unexpected value is treated as nothing rather than
+/// thrown over: a malformed style should cost a branch its styling, not its
+/// receipt.
+const readStyles = (value: unknown): ReceiptStylesMap | null =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as ReceiptStylesMap)
+    : null;
 
 /// Branch-level knobs the manager owns: the service charge, the discount
 /// guardrail, and where receipts print. Small enough not to need a screen of
@@ -27,6 +49,13 @@ export class SettingsService {
         receiptPrinterIp: true,
         receiptPrinterLanguage: true,
         receiptPrinterPort: true,
+        receiptSlogan: true,
+        receiptAddress: true,
+        receiptPhone: true,
+        receiptFooter: true,
+        receiptStyles: true,
+        receiptShowLogo: true,
+        receiptShowQr: true,
       },
     });
     return { ...branch, serviceTaxPercent: branch.serviceTaxPercent ?? 0 };
@@ -46,6 +75,66 @@ export class SettingsService {
     }
     const status = await probeStatus(branch.receiptPrinterIp, branch.receiptPrinterPort);
     return { ...status, fault: blockingFault(status) };
+  }
+
+  /// A bill with invented figures, dressed the way the console is proposing.
+  ///
+  /// The sample is fixed on purpose: a preview built from a real order would
+  /// change under the manager as the floor works, and the point of it is to
+  /// judge the wording and the spacing, not the numbers.
+  async receiptPreview(
+    ctx: RequestContext,
+    dto: UpdateBranchSettingsDto,
+  ): Promise<{ width: number; lines: PreviewLine[] }> {
+    const saved = await this.get(ctx);
+    const pick = <T>(sent: T | undefined, stored: T): T =>
+      sent === undefined ? stored : sent;
+
+    const language = pick(dto.receiptPrinterLanguage, saved.receiptPrinterLanguage);
+
+    // The sample charges what this branch charges, so the manager is not
+    // shown a service line the cafe does not have — or shown "0%" beside a
+    // figure, which is how the first draft of this read.
+    const servicePercent = pick(dto.serviceTaxPercent, saved.serviceTaxPercent ?? 0);
+    const subtotal = 244;
+    const serviceCharge = (subtotal * servicePercent) / 100;
+
+    const bill = composeReceipt({
+      branchName: saved.name,
+      orderNumber: 108,
+      lang: isTicketLang(language) ? language : 'en',
+      tableLabel: 'Stol 4',
+      items: [
+        {
+          name: 'Plov',
+          quantity: 2,
+          unitPrice: '86.00',
+          totalPrice: '172.00',
+          details: ['Sogansyz'],
+        },
+        { name: 'Cay', quantity: 3, unitPrice: '24.00', totalPrice: '72.00', details: [] },
+      ],
+      subtotal: subtotal.toFixed(2),
+      discountTotal: '0.00',
+      serviceCharge: serviceCharge.toFixed(2),
+      serviceChargePercent: servicePercent,
+      total: (subtotal + serviceCharge).toFixed(2),
+      currency: 'TMT',
+      qrUrl: 'https://menu.shuglabilim.com/claim/preview',
+      design: {
+        slogan: pick(dto.receiptSlogan, saved.receiptSlogan),
+        address: pick(dto.receiptAddress, saved.receiptAddress),
+        phone: pick(dto.receiptPhone, saved.receiptPhone),
+        footer: pick(dto.receiptFooter, saved.receiptFooter),
+        showQr: pick(dto.receiptShowQr, saved.receiptShowQr),
+        styles: pick(dto.receiptStyles, readStyles(saved.receiptStyles)),
+      },
+    });
+
+    // The preview reads the very string that would go down the socket, and
+    // carries the block tags alongside it so the console knows what a line
+    // is when a manager taps it.
+    return { width: ROLL_WIDTH, lines: renderPreview(bill.ticket, bill.elements) };
   }
 
   async update(ctx: RequestContext, dto: UpdateBranchSettingsDto) {
@@ -68,6 +157,35 @@ export class SettingsService {
           : {}),
         ...(dto.receiptPrinterLanguage !== undefined
           ? { receiptPrinterLanguage: dto.receiptPrinterLanguage }
+          : {}),
+        // An empty box means "print nothing here", so it is stored as null
+        // rather than as an empty string the builder would have to guess at.
+        ...(dto.receiptSlogan !== undefined
+          ? { receiptSlogan: dto.receiptSlogan?.trim() || null }
+          : {}),
+        ...(dto.receiptAddress !== undefined
+          ? { receiptAddress: dto.receiptAddress?.trim() || null }
+          : {}),
+        ...(dto.receiptPhone !== undefined
+          ? { receiptPhone: dto.receiptPhone?.trim() || null }
+          : {}),
+        ...(dto.receiptFooter !== undefined
+          ? { receiptFooter: dto.receiptFooter?.trim() || null }
+          : {}),
+        ...(dto.receiptStyles !== undefined
+          ? {
+              // Prisma wants a plain JSON value here; the shape was already
+              // checked by the DTO. `DbNull` is how a column is cleared —
+              // passing null would be read as "leave it alone".
+              receiptStyles: (dto.receiptStyles ??
+                Prisma.DbNull) as Prisma.InputJsonValue,
+            }
+          : {}),
+        ...(dto.receiptShowLogo !== undefined
+          ? { receiptShowLogo: dto.receiptShowLogo }
+          : {}),
+        ...(dto.receiptShowQr !== undefined
+          ? { receiptShowQr: dto.receiptShowQr }
           : {}),
       },
     });

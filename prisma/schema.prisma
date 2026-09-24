@@ -204,6 +204,28 @@ model Branch {
   receiptPrinterPort      Int      @default(9100) @map("receipt_printer_port")
   /// What language the guest's bill prints in.
   receiptPrinterLanguage  String   @default("en") @map("receipt_printer_language") @db.VarChar(2)
+
+  /// How the guest's bill is dressed. A thermal printer has its own fonts
+  /// and a fixed 48-character roll, so this is everything that can be
+  /// changed without turning the receipt into a picture: the words around
+  /// the order, the weight and size of each block, and which blocks print.
+  receiptSlogan           String?  @map("receipt_slogan") @db.VarChar(80)
+  receiptAddress          String?  @map("receipt_address") @db.VarChar(120)
+  receiptPhone            String?  @map("receipt_phone") @db.VarChar(40)
+  receiptFooter           String?  @map("receipt_footer") @db.VarChar(160)
+  /// Per-block weight and size, keyed by the receipt's own block names —
+  /// `{"total": {"bold": false}, "slogan": {"size": "TALL"}}`. A block that
+  /// is absent, and a branch whose column is null, print the way the bill
+  /// printed before any of this was settable.
+  ///
+  /// Json rather than a column apiece because the bill has eleven blocks
+  /// and will grow one whenever the receipt does; the shape is validated in
+  /// the DTO, which is where a bad value can still be refused with a
+  /// message instead of a constraint violation.
+  receiptStyles           Json?    @map("receipt_styles")
+  receiptShowLogo         Boolean  @default(true) @map("receipt_show_logo")
+  receiptShowQr           Boolean  @default(true) @map("receipt_show_qr")
+
   createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)

@@ -1,15 +1,83 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
+  IsBoolean,
   IsIP,
   IsIn,
   IsInt,
   IsNumber,
   IsOptional,
+  IsString,
   Max,
+  MaxLength,
   Min,
+  Validate,
+  ValidatorConstraint,
+  type ValidatorConstraintInterface,
 } from 'class-validator';
 import { blankToNull } from '../../../common/utils/dto-transforms';
+import {
+  RECEIPT_ELEMENTS,
+  type ElementStyle,
+  type ReceiptElement,
+} from '../../kitchen/escpos-printer';
+
+const SIZES = ['NORMAL', 'TALL', 'BIG'];
+
+/// The per-block styling map, checked key by key.
+///
+/// It reaches us as free-form JSON and goes to a `Json` column, so this is
+/// the only place it is looked at. An unknown block name is refused rather
+/// than stored and ignored: a console that sends `subtotal` when the bill
+/// calls the block `summary` would otherwise save happily and change
+/// nothing, and the manager would be left tapping a switch that does not
+/// work.
+@ValidatorConstraint({ name: 'receiptStyles' })
+export class IsReceiptStyles implements ValidatorConstraintInterface {
+  private detail = 'must be a map of blocks to { bold, size }';
+
+  validate(value: unknown): boolean {
+    if (value === null) return true;
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      this.detail = 'must be an object';
+      return false;
+    }
+    const known = new Set<string>(RECEIPT_ELEMENTS);
+    for (const [element, style] of Object.entries(value as object)) {
+      if (!known.has(element)) {
+        this.detail = `has no block called "${element}"`;
+        return false;
+      }
+      if (typeof style !== 'object' || style === null || Array.isArray(style)) {
+        this.detail = `"${element}" must be an object`;
+        return false;
+      }
+      for (const [key, setting] of Object.entries(style as object)) {
+        if (key === 'bold') {
+          if (typeof setting !== 'boolean') {
+            this.detail = `"${element}.bold" must be true or false`;
+            return false;
+          }
+        } else if (key === 'size') {
+          if (typeof setting !== 'string' || !SIZES.includes(setting)) {
+            this.detail = `"${element}.size" must be one of ${SIZES.join(', ')}`;
+            return false;
+          }
+        } else {
+          this.detail = `"${element}" has no setting called "${key}"`;
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  defaultMessage(): string {
+    return `receiptStyles ${this.detail}`;
+  }
+}
+
+export type ReceiptStylesMap = Partial<Record<ReceiptElement, ElementStyle>>;
 
 export class UpdateBranchSettingsDto {
   /// Added to every bill on top of what was ordered, after any discount:
@@ -45,4 +113,55 @@ export class UpdateBranchSettingsDto {
   @IsOptional()
   @IsIn(['en', 'ru', 'tm'])
   receiptPrinterLanguage?: string;
+
+  // --- How the bill is dressed ------------------------------------------
+  //
+  // Free text goes on a thermal roll 48 characters wide. The lengths below
+  // are what fits in a couple of lines at normal size; the printer wraps
+  // rather than truncates, so a longer slogan would simply eat the receipt.
+
+  @ApiPropertyOptional({ maxLength: 80, description: 'One line under the cafe name' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  receiptSlogan?: string | null;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  receiptAddress?: string | null;
+
+  @ApiPropertyOptional({ maxLength: 40 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  receiptPhone?: string | null;
+
+  @ApiPropertyOptional({ maxLength: 160, description: 'The last words before the cut' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  receiptFooter?: string | null;
+
+  /// Per-block weight and size. Only the blocks being changed need to be
+  /// sent; what is missing keeps the receipt's own default.
+  @ApiPropertyOptional({
+    description:
+      'Per-block styling, e.g. { "total": { "bold": false }, "slogan": { "size": "TALL" } }',
+    example: { total: { bold: false }, slogan: { size: 'TALL' } },
+  })
+  @IsOptional()
+  @Validate(IsReceiptStyles)
+  receiptStyles?: ReceiptStylesMap | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  receiptShowLogo?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  receiptShowQr?: boolean;
 }

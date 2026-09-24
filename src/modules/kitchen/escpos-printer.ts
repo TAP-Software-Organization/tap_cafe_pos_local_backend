@@ -92,13 +92,179 @@ const WORDS = {
   },
 } as const;
 
-const word = (key: keyof typeof WORDS, lang: TicketLang) => WORDS[key][lang];
+/// A built-in word, ready for the roll.
+///
+/// Sanitised like any other text, because the Turkmen ones need it: CP866
+/// has no ä, ň, ö, ş, ü or ý, and the printer answers an unknown character
+/// with a question mark. Unsanitised, the stock sign-off came off the paper
+/// as `Sag bolu?!` and the kitchen's cancel banner as `** GO?BOLSUN **`.
+///
+/// It happens here rather than at each call site so the column arithmetic
+/// downstream measures the characters that will actually print.
+const word = (key: keyof typeof WORDS, lang: TicketLang) =>
+  sanitize(WORDS[key][lang]);
 
 /// A name as it was ordered, in whichever language the printer prints.
 ///
 /// Falls back to the base snapshot: a translation may be missing from the
 /// menu, and rows written before the other languages were captured have only
 /// this one.
+/// A block of the bill a branch can style on its own.
+///
+/// These are the parts a manager points at, not the lines the builder emits:
+/// every item row is `items`, every subtotal row is `summary`. What is left
+/// out — the frame, the rules, the blank line above the QR — is structure,
+/// and structure carries no styling of its own.
+export type ReceiptElement =
+  | 'name'
+  | 'slogan'
+  | 'address'
+  | 'phone'
+  | 'order'
+  | 'stamp'
+  | 'tableHeader'
+  | 'items'
+  | 'summary'
+  | 'total'
+  | 'qrCaption'
+  | 'footer';
+
+export type ReceiptSize = 'NORMAL' | 'TALL' | 'BIG';
+
+export interface ElementStyle {
+  bold?: boolean;
+  size?: ReceiptSize;
+}
+
+/// The blocks drawn inside the framed table.
+///
+/// Their size is not the branch's to choose. BIG doubles width as well as
+/// height, which halves the columns and leaves the frame in pieces; TALL
+/// keeps the columns but stretches `│` past the rules above and below, so
+/// the box stops meeting at its corners. Bold changes no metrics, so bold
+/// is what these blocks get — and bold is the one a manager asks for.
+const FRAMED: ReadonlySet<ReceiptElement> = new Set<ReceiptElement>([
+  'tableHeader',
+  'items',
+  'summary',
+  'total',
+]);
+
+/// The bill as it printed before any of this was settable.
+///
+/// A branch that never opens the screen keeps exactly this, so these are
+/// not neutral values — they are the old hard-coded ones, written down.
+export const RECEIPT_DEFAULT_STYLES: Readonly<
+  Record<ReceiptElement, Required<ElementStyle>>
+> = {
+  name: { bold: true, size: 'BIG' },
+  slogan: { bold: false, size: 'NORMAL' },
+  address: { bold: false, size: 'NORMAL' },
+  phone: { bold: false, size: 'NORMAL' },
+  order: { bold: false, size: 'TALL' },
+  stamp: { bold: false, size: 'NORMAL' },
+  tableHeader: { bold: true, size: 'NORMAL' },
+  items: { bold: false, size: 'NORMAL' },
+  summary: { bold: false, size: 'NORMAL' },
+  total: { bold: true, size: 'NORMAL' },
+  qrCaption: { bold: false, size: 'NORMAL' },
+  footer: { bold: false, size: 'NORMAL' },
+};
+
+export const RECEIPT_ELEMENTS = Object.keys(
+  RECEIPT_DEFAULT_STYLES,
+) as ReceiptElement[];
+
+/// Whether this block's size is the branch's to choose, or the frame's.
+export const sizeIsFree = (element: ReceiptElement): boolean =>
+  !FRAMED.has(element);
+
+/// How a branch has dressed its bill.
+///
+/// Everything here is text-mode: the branch's own words, and for each block
+/// the weight and size the printer's built-in font can take. Nothing that
+/// would need the receipt rendered as a picture.
+export interface ReceiptDesign {
+  /// One line under the cafe's name — a slogan, a greeting, an opening time.
+  slogan?: string | null;
+  address?: string | null;
+  phone?: string | null;
+  /// The last words before the cut. Replaces the built-in "thank you".
+  footer?: string | null;
+  showQr?: boolean;
+  /// Per-block overrides. Anything absent keeps its default above.
+  styles?: Partial<Record<ReceiptElement, ElementStyle>> | null;
+}
+
+const sizeCommand = (size: ReceiptSize): string =>
+  size === 'BIG' ? SIZE_BIG : size === 'TALL' ? SIZE_TALL : SIZE_NORMAL;
+
+/// What a block prints as, once the branch's choice is laid over the default
+/// and the frame has had its say.
+export function styleOf(
+  design: ReceiptDesign | undefined,
+  element: ReceiptElement,
+): Required<ElementStyle> {
+  const fallback = RECEIPT_DEFAULT_STYLES[element];
+  const chosen = design?.styles?.[element];
+  return {
+    bold: chosen?.bold ?? fallback.bold,
+    size: sizeIsFree(element) ? (chosen?.size ?? fallback.size) : fallback.size,
+  };
+}
+
+/// How wide this block wraps. Double-width characters fit half as many to
+/// the roll, and a slogan the printer breaks wherever the paper ends reads
+/// as a fault rather than as a slogan.
+const widthFor = (style: Required<ElementStyle>): number =>
+  style.size === 'BIG' ? Math.floor(ROLL_WIDTH / 2) : ROLL_WIDTH;
+
+/// One line of text wearing its block's styling, reset at the end.
+///
+/// The commands ride on the same line as the characters they apply to.
+/// Pushed as their own entry each would cost a blank line of paper.
+function dress(
+  style: Required<ElementStyle>,
+  text: string,
+  prefix = '',
+): string {
+  const grow = style.size === 'NORMAL' ? '' : sizeCommand(style.size);
+  const shrink = style.size === 'NORMAL' ? '' : SIZE_NORMAL;
+  return (
+    prefix +
+    grow +
+    (style.bold ? BOLD_ON : '') +
+    text +
+    (style.bold ? BOLD_OFF : '') +
+    shrink
+  );
+}
+
+/// The bill under construction: the lines, and beside each the block it
+/// belongs to.
+///
+/// The map is what lets the console say "that line is the total" when a
+/// manager taps it, instead of the preview guessing from the words — which
+/// would pick the wrong line the first time a cafe is called Jemi.
+class Sheet {
+  readonly lines: string[] = [];
+  readonly elements: (ReceiptElement | null)[] = [];
+
+  add(element: ReceiptElement | null, ...chunks: string[]): void {
+    for (const chunk of chunks) {
+      // A chunk that already carries newlines is several lines of paper and
+      // has to be counted as several, or every tag after it slips by one.
+      // Splitting is safe for the styling too: the opening command sits on
+      // the first line and the reset on the last, which is exactly how the
+      // printer reads them.
+      for (const line of chunk.split('\n')) {
+        this.lines.push(line);
+        this.elements.push(element);
+      }
+    }
+  }
+}
+
 export interface TicketName {
   nameSnapshot: string;
   nameRuSnapshot?: string | null;
@@ -374,17 +540,64 @@ const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =
 const START = INIT + CANCEL_CHINESE + CODEPAGE_866;
 
 function header(
+  sheet: Sheet,
   title: string,
   orderNumber: number,
   lang: TicketLang,
   tableLabel?: string,
-): string[] {
-  return [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + sanitize(title).toUpperCase() + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + orderLine(orderNumber, lang, tableLabel) + SIZE_NORMAL,
-    stamp(),
-    ALIGN_LEFT + rule('='),
+  design?: ReceiptDesign,
+): void {
+  sheet.add(
+    'name',
+    dress(
+      styleOf(design, 'name'),
+      sanitize(title).toUpperCase(),
+      START + ALIGN_CENTER,
+    ),
+  );
+
+  // The branch's own words, between the name and the order. Each is wrapped
+  // to the roll rather than cut: a slogan the printer truncates mid-word
+  // reads as a fault, not as a slogan.
+  const slogan = clean(design?.slogan);
+  if (slogan) {
+    const style = styleOf(design, 'slogan');
+    for (const chunk of wrap(slogan, widthFor(style))) {
+      sheet.add('slogan', dress(style, chunk));
+    }
+  }
+
+  // Two blocks rather than one "contact": each has a field of its own in the
+  // console, and a manager who wants the phone loud enough to read across a
+  // counter should not have to make the street address loud with it.
+  const contact: [ReceiptElement, string | null][] = [
+    ['address', clean(design?.address)],
+    ['phone', clean(design?.phone)],
   ];
+  for (const [element, part] of contact) {
+    if (part === null) continue;
+    const style = styleOf(design, element);
+    for (const chunk of wrap(part, widthFor(style))) {
+      sheet.add(element, dress(style, chunk));
+    }
+  }
+
+  sheet.add(
+    'order',
+    dress(styleOf(design, 'order'), orderLine(orderNumber, lang, tableLabel)),
+  );
+  sheet.add('stamp', dress(styleOf(design, 'stamp'), stamp()));
+  sheet.add(null, ALIGN_LEFT + rule('='));
+}
+
+/// Branch-supplied text, ready for the roll — or null when there is none.
+///
+/// Sanitised like any other free text: this arrives from a console field and
+/// must not be able to smuggle a cut or a drawer-open into the header.
+function clean(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const text = sanitize(value).trim();
+  return text.length > 0 ? text : null;
 }
 
 const footer = (closing?: string): string[] => [
@@ -491,7 +704,11 @@ export function buildTicket(params: {
   orderNote?: string | null;
 }): string {
   const lang = params.lang;
-  const lines = header(params.stationName, params.orderNumber, lang, params.tableLabel);
+  // The kitchen's own ticket takes the header's shape but none of the
+  // branch's bill styling — it is a work order, not a bill.
+  const sheet = new Sheet();
+  header(sheet, params.stationName, params.orderNumber, lang, params.tableLabel);
+  const lines = sheet.lines;
 
   if (params.orderType) {
     lines.push(
@@ -660,7 +877,7 @@ function qrCommand(url: string, moduleSize = 6): string {
   );
 }
 
-export function buildReceipt(params: {
+export interface ReceiptParams {
   branchName: string;
   orderNumber: number;
   lang: TicketLang;
@@ -687,40 +904,71 @@ export function buildReceipt(params: {
   /// A URL to print as a QR at the foot of the bill — the diner scans it to
   /// add the order to their app account (cashback). Omit for no QR.
   qrUrl?: string;
-}): string {
+  /// How this branch has dressed its bill. Absent means the receipt this
+  /// code printed before any of it existed.
+  design?: ReceiptDesign;
+}
+
+/// The bill, and beside every line the block it came from.
+///
+/// The tags exist for the design screen: a manager taps a line of the
+/// preview and the console needs to know which block that was.
+export function composeReceipt(params: ReceiptParams): {
+  ticket: string;
+  elements: (ReceiptElement | null)[];
+} {
   const lang = params.lang;
-  const lines = header(params.branchName, params.orderNumber, lang, params.tableLabel);
+  const design = params.design;
+  const sheet = new Sheet();
+  header(
+    sheet,
+    params.branchName,
+    params.orderNumber,
+    lang,
+    params.tableLabel,
+    design,
+  );
 
   if (params.deliveryAddress || params.customerPhone) {
-    lines.push(BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
+    sheet.add(null, BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
     // Wrapped to the roll rather than truncated — half an address is worse
     // than no address.
-    if (params.deliveryAddress) lines.push(...wrap(sanitize(params.deliveryAddress)));
+    if (params.deliveryAddress) sheet.add(null, ...wrap(sanitize(params.deliveryAddress)));
     if (params.customerPhone) {
-      lines.push(BOLD_ON + `${word('phone', lang)}: ${sanitize(params.customerPhone)}` + BOLD_OFF);
+      sheet.add(null, BOLD_ON + `${word('phone', lang)}: ${sanitize(params.customerPhone)}` + BOLD_OFF);
     }
-    lines.push(rule());
+    sheet.add(null, rule());
   }
 
-  lines.push(LINE_SPACING_TIGHT + tableTop());
-  lines.push(
-    BOLD_ON +
+  sheet.add(null, LINE_SPACING_TIGHT + tableTop());
+  sheet.add(
+    'tableHeader',
+    dress(
+      styleOf(design, 'tableHeader'),
       framed([
         cell(word('item', lang), COLS[0], 'left'),
         cell(word('qty', lang), COLS[1], 'right'),
         cell(word('price', lang), COLS[2], 'right'),
         cell(word('lineTotal', lang), COLS[3], 'right'),
-      ]) +
-      BOLD_OFF,
+      ]),
+    ),
   );
-  lines.push(tableDivider());
+  sheet.add(null, tableDivider());
 
+  const itemStyle = styleOf(design, 'items');
   params.items.forEach((item, index) => {
-    if (index > 0) lines.push(tableDivider());
-    lines.push(
-      ...itemRows(item.name, `${item.quantity}`, item.unitPrice, item.totalPrice),
-    );
-    for (const detail of item.details) lines.push(...detailRows(detail));
+    if (index > 0) sheet.add(null, tableDivider());
+    for (const row of itemRows(
+      item.name,
+      `${item.quantity}`,
+      item.unitPrice,
+      item.totalPrice,
+    )) {
+      sheet.add('items', dress(itemStyle, row));
+    }
+    for (const detail of item.details) {
+      for (const row of detailRows(detail)) sheet.add('items', dress(itemStyle, row));
+    }
   });
 
   // Each of these is a figure a guest checks on its own, so each gets its own
@@ -742,29 +990,171 @@ export function buildReceipt(params: {
     summary.push([word('delivery', lang), params.deliveryFee!]);
   }
 
-  lines.push(tableMergeRule());
+  sheet.add(null, tableMergeRule());
+  const summaryStyle = styleOf(design, 'summary');
   summary.forEach(([label, amount], index) => {
-    if (index > 0) lines.push(summaryRule());
-    lines.push(...summaryRow(label, amount));
+    if (index > 0) sheet.add(null, summaryRule());
+    for (const row of summaryRow(label, amount)) {
+      sheet.add('summary', dress(summaryStyle, row));
+    }
   });
 
-  lines.push(summaryRule());
-  // The total stays inside the frame: doubling its height would break every
-  // rule on the line, so it carries bold and the currency instead.
-  lines.push(
-    BOLD_ON +
-      summaryRow(word('total', lang), `${params.total} ${params.currency}`).join('\n') +
-      BOLD_OFF,
-  );
-  lines.push(tableBottom() + LINE_SPACING_DEFAULT);
-  if (params.qrUrl) {
-    lines.push('');
-    lines.push(ALIGN_CENTER + qrCommand(params.qrUrl));
-    lines.push('Skanla we bonus topla');
-    lines.push(ALIGN_LEFT);
+  sheet.add(null, summaryRule());
+  // The total stays inside the frame, so its size is the frame's to decide
+  // and only its weight is the branch's. Which is the one a manager wants:
+  // a bold total reads as shouting on a small bill.
+  const totalStyle = styleOf(design, 'total');
+  for (const row of summaryRow(
+    word('total', lang),
+    `${params.total} ${params.currency}`,
+  )) {
+    sheet.add('total', dress(totalStyle, row));
   }
-  lines.push(ALIGN_CENTER + word('thanks', lang) + ALIGN_LEFT, FEED_AND_CUT);
-  return lines.join('\n');
+  sheet.add(null, tableBottom() + LINE_SPACING_DEFAULT);
+
+  // A branch that has turned the QR off gets no QR even when the caller has
+  // a URL to print — the setting is the branch's answer, not the caller's.
+  if (params.qrUrl && (design?.showQr ?? true)) {
+    sheet.add(null, '');
+    sheet.add(null, ALIGN_CENTER + qrCommand(params.qrUrl));
+    sheet.add('qrCaption', dress(styleOf(design, 'qrCaption'), 'Skanla we bonus topla'));
+    sheet.add(null, ALIGN_LEFT);
+  }
+
+  // The branch's own sign-off replaces the built-in thank-you rather than
+  // joining it: two closing lines read as a mistake.
+  const closing = clean(design?.footer);
+  const footerStyle = styleOf(design, 'footer');
+  const chunks = closing
+    ? wrap(closing, widthFor(footerStyle))
+    : [word('thanks', lang)];
+  chunks.forEach((chunk, index) => {
+    // The align command rides on the first line of the sign-off. Pushed as
+    // its own entry it becomes a blank line on the paper, which is how the
+    // first draft printed an extra gap above every footer.
+    sheet.add(
+      'footer',
+      dress(footerStyle, chunk, index === 0 ? ALIGN_CENTER : '') +
+        (index === chunks.length - 1 ? ALIGN_LEFT : ''),
+    );
+  });
+  sheet.add(null, FEED_AND_CUT);
+
+  return { ticket: sheet.lines.join('\n'), elements: sheet.elements };
+}
+
+export const buildReceipt = (params: ReceiptParams): string =>
+  composeReceipt(params).ticket;
+
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+/// One line of the bill as the paper will carry it.
+export interface PreviewLine {
+  text: string;
+  size: 'NORMAL' | 'TALL' | 'BIG';
+  bold: boolean;
+  align: 'left' | 'center';
+  /// A QR block, which has no text to show — the console draws a placeholder.
+  qr?: boolean;
+  /// Which block of the bill this line belongs to, or null for structure —
+  /// the frame, the rules, the cut. Structure is not styleable, so the
+  /// console shows those lines but does not let anyone tap them.
+  element?: ReceiptElement | null;
+}
+
+/// What a built ticket looks like once the printer has read it.
+///
+/// Deliberately a reader of the real output rather than a second layout: a
+/// preview that renders the bill its own way is a preview that lies the
+/// moment either side is touched. This walks the very string that goes down
+/// the socket, keeps the styling the printer would apply, and drops the
+/// bytes it would swallow.
+export function renderPreview(
+  ticket: string,
+  elements?: (ReceiptElement | null)[],
+): PreviewLine[] {
+  const out: PreviewLine[] = [];
+  let bold = false;
+  let align: 'left' | 'center' = 'left';
+  let size: PreviewLine['size'] = 'NORMAL';
+
+  const rows = ticket.split('\n');
+  for (let row = 0; row < rows.length; row++) {
+    const raw = rows[row];
+    const element = elements?.[row] ?? null;
+    let text = '';
+    let qr = false;
+    // The builder wraps a line in its styling and resets at the end —
+    // `BOLD_ON + text + BOLD_OFF` — so reading the state after the line is
+    // read is reading the reset. What the paper shows is the state while
+    // the characters were going down, so that is what is captured.
+    let lineBold: boolean | null = null;
+    let lineSize: PreviewLine['size'] | null = null;
+    let lineAlign: 'left' | 'center' | null = null;
+
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+
+      if (ch === ESC) {
+        const cmd = raw[i + 1];
+        if (cmd === 'E') { bold = raw[i + 2] === '1'; i += 2; continue; }
+        if (cmd === 'a') { align = raw[i + 2] === '1' ? 'center' : 'left'; i += 2; continue; }
+        if (cmd === 't' || cmd === '3' || cmd === 'M') { i += 2; continue; }
+        if (cmd === 'd') { i += 2; continue; }
+        if (cmd === '@' || cmd === '2' || cmd === 'm') { i += 1; continue; }
+        i += 1;
+        continue;
+      }
+
+      if (ch === FS) { i += 1; continue; }
+
+      if (ch === GS) {
+        if (raw[i + 1] === '!') {
+          const n = raw.charCodeAt(i + 2);
+          size = n === 0x11 ? 'BIG' : n === 0x01 ? 'TALL' : 'NORMAL';
+          i += 2;
+          continue;
+        }
+        // `GS ( k` — the QR block. Its payload is binary and several
+        // commands long, so the whole line is reported as a QR and nothing
+        // of it is printed as text.
+        if (raw[i + 1] === '(') { qr = true; text = ''; i = raw.length; continue; }
+        i += 1;
+        continue;
+      }
+
+      if (lineBold === null) {
+        lineBold = bold;
+        lineSize = size;
+        lineAlign = align;
+      }
+      text += ch;
+    }
+
+    if (qr) {
+      out.push({ text: '', size: 'NORMAL', bold: false, align: 'center', qr: true, element });
+      continue;
+    }
+
+    // Centring is the printer's job, not the builder's, so the preview has
+    // to do it too — otherwise every centred line shows up hard left.
+    const shown = lineAlign ?? align;
+    const trimmed = shown === 'center' ? text.trim() : text;
+    out.push({
+      text: trimmed,
+      size: lineSize ?? size,
+      bold: lineBold ?? bold,
+      align: shown,
+      element,
+    });
+  }
+
+  while (out.length > 0 && out[out.length - 1].text === '' && !out[out.length - 1].qr) {
+    out.pop();
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

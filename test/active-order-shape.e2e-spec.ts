@@ -139,4 +139,60 @@ describe('the active order a table hands back', () => {
 
     expect(res.body.order.awaitingAcceptance).toBe(false);
   });
+
+  /// The line already recorded which picture the dish had when it was
+  /// ordered, but the column is an id and no screen can turn an id into a
+  /// picture. Every till drew a grey plate instead.
+  it('hands back the picture each line was ordered with', async () => {
+    const image = await fixture.prisma.image.create({
+      data: { folderName: 'branch/food', ext: 'webp' },
+    });
+    await fixture.prisma.dish.update({
+      where: { id: world.dishId },
+      data: { imageId: image.id },
+    });
+
+    await openOrder();
+    const res = await active().expect(200);
+
+    expect(res.body.order.items[0].imageUrl).toBe(
+      `/images/branch/food/${image.id}.webp`,
+    );
+    // The row it was built from is not the client's business.
+    expect(res.body.order.items[0]).not.toHaveProperty('image');
+  });
+
+  /// A dish photographed after the order was taken, or deleted from the menu
+  /// entirely, must not change or break the line that was already served.
+  it('keeps the picture the line was ordered with, not the menu\'s current one', async () => {
+    const ordered = await fixture.prisma.image.create({
+      data: { folderName: 'branch/food', ext: 'webp' },
+    });
+    await fixture.prisma.dish.update({
+      where: { id: world.dishId },
+      data: { imageId: ordered.id },
+    });
+    await openOrder();
+
+    const replacement = await fixture.prisma.image.create({
+      data: { folderName: 'branch/food', ext: 'png' },
+    });
+    await fixture.prisma.dish.update({
+      where: { id: world.dishId },
+      data: { imageId: replacement.id },
+    });
+
+    const res = await active().expect(200);
+
+    expect(res.body.order.items[0].imageUrl).toBe(
+      `/images/branch/food/${ordered.id}.webp`,
+    );
+  });
+
+  it('says plainly when a line has no picture at all', async () => {
+    await openOrder();
+    const res = await active().expect(200);
+
+    expect(res.body.order.items[0].imageUrl).toBeNull();
+  });
 });

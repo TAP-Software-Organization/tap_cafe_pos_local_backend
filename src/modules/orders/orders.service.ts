@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
+import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
 import {
   computeAppliedPromotions,
@@ -12,7 +13,14 @@ import {
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
-import { buildReceipt, encodeTicket, isTicketLang, named, sendTicket } from '../kitchen/escpos-printer';
+import {
+  buildReceipt,
+  encodeTicket,
+  isTicketLang,
+  named,
+  sendTicket,
+  type ReceiptDesign,
+} from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import {
   OrderEventType,
@@ -65,6 +73,10 @@ const CANCELLABLE_STATUSES = [
 const ORDER_INCLUDE = {
   items: {
     include: {
+      // The dish's picture as it was when the line was taken, not as the
+      // menu has it now. A dish that has since been rephotographed — or
+      // deleted — still shows the guest what they ordered.
+      image: { select: { id: true, folderName: true, ext: true } },
       extras: true,
       comboSlots: {
         include: {
@@ -95,7 +107,7 @@ const ORDER_INCLUDE = {
 /// All three are computed from columns the client already receives, but
 /// working them out is a precedence question with a right answer — leaving it
 /// to three separate apps is how they come to disagree.
-function withItemStatus<T extends { items: OrderItemRow[] }>(order: T): T {
+function withItemStatus<T extends { items: OrderItemRow[] }>(order: T) {
   return {
     ...order,
     // An order can be OPEN and still be waiting for someone here to take it.
@@ -107,15 +119,19 @@ function withItemStatus<T extends { items: OrderItemRow[] }>(order: T): T {
     awaitingAcceptance: order.items.some(
       (item) => item.lockedAt === null && item.cancelledAt === null,
     ),
-    items: order.items.map((item) => ({
+    // The image row is joined only to build the URL; the client has no use
+    // for the folder and extension it was assembled from.
+    items: order.items.map(({ image, ...item }) => ({
       ...item,
       status: orderItemStatus(item),
       billed: isBillable(item),
+      imageUrl: imageUrl(image ?? null),
     })),
   };
 }
 
 type OrderItemRow = {
+  image?: { id: string; folderName: string; ext: string } | null;
   lockedAt: Date | null;
   printedAt: Date | null;
   kitchenStatus: string;
@@ -1197,13 +1213,31 @@ export class OrdersService {
       // The order id is the same UUID that syncs to the cloud, so the cloud
       // /claim/<id> resolves it.
       qrUrl: `${process.env.MENU_BASE_URL || 'https://menu.shuglabilim.com'}/claim/${order.id}`,
+      design: {
+        slogan: branch.receiptSlogan,
+        address: branch.receiptAddress,
+        phone: branch.receiptPhone,
+        footer: branch.receiptFooter,
+        showQr: branch.receiptShowQr,
+        // Checked by the DTO on the way in and stored as JSON; a row from
+        // before the column existed is null, which the builder reads as
+        // "print the stock bill".
+        styles:
+          branch.receiptStyles !== null &&
+          typeof branch.receiptStyles === 'object' &&
+          !Array.isArray(branch.receiptStyles)
+            ? (branch.receiptStyles as ReceiptDesign['styles'])
+            : null,
+      },
     });
 
     if (branch.receiptPrinterIp) {
       // The cafe's logo goes on the paper ahead of everything else, when the
       // cafe has given us one. Binary, so the text is encoded separately and
       // the two are handed to the socket as bytes.
-      const logo = await this.receiptLogo.command();
+      const logo = branch.receiptShowLogo
+        ? await this.receiptLogo.command()
+        : null;
       const paper = logo
         ? Buffer.concat([logo, encodeTicket(receipt)])
         : receipt;
