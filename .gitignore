@@ -6,6 +6,19 @@ coverage/
 .DS_Store
 generated/
 
+# Copies of .env made by hand while a box is being set up. .env itself is
+# ignored above; these were not, so one `git add -A` would have put the
+# database password and JWT_SECRET in the repository.
+.env.bak.*
+
+# Written by the backend when a box is provisioned through the app, and it
+# holds that branch's token. Never source — it belongs to the machine.
+/sync-config.json
+
+# The receipt logo the console uploaded, kept where the printer service
+# reads it from. Runtime state: re-uploading it is how you change it.
+/data/
+
 # Per-branch image cache downloaded by the sync image mirror (ImageMirrorService).
 # The committed seed images under dishes/ categories/ combos/ extras/ stay tracked.
 /public/images/*/
