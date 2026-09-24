@@ -17,7 +17,16 @@ const INIT = `${ESC}@`;
 const CANCEL_CHINESE = `${FS}.`;
 /// Code page 17 = PC866, the one that carries Cyrillic. Set once at the top of
 /// every ticket so the bytes written below are read the way they were encoded.
-const CODEPAGE_866 = `${ESC}t\x11`;
+/// Most of the bill: Cyrillic, and the box-drawing glyphs the table is
+/// ruled with.
+const PAGE_866 = 0x11;
+
+/// The Turkmen letters. Which number this is depends on the printer, so it
+/// was settled by printing the same six letters on every candidate page and
+/// reading the paper: this one answers on 18, PC852.
+const PAGE_852 = 18;
+
+const CODEPAGE_866 = `${ESC}t${String.fromCharCode(PAGE_866)}`;
 
 const BOLD_ON = `${ESC}E1`;
 const BOLD_OFF = `${ESC}E0`;
@@ -335,11 +344,10 @@ const TRANSLITERATIONS: Record<string, string> = {
   '‘': "'", '’': "'", '‚': ',',
   '“': '"', '”': '"', '„': '"',
   '…': '...', ' ': ' ', '•': '*', '·': '-',
-  // Turkmen and Turkish letters PC866 does not carry.
-  'ä': 'a', 'Ä': 'A', 'ň': 'n', 'Ň': 'N', 'ö': 'o', 'Ö': 'O',
-  'ş': 's', 'Ş': 'S', 'ü': 'u', 'Ü': 'U', 'ý': 'y', 'Ý': 'Y',
-  'ž': 'z', 'Ž': 'Z', 'ç': 'c', 'Ç': 'C', 'ı': 'i', 'İ': 'I',
-  'ğ': 'g', 'Ğ': 'G',
+  // Turkish letters that are not in the Turkmen alphabet, and that no page
+  // this printer is driven with carries. The Turkmen letters used to be in
+  // here too — see LATIN2_BYTE, which is where they went.
+  'ı': 'i', 'İ': 'I', 'ğ': 'g', 'Ğ': 'G',
 };
 
 /// Customer/staff free-text (item + order notes, names) is attacker-influenced
@@ -379,20 +387,97 @@ function cp866Byte(codePoint: number): number | null {
   return null;
 }
 
-/// Turns a built ticket into the bytes the printer expects. Anything with no
-/// glyph becomes '?' rather than a multi-byte sequence the printer would read
-/// as two pieces of nonsense.
+/// The Turkmen alphabet, in PC852.
+///
+/// No single page this printer has holds everything the bill needs. PC866
+/// carries Cyrillic and the glyphs the table is ruled with, but none of
+/// ä ň ö ş ü ý. PC852 carries all six and no Cyrillic. So a ticket uses
+/// both and says which as it goes.
+///
+/// ž and ç are here because they are Turkmen letters too. ı İ ğ Ğ are not —
+/// they are Turkish, no page in use carries them, and they stay
+/// transliterated.
+///
+/// The box-drawing glyphs are listed as well, at the same bytes PC866 puts
+/// them. They cost nothing to include and they save a page change in the
+/// middle of every framed row with a Turkmen dish name in it — which, on a
+/// Turkmen bill, is most of them.
+const CP852_BYTE: Record<string, number> = {
+  'ä': 0x84, 'Ä': 0x8e, 'ň': 0xe5, 'Ň': 0xd5, 'ö': 0x94, 'Ö': 0x99,
+  'ş': 0xad, 'Ş': 0xb8, 'ü': 0x81, 'Ü': 0x9a, 'ý': 0xec, 'Ý': 0xed,
+  'ž': 0xa7, 'Ž': 0xa6, 'ç': 0x87, 'Ç': 0x80,
+  ...CP866_BOX,
+};
+
+/// The pages a ticket is printed from, in the order they are tried for a
+/// character neither the current page nor ASCII can carry.
+const PAGES: { id: number; byteFor: (char: string, code: number) => number | null }[] = [
+  { id: PAGE_866, byteFor: (_char, code) => cp866Byte(code) },
+  { id: PAGE_852, byteFor: (char) => CP852_BYTE[char] ?? null },
+];
+
+/// Turns a built ticket into the bytes the printer expects, changing code
+/// page as the characters need it.
+///
+/// ASCII is the same byte in every page the printer has, so it never forces
+/// a change — which is what keeps `Her ertir - taze nahar` to one change
+/// rather than one per letter. Anything neither page carries becomes '?'
+/// rather than a multi-byte sequence the printer would read as two pieces of
+/// nonsense.
 export function encodeTicket(ticket: string): Buffer {
+  const chars = Array.from(ticket);
   const bytes: number[] = [];
-  for (const char of ticket) {
-    const code = char.codePointAt(0)!;
+
+  // Which page the printer is on. Unknown to begin with, and the builder's
+  // own commands are read as they go past: `ESC @` puts the printer back to
+  // whatever it was configured with, and `ESC t n` is the builder choosing
+  // a page. Without reading those, this would select a page the printer is
+  // already on, at the head of every ticket.
+  let page: number | null = null;
+
+  const select = (wanted: number): void => {
+    if (page === wanted) return;
+    bytes.push(0x1b, 0x74, wanted);
+    page = wanted;
+  };
+
+  for (let i = 0; i < chars.length; i++) {
+    const code = chars[i].codePointAt(0)!;
+
     if (code < 0x80) {
+      if (code === 0x1b && chars[i + 1] === '@') page = null;
+      if (code === 0x1b && chars[i + 1] === 't' && i + 2 < chars.length) {
+        page = chars[i + 2].charCodeAt(0);
+      }
       bytes.push(code);
       continue;
     }
-    const mapped = cp866Byte(code);
-    bytes.push(mapped ?? 0x3f);
+
+    // Stay where we are when the page we are on can print it. Both pages
+    // carry the table's rules at the same bytes, so a framed row with a
+    // Turkmen name in it prints on one page instead of changing at every
+    // cell wall.
+    const here = PAGES.find((candidate) => candidate.id === page);
+    const staying = here?.byteFor(chars[i], code) ?? null;
+    if (staying !== null) {
+      bytes.push(staying);
+      continue;
+    }
+
+    const elsewhere = PAGES.map((candidate) => ({
+      id: candidate.id,
+      byte: candidate.byteFor(chars[i], code),
+    })).find((candidate) => candidate.byte !== null);
+
+    if (elsewhere) {
+      select(elsewhere.id);
+      bytes.push(elsewhere.byte!);
+      continue;
+    }
+
+    bytes.push(0x3f);
   }
+
   return Buffer.from(bytes);
 }
 

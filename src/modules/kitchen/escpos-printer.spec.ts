@@ -49,7 +49,10 @@ describe('ticket text', () => {
     // printer reads single bytes and the dash is three.
     expect(sanitize('Order #9 — Table 3')).toBe('Order #9 - Table 3');
     expect(sanitize('“quoted” … it’s')).toBe('"quoted" ... it\'s');
-    expect(sanitize('Şüle nahar')).toBe('Sule nahar');
+    // Turkmen letters are not among them any more — the printer has a page
+    // that carries them. Turkish ones it has no page for still go.
+    expect(sanitize('Şüle nahar')).toBe('Şüle nahar');
+    expect(sanitize('ğıİĞ')).toBe('giIG');
   });
 
   it('still strips control bytes, which could carry printer commands', () => {
@@ -70,10 +73,10 @@ describe('encoding', () => {
   });
 
   it('writes Cyrillic as single PC866 bytes, not UTF-8 pairs', () => {
-    // 'Кофе' is 8 bytes in UTF-8 and 4 in the code page the printer is set to.
+    // 'Кофе' is 8 bytes in UTF-8 and 4 in the code page the printer is set
+    // to, behind the three that select that page.
     const bytes = encodeTicket('Кофе');
-    expect(bytes).toHaveLength(4);
-    expect([...bytes]).toEqual([0x8a, 0xae, 0xe4, 0xa5]);
+    expect([...bytes]).toEqual([0x1b, 0x74, 0x11, 0x8a, 0xae, 0xe4, 0xa5]);
   });
 
   it('substitutes rather than emitting bytes that would print as noise', () => {
@@ -946,14 +949,39 @@ describe('styling the bill block by block', () => {
 /// has no glyph for with a question mark. Guest text has always gone through
 /// the sanitiser; the printer's own built-in words had not, and the Turkmen
 /// ones came off the paper broken.
-describe('the printer\'s own words on a Turkmen roll', () => {
-  const paper = (ticket: string) => encodeTicket(ticket).toString('latin1');
+/// No single page the printer has holds everything the bill needs, so the
+/// ticket uses two and says which as it goes. Before this, the Turkmen
+/// letters were flattened on the way in — `Sag boluň!` printed as
+/// `Sag bolun!` at best, and `Sag bolu?!` once the flattening was skipped.
+describe('Turkmen on the roll', () => {
+  const bytes = (ticket: string) => [...encodeTicket(ticket)];
 
-  it('prints the stock sign-off without a question mark in it', () => {
-    const ticket = receipt({ lang: 'tm' });
+  /// Finds a `ESC t n` and reports the n, so a test can say which page a
+  /// character was printed from rather than just which byte it became.
+  const pagesUsed = (ticket: string): number[] => {
+    const out: number[] = [];
+    const b = bytes(ticket);
+    for (let i = 0; i + 2 < b.length; i++) {
+      if (b[i] === 0x1b && b[i + 1] === 0x74) out.push(b[i + 2]);
+    }
+    return out;
+  };
 
-    expect(paper(ticket)).toContain('Sag bolun!');
-    expect(paper(ticket)).not.toContain('Sag bolu?');
+  it('prints the letters themselves, not the nearest English one', () => {
+    // ň — the letter the stock Turkmen sign-off turns on.
+    expect(bytes('ň')).toEqual([0x1b, 0x74, 18, 0xe5]);
+    expect(bytes('äöşüý')).toEqual([
+      0x1b, 0x74, 18, 0x84, 0x94, 0xad, 0x81, 0xec,
+    ]);
+  });
+
+  it('prints the stock sign-off with its own letters', () => {
+    const printed = bytes(receipt({ lang: 'tm' }));
+
+    // 0x3f is '?', which is what an unknown character comes out as.
+    expect(printed).not.toContain(0x3f);
+    expect(printed).toContain(0xe5);
+    expect(pagesUsed(receipt({ lang: 'tm' }))).toContain(18);
   });
 
   it('prints the kitchen banners the same way', () => {
@@ -967,15 +995,54 @@ describe('the printer\'s own words on a Turkmen roll', () => {
       note: null,
     });
 
-    expect(paper(cancelled)).toContain('GOYBOLSUN');
-    expect(paper(cancelled)).not.toContain('?');
+    expect(bytes(cancelled)).not.toContain(0x3f);
+    expect(pagesUsed(cancelled)).toContain(18);
   });
 
-  /// Russian is in the code page and must come through untouched — the
-  /// sanitiser is there for what the printer cannot set, not for everything
-  /// that is not English.
+  /// ASCII is the same byte in every page the printer has, so a run of
+  /// Turkmen words costs one change and not one per accented letter.
+  it('changes page once for a line, not once for a letter', () => {
+    expect(pagesUsed('Her ertir täze nahar, süýtli kaşa')).toEqual([18]);
+  });
+
+  it('goes back only for what PC852 cannot print', () => {
+    // PC866 for the rule it opens with, out to PC852 for the name — and it
+    // stays there for the next rule, because both pages draw that at the
+    // same byte. Only the Cyrillic brings it back.
+    expect(pagesUsed('│ Şüle │ Кофе │')).toEqual([0x11, 18, 0x11]);
+  });
+
+  /// A Turkmen bill is mostly the ruled table, and a row of it would
+  /// otherwise mean a page change at every cell wall.
+  it('prints a whole framed row on one page', () => {
+    // Opening on PC866, the way the ticket's own header leaves the printer.
+    // That first entry is the header's; the row itself costs one change and
+    // holds it to the end, rules and all.
+    expect(pagesUsed('\x1bt\x11│ Şüle nahar │ 2 │ 24.00 │')).toEqual([
+      0x11,
+      18,
+    ]);
+  });
+
+  /// The builder sets the page at the head of every ticket. Selecting it
+  /// again on the first Cyrillic character would be three wasted bytes on
+  /// every line of every receipt.
+  it('does not re-select the page the builder already set', () => {
+    expect(pagesUsed(receipt({ lang: 'ru' }))).toEqual([0x11]);
+  });
+
+  /// Russian is in PC866 and comes through untouched. The sanitiser is
+  /// there for what no page carries, not for everything that is not
+  /// English.
   it('leaves Russian alone', () => {
     expect(visibleLines(receipt({ lang: 'ru' })).join('\n')).toContain('Спасибо!');
+  });
+
+  it('still substitutes what neither page carries', () => {
+    expect(bytes('漢')).toEqual([0x3f]);
+    // Turkish, not Turkmen: flattened on the way in, so it never reaches
+    // the encoder as anything but ASCII.
+    expect(bytes(sanitize('ğ'))).toEqual([0x67]);
   });
 });
 
