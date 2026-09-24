@@ -11,6 +11,7 @@ import {
   encodeTicket,
   renderPreview,
   sanitize,
+  printsBlock,
   sizeIsFree,
   styleOf,
   type ReceiptDesign,
@@ -975,5 +976,128 @@ describe('the printer\'s own words on a Turkmen roll', () => {
   /// that is not English.
   it('leaves Russian alone', () => {
     expect(visibleLines(receipt({ lang: 'ru' })).join('\n')).toContain('Спасибо!');
+  });
+});
+
+
+/// Where the branch's own words sit on the roll.
+///
+/// One field apiece, two places they can print. A cafe that moves its phone
+/// from the top to the bottom does not retype it, and a cafe that prints it
+/// in both places cannot end up with two different numbers.
+describe('putting the slogan, address and phone where the branch wants them', () => {
+  const bill = (design: ReceiptDesign) => {
+    const built = composeReceipt({
+      branchName: 'Main Branch',
+      orderNumber: 11,
+      lang: 'en',
+      items: [
+        { name: 'Lemonade', quantity: 1, unitPrice: '22.00', totalPrice: '22.00', details: [] },
+      ],
+      subtotal: '22.00',
+      discountTotal: '0.00',
+      serviceCharge: '0.00',
+      serviceChargePercent: 0,
+      total: '22.00',
+      currency: 'TMT',
+      design,
+    });
+    return renderPreview(built.ticket, built.elements);
+  };
+
+  const words = {
+    slogan: 'Fresh every morning',
+    address: 'Garassyzlyk 12',
+    phone: '+993 12 000000',
+  };
+
+  const at = (lines: ReturnType<typeof bill>, element: string) =>
+    lines.findIndex((line) => line.element === element);
+
+  it('prints all three under the name when nothing has been chosen', () => {
+    const lines = bill(words);
+
+    expect(at(lines, 'slogan')).toBeGreaterThan(-1);
+    expect(at(lines, 'address')).toBeGreaterThan(-1);
+    expect(at(lines, 'phone')).toBeGreaterThan(-1);
+    expect(at(lines, 'sloganBottom')).toBe(-1);
+    expect(at(lines, 'addressBottom')).toBe(-1);
+    expect(at(lines, 'phoneBottom')).toBe(-1);
+  });
+
+  it('moves a block to the foot of the bill', () => {
+    const lines = bill({
+      ...words,
+      placement: { phone: false, phoneBottom: true },
+    });
+
+    expect(at(lines, 'phone')).toBe(-1);
+    const bottom = at(lines, 'phoneBottom');
+    expect(bottom).toBeGreaterThan(-1);
+    expect(lines[bottom].text).toContain('+993 12 000000');
+    // Below the figures, which is what "at the bottom" has to mean.
+    expect(bottom).toBeGreaterThan(at(lines, 'total'));
+  });
+
+  it('prints the same words in both halves when asked for both', () => {
+    const lines = bill({ ...words, placement: { addressBottom: true } });
+
+    const top = at(lines, 'address');
+    const bottom = at(lines, 'addressBottom');
+    expect(top).toBeGreaterThan(-1);
+    expect(bottom).toBeGreaterThan(top);
+    // The same field, so they cannot drift apart.
+    expect(lines[top].text.trim()).toBe(lines[bottom].text.trim());
+    // And set the same way. The table leaves the printer aligned left, and
+    // the same words left at the foot of a bill they were centred above
+    // read as two different addresses.
+    expect(lines[bottom].align).toBe('center');
+  });
+
+  /// Centring is switched on for the block and off again after it. Left
+  /// running, it would swallow the sign-off, which sets its own.
+  it('puts the printer back to the left after the block', () => {
+    const lines = bill({ ...words, placement: { addressBottom: true } });
+    const footer = lines[lines.length - 1];
+
+    expect(footer.text).toContain('Thank you');
+    expect(footer.align).toBe('center');
+  });
+
+  it('prints nothing for a block turned off in both halves', () => {
+    const lines = bill({ ...words, placement: { slogan: false } });
+
+    expect(at(lines, 'slogan')).toBe(-1);
+    expect(at(lines, 'sloganBottom')).toBe(-1);
+    expect(lines.every((line) => !line.text.includes('Fresh every'))).toBe(true);
+  });
+
+  /// The two copies are separate blocks precisely so they can be set apart:
+  /// a phone big enough to read across a counter at the foot of the bill,
+  /// and the same number quietly under the name.
+  it('styles the two copies apart from each other', () => {
+    const lines = bill({
+      ...words,
+      placement: { phoneBottom: true },
+      styles: { phoneBottom: { bold: true, size: 'TALL' } },
+    });
+
+    expect(lines[at(lines, 'phone')]).toMatchObject({ bold: false, size: 'NORMAL' });
+    expect(lines[at(lines, 'phoneBottom')]).toMatchObject({ bold: true, size: 'TALL' });
+  });
+
+  it('leaves a block out when the branch has written no words for it', () => {
+    const lines = bill({ placement: { phoneBottom: true } });
+
+    expect(at(lines, 'phone')).toBe(-1);
+    expect(at(lines, 'phoneBottom')).toBe(-1);
+  });
+
+  /// Only the six that move are ever absent. Everything else is structure or
+  /// a figure the bill cannot be read without.
+  it('will not let anything else be turned off', () => {
+    expect(printsBlock(undefined, 'total')).toBe(true);
+    expect(printsBlock({ placement: { total: false } }, 'total')).toBe(true);
+    expect(printsBlock(undefined, 'sloganBottom')).toBe(false);
   });
 });

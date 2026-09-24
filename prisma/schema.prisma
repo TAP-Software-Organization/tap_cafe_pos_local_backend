@@ -223,6 +223,14 @@ model Branch {
   /// the DTO, which is where a bad value can still be refused with a
   /// message instead of a constraint violation.
   receiptStyles           Json?    @map("receipt_styles")
+  /// Which of the movable blocks print, keyed by the same block names —
+  /// `{"address": true, "addressBottom": true}` puts the address in both
+  /// halves of the roll. Only the slogan, the address and the phone move;
+  /// everything else is structure or a figure the bill cannot do without.
+  ///
+  /// The words themselves are not in here. A cafe has one address, and a
+  /// second copy of it is a way to end up with two different ones.
+  receiptPlacement        Json?    @map("receipt_placement")
   receiptShowLogo         Boolean  @default(true) @map("receipt_show_logo")
   receiptShowQr           Boolean  @default(true) @map("receipt_show_qr")
 

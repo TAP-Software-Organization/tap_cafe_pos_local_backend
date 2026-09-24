@@ -130,6 +130,17 @@ function withItemStatus<T extends { items: OrderItemRow[] }>(order: T) {
   };
 }
 
+/// A Json column as the receipt builder wants it.
+///
+/// Checked by the DTO on the way in and stored as JSON; a row from before
+/// the column existed is null. Anything else is treated as nothing rather
+/// than thrown over — a malformed setting should cost a branch its styling,
+/// not its receipt.
+const jsonMap = <T>(value: unknown): T | null =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as T)
+    : null;
+
 type OrderItemRow = {
   image?: { id: string; folderName: string; ext: string } | null;
   lockedAt: Date | null;
@@ -1222,12 +1233,8 @@ export class OrdersService {
         // Checked by the DTO on the way in and stored as JSON; a row from
         // before the column existed is null, which the builder reads as
         // "print the stock bill".
-        styles:
-          branch.receiptStyles !== null &&
-          typeof branch.receiptStyles === 'object' &&
-          !Array.isArray(branch.receiptStyles)
-            ? (branch.receiptStyles as ReceiptDesign['styles'])
-            : null,
+        styles: jsonMap<ReceiptDesign['styles']>(branch.receiptStyles),
+        placement: jsonMap<ReceiptDesign['placement']>(branch.receiptPlacement),
       },
     });
 

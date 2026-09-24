@@ -13,6 +13,7 @@ import {
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import {
+  ReceiptPlacementMap,
   ReceiptStylesMap,
   UpdateBranchSettingsDto,
 } from './dto/update-settings.dto';
@@ -25,10 +26,16 @@ import {
 /// nothing, and an unexpected value is treated as nothing rather than
 /// thrown over: a malformed style should cost a branch its styling, not its
 /// receipt.
-const readStyles = (value: unknown): ReceiptStylesMap | null =>
+const readJsonMap = <T>(value: unknown): T | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as ReceiptStylesMap)
+    ? (value as T)
     : null;
+
+const readStyles = (value: unknown): ReceiptStylesMap | null =>
+  readJsonMap<ReceiptStylesMap>(value);
+
+const readPlacement = (value: unknown): ReceiptPlacementMap | null =>
+  readJsonMap<ReceiptPlacementMap>(value);
 
 /// Branch-level knobs the manager owns: the service charge, the discount
 /// guardrail, and where receipts print. Small enough not to need a screen of
@@ -54,6 +61,7 @@ export class SettingsService {
         receiptPhone: true,
         receiptFooter: true,
         receiptStyles: true,
+        receiptPlacement: true,
         receiptShowLogo: true,
         receiptShowQr: true,
       },
@@ -128,6 +136,10 @@ export class SettingsService {
         footer: pick(dto.receiptFooter, saved.receiptFooter),
         showQr: pick(dto.receiptShowQr, saved.receiptShowQr),
         styles: pick(dto.receiptStyles, readStyles(saved.receiptStyles)),
+        placement: pick(
+          dto.receiptPlacement,
+          readPlacement(saved.receiptPlacement),
+        ),
       },
     });
 
@@ -178,6 +190,12 @@ export class SettingsService {
               // checked by the DTO. `DbNull` is how a column is cleared —
               // passing null would be read as "leave it alone".
               receiptStyles: (dto.receiptStyles ??
+                Prisma.DbNull) as Prisma.InputJsonValue,
+            }
+          : {}),
+        ...(dto.receiptPlacement !== undefined
+          ? {
+              receiptPlacement: (dto.receiptPlacement ??
                 Prisma.DbNull) as Prisma.InputJsonValue,
             }
           : {}),

@@ -126,6 +126,9 @@ export type ReceiptElement =
   | 'items'
   | 'summary'
   | 'total'
+  | 'sloganBottom'
+  | 'addressBottom'
+  | 'phoneBottom'
   | 'qrCaption'
   | 'footer';
 
@@ -167,9 +170,50 @@ export const RECEIPT_DEFAULT_STYLES: Readonly<
   items: { bold: false, size: 'NORMAL' },
   summary: { bold: false, size: 'NORMAL' },
   total: { bold: true, size: 'NORMAL' },
+  sloganBottom: { bold: false, size: 'NORMAL' },
+  addressBottom: { bold: false, size: 'NORMAL' },
+  phoneBottom: { bold: false, size: 'NORMAL' },
   qrCaption: { bold: false, size: 'NORMAL' },
   footer: { bold: false, size: 'NORMAL' },
 };
+
+/// The branch's own words, and the two places on the roll they can print.
+///
+/// The same text either way — a cafe has one address, and writing it twice
+/// is a way to have two of them. What a branch chooses is where it goes:
+/// under the name, above the sign-off, or both.
+export const MOVABLE_PAIRS: ReadonlyArray<
+  readonly [top: ReceiptElement, bottom: ReceiptElement, of: 'slogan' | 'address' | 'phone']
+> = [
+  ['slogan', 'sloganBottom', 'slogan'],
+  ['address', 'addressBottom', 'address'],
+  ['phone', 'phoneBottom', 'phone'],
+];
+
+/// Where each movable block prints when the branch has not said otherwise:
+/// under the name, which is where all three printed before there was
+/// anywhere else to put them.
+export const RECEIPT_DEFAULT_PLACEMENT: Readonly<
+  Partial<Record<ReceiptElement, boolean>>
+> = {
+  slogan: true,
+  address: true,
+  phone: true,
+  sloganBottom: false,
+  addressBottom: false,
+  phoneBottom: false,
+};
+
+/// Whether this block prints at all. Only the movable six are ever absent —
+/// everything else is structure or a figure the bill cannot do without.
+export function printsBlock(
+  design: ReceiptDesign | undefined,
+  element: ReceiptElement,
+): boolean {
+  const fallback = RECEIPT_DEFAULT_PLACEMENT[element];
+  if (fallback === undefined) return true;
+  return design?.placement?.[element] ?? fallback;
+}
 
 export const RECEIPT_ELEMENTS = Object.keys(
   RECEIPT_DEFAULT_STYLES,
@@ -194,6 +238,9 @@ export interface ReceiptDesign {
   showQr?: boolean;
   /// Per-block overrides. Anything absent keeps its default above.
   styles?: Partial<Record<ReceiptElement, ElementStyle>> | null;
+  /// Which of the movable blocks print, keyed the same way. Anything absent
+  /// keeps [RECEIPT_DEFAULT_PLACEMENT].
+  placement?: Partial<Record<ReceiptElement, boolean>> | null;
 }
 
 const sizeCommand = (size: ReceiptSize): string =>
@@ -539,6 +586,45 @@ const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =
 /// above the branch name before this was written this way.
 const START = INIT + CANCEL_CHINESE + CODEPAGE_866;
 
+/// The slogan, the address and the phone, in the half of the roll they were
+/// put in.
+///
+/// The words come from one field apiece however many places they print, so a
+/// cafe that moves its address from the top to the bottom does not have to
+/// type it again — and cannot end up with two different addresses on one
+/// bill.
+function branchWords(
+  sheet: Sheet,
+  design: ReceiptDesign | undefined,
+  half: 'top' | 'bottom',
+): void {
+  const before = sheet.lines.length;
+
+  for (const [top, bottom, of] of MOVABLE_PAIRS) {
+    const element = half === 'top' ? top : bottom;
+    if (!printsBlock(design, element)) continue;
+
+    const text = clean(design?.[of]);
+    if (text === null) continue;
+
+    const style = styleOf(design, element);
+    for (const chunk of wrap(text, widthFor(style))) {
+      // Centred in both halves. At the top the header is already centred and
+      // this changes nothing; at the foot the table has just set the printer
+      // back to the left, and the same words left-aligned under a bill they
+      // were centred above reads as two different addresses.
+      sheet.add(element, dress(style, chunk, half === 'bottom' ? ALIGN_CENTER : ''));
+    }
+  }
+
+  // Put the printer back where the rest of the foot expects it. Left to
+  // itself, centring would run on into the sign-off and the QR caption,
+  // which set their own.
+  if (half === 'bottom' && sheet.lines.length > before) {
+    sheet.lines[sheet.lines.length - 1] += ALIGN_LEFT;
+  }
+}
+
 function header(
   sheet: Sheet,
   title: string,
@@ -556,31 +642,16 @@ function header(
     ),
   );
 
-  // The branch's own words, between the name and the order. Each is wrapped
-  // to the roll rather than cut: a slogan the printer truncates mid-word
-  // reads as a fault, not as a slogan.
-  const slogan = clean(design?.slogan);
-  if (slogan) {
-    const style = styleOf(design, 'slogan');
-    for (const chunk of wrap(slogan, widthFor(style))) {
-      sheet.add('slogan', dress(style, chunk));
-    }
-  }
-
-  // Two blocks rather than one "contact": each has a field of its own in the
-  // console, and a manager who wants the phone loud enough to read across a
-  // counter should not have to make the street address loud with it.
-  const contact: [ReceiptElement, string | null][] = [
-    ['address', clean(design?.address)],
-    ['phone', clean(design?.phone)],
-  ];
-  for (const [element, part] of contact) {
-    if (part === null) continue;
-    const style = styleOf(design, element);
-    for (const chunk of wrap(part, widthFor(style))) {
-      sheet.add(element, dress(style, chunk));
-    }
-  }
+  // The branch's own words, between the name and the order — whichever of
+  // them the branch put up here. Each is wrapped to the roll rather than
+  // cut: a slogan the printer truncates mid-word reads as a fault, not as a
+  // slogan.
+  //
+  // Three blocks rather than one "contact": each has a field of its own in
+  // the console, and a manager who wants the phone loud enough to read
+  // across a counter should not have to make the street address loud with
+  // it.
+  branchWords(sheet, design, 'top');
 
   sheet.add(
     'order',
@@ -1011,6 +1082,12 @@ export function composeReceipt(params: ReceiptParams): {
     sheet.add('total', dress(totalStyle, row));
   }
   sheet.add(null, tableBottom() + LINE_SPACING_DEFAULT);
+
+  // The branch's own words again, for a branch that put them down here —
+  // under the figures, above the QR and the sign-off. The order matches the
+  // order the console lists them in, so what a manager reads on the screen
+  // top to bottom is what comes off the roll top to bottom.
+  branchWords(sheet, design, 'bottom');
 
   // A branch that has turned the QR off gets no QR even when the caller has
   // a URL to print — the setting is the branch's answer, not the caller's.

@@ -17,6 +17,7 @@ import {
 } from 'class-validator';
 import { blankToNull } from '../../../common/utils/dto-transforms';
 import {
+  RECEIPT_DEFAULT_PLACEMENT,
   RECEIPT_ELEMENTS,
   type ElementStyle,
   type ReceiptElement,
@@ -78,6 +79,41 @@ export class IsReceiptStyles implements ValidatorConstraintInterface {
 }
 
 export type ReceiptStylesMap = Partial<Record<ReceiptElement, ElementStyle>>;
+
+/// Which movable blocks print, checked the same way as the styling map.
+///
+/// Only the six that move are accepted. Sending `total: false` would be a
+/// request to print a bill with no total on it, and is refused rather than
+/// stored and quietly ignored.
+@ValidatorConstraint({ name: 'receiptPlacement' })
+export class IsReceiptPlacement implements ValidatorConstraintInterface {
+  private detail = 'must be a map of blocks to true or false';
+
+  validate(value: unknown): boolean {
+    if (value === null) return true;
+    if (typeof value !== 'object' || Array.isArray(value)) {
+      this.detail = 'must be an object';
+      return false;
+    }
+    for (const [element, shown] of Object.entries(value as object)) {
+      if (!(element in RECEIPT_DEFAULT_PLACEMENT)) {
+        this.detail = `"${element}" is not a block that moves`;
+        return false;
+      }
+      if (typeof shown !== 'boolean') {
+        this.detail = `"${element}" must be true or false`;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  defaultMessage(): string {
+    return `receiptPlacement ${this.detail}`;
+  }
+}
+
+export type ReceiptPlacementMap = Partial<Record<ReceiptElement, boolean>>;
 
 export class UpdateBranchSettingsDto {
   /// Added to every bill on top of what was ordered, after any discount:
@@ -154,6 +190,18 @@ export class UpdateBranchSettingsDto {
   @IsOptional()
   @Validate(IsReceiptStyles)
   receiptStyles?: ReceiptStylesMap | null;
+
+  /// Where the branch's own words print. Only the blocks being changed need
+  /// to be sent; what is missing keeps the receipt's own default — all three
+  /// under the cafe name, none above the sign-off.
+  @ApiPropertyOptional({
+    description:
+      'Which movable blocks print, e.g. { "address": false, "addressBottom": true }',
+    example: { address: false, addressBottom: true },
+  })
+  @IsOptional()
+  @Validate(IsReceiptPlacement)
+  receiptPlacement?: ReceiptPlacementMap | null;
 
   @ApiPropertyOptional()
   @IsOptional()
