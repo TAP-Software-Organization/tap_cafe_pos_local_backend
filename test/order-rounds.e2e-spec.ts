@@ -65,6 +65,38 @@ describe('rounds', () => {
     expect(await rounds(id)).toEqual([1, 1, 1]);
   });
 
+  /// The console has no "add to this order" button. A cashier picks the
+  /// table, fills the basket and sends it — the same way they did the first
+  /// time. When the table already has an order open, the create collides
+  /// with the one-active-order-per-table constraint, and that was being read
+  /// as two tills racing: the existing order came back and the basket that
+  /// had just been sent was dropped on the floor, quietly, with a 201.
+  it('a second basket sent to the same table is added, not swallowed', async () => {
+    const id = await staffOrder(1);
+
+    const again = await request(server())
+      .post('/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.altDishId, quantity: 2 }],
+      })
+      .expect(201);
+
+    // The table's one order, carrying both trips.
+    expect(again.body.id).toBe(id);
+    expect(await rounds(id)).toEqual([1, 2]);
+
+    const names = await fixture.prisma.orderItem.findMany({
+      where: { orderId: id },
+      orderBy: { sortOrder: 'asc' },
+      select: { nameSnapshot: true, quantity: true },
+    });
+    expect(names).toHaveLength(2);
+    expect(names[1].quantity).toBe(2);
+  });
+
   it('a later dish starts a new round', async () => {
     const id = await staffOrder(1);
 

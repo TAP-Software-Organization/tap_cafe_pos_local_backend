@@ -439,13 +439,28 @@ export class OrdersService {
       // for them.
       await this.assertWaiterAssignedToOrderTable(ctx, dto.tableId!);
 
-      // One active order per table: if the table already has a live order
-      // (PENDING/OPEN/…, i.e. not closed or cancelled), reuse it instead of
-      // opening a second one.
+      // One active order per table: a table with a live order
+      // (PENDING/OPEN/…, i.e. not closed or cancelled) does not open a
+      // second one — the basket goes onto the one that is already there, as
+      // its own round.
+      //
+      // It used to say "reuse it" and then return that order without the
+      // items. The caller got a 201 and an order back, so nothing looked
+      // wrong, and the dishes that had just been sent were dropped on the
+      // floor. The only way to find out was that they never came.
+      //
+      // A second trip to a table is the ordinary case, not an error: the
+      // console has no "add to this order" button, so a cashier picks the
+      // table, fills the basket and sends it exactly as they did the first
+      // time.
       const active = await this.findActiveOrderForTable(dto.tableId!);
       if (active) {
         await this.tables.markOccupied(dto.tableId);
-        return active;
+        // Order-level words — the note, the customer's name — are not
+        // carried over. The order already has its own, and replacing the
+        // first trip's note with the second's would lose a line just as
+        // quietly as dropping the dishes did.
+        return this.addItems(ctx, active.id, { items: dto.items });
       }
 
       // A table with a booking close enough stops taking anyone else — unless
@@ -508,8 +523,23 @@ export class OrdersService {
       // table race below and handing back somebody else's order.
       if (isUniqueViolation(err, 'orders_shift_order_number')) throw err;
 
-      // Race: another create claimed the table's single active-order slot
-      // (orders_one_active_per_table) — return whichever order won.
+      // The table already has an order open (orders_one_active_per_table).
+      //
+      // Two different things arrive here. One is a race — two tills creating
+      // at the same instant. The other, and by far the commoner, is a second
+      // trip to the same table: the console has no "add to this order"
+      // button, so a cashier fills the basket and sends it exactly as they
+      // did the first time.
+      //
+      // This used to return the order that already existed and stop. Both
+      // callers got a 201 and an order back, so nothing looked wrong — and
+      // the basket that had just been sent was dropped on the floor. The
+      // dishes were never ordered, and the only way to find out was that
+      // they never came.
+      //
+      // So the items go onto the order that won, as their own round, which
+      // is what a second trip to a table is. A genuine race lands the same
+      // way and loses nothing either.
       if (
         err instanceof Prisma.PrismaClientKnownRequestError &&
         err.code === 'P2002' &&
@@ -519,7 +549,11 @@ export class OrdersService {
         const active = await this.findActiveOrderForTable(dto.tableId);
         if (active) {
           await this.tables.markOccupied(dto.tableId);
-          return active;
+          // Order-level words — the note, the customer's name — are not
+          // carried over. The order already has its own, and replacing the
+          // first trip's note with the second's would lose a line just as
+          // quietly as dropping the dishes did.
+          return this.addItems(ctx, active.id, { items: dto.items });
         }
       }
       throw err;
