@@ -157,4 +157,56 @@ describe('order listing', () => {
       await list('?limit=5000').expect(400);
     });
   });
+
+  /// "Still going" is the question a cashier scanning the day asks, and it
+  /// is not one status: an order can be OPEN, SENT_TO_KITCHEN, COOKING,
+  /// READY or OUT_FOR_DELIVERY and be equally live. Filtering by
+  /// `status=OPEN` to mean that hides everything the kitchen has picked up.
+  describe('the orders that are still going', () => {
+    async function threeOrders(): Promise<void> {
+      await createTakeaways(3);
+      const all = await fixture.prisma.order.findMany({
+        orderBy: { orderNumber: 'asc' },
+        select: { id: true },
+      });
+      await fixture.prisma.order.update({
+        where: { id: all[0].id },
+        data: { orderStatus: 'COOKING' },
+      });
+      await fixture.prisma.order.update({
+        where: { id: all[1].id },
+        data: { orderStatus: 'CLOSED' },
+      });
+      await fixture.prisma.order.update({
+        where: { id: all[2].id },
+        data: { orderStatus: 'CANCELLED' },
+      });
+    }
+
+    it('keeps everything the kitchen still has', async () => {
+      await threeOrders();
+
+      const res = await list('?live=true').expect(200);
+
+      expect(res.body.items).toHaveLength(1);
+      expect(res.body.items[0].orderStatus).toBe('COOKING');
+    });
+
+    it('a named status still wins, because it was the one asked for', async () => {
+      await threeOrders();
+
+      const res = await list('?live=true&status=CLOSED').expect(200);
+
+      expect(res.body.items).toHaveLength(1);
+      expect(res.body.items[0].orderStatus).toBe('CLOSED');
+    });
+
+    it('without it, the list is still everything', async () => {
+      await threeOrders();
+
+      const res = await list().expect(200);
+
+      expect(res.body.items).toHaveLength(3);
+    });
+  });
 });

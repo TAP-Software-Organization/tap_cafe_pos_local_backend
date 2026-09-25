@@ -225,7 +225,13 @@ export class OrdersService {
     const where: Prisma.OrderWhereInput = {
       branchId: ctx.branchId,
       ...waiterScope,
-      ...(query.status ? { orderStatus: query.status } : {}),
+      // A named status wins: asking for both is asking two questions, and
+      // the specific one is the one that was typed.
+      ...(query.status
+        ? { orderStatus: query.status }
+        : query.live
+          ? { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] as const } }
+          : {}),
       ...(tableId ? { tableId } : {}),
       ...(query.orderType ? { orderType: query.orderType } : {}),
       ...(Object.keys(createdAt).length > 0 ? { createdAt } : {}),

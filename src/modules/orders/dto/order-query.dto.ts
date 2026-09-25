@@ -1,6 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsIn,
   IsISO8601,
   IsInt,
@@ -36,6 +37,24 @@ export class OrderQueryDto {
   @IsOptional()
   @IsIn(ORDER_STATUSES)
   status?: (typeof ORDER_STATUSES)[number];
+
+  /// Everything that is not finished with, whatever status it is sitting in.
+  ///
+  /// "Still going" is the question a cashier scanning the day actually asks,
+  /// and it is not one status: an order can be OPEN, SENT_TO_KITCHEN,
+  /// COOKING, READY or OUT_FOR_DELIVERY and be equally live. Filtering by
+  /// `status=OPEN` to mean that hides every order the kitchen has picked up,
+  /// which is most of them at service.
+  ///
+  /// Ignored when `status` names one — asking for both is asking two
+  /// questions, and the specific one is the one that was typed.
+  @ApiPropertyOptional({
+    description: 'Only orders that are neither CLOSED nor CANCELLED',
+  })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true')
+  @IsBoolean()
+  live?: boolean;
 
   /// Free text across the things staff actually recognise an order by: its
   /// number, the table it sits on, a dish on it, or the customer's name.
