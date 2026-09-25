@@ -131,4 +131,42 @@ describe('requesting the bill', () => {
 
     await requestBill(orderId).expect(400);
   });
+
+  /// Why an order came off is the only record of what happened — it is kept
+  /// on the order and printed on the kitchen's cancel ticket. `MinLength(1)`
+  /// on its own counts a string of spaces as a reason, so it is trimmed
+  /// before it is measured.
+  describe('the reason an order came off', () => {
+    const cancel = (orderId: string, body: unknown) =>
+      request(fixture.app.getHttpServer())
+        .post(`/orders/${orderId}/cancel`)
+        .set('Authorization', `Bearer ${token}`)
+        .send(body);
+
+    it('refuses a cancel with nothing written on it', async () => {
+      const orderId = await openOrder();
+
+      await cancel(orderId, { reason: '' }).expect(400);
+      await cancel(orderId, {}).expect(400);
+    });
+
+    it('refuses a reason that is only spaces', async () => {
+      const orderId = await openOrder();
+
+      await cancel(orderId, { reason: '    ' }).expect(400);
+    });
+
+    it('keeps the reason, trimmed, where someone can read it later', async () => {
+      const orderId = await openOrder();
+
+      await cancel(orderId, { reason: '  гость ушёл  ' }).expect(201);
+
+      const order = await fixture.prisma.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: { cancelledReason: true, orderStatus: true },
+      });
+      expect(order.orderStatus).toBe('CANCELLED');
+      expect(order.cancelledReason).toBe('гость ушёл');
+    });
+  });
 });
