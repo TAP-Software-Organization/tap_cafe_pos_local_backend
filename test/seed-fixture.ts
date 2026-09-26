@@ -57,6 +57,11 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'menu.view',
     'menu.manage',
     'settings.manage',
+    // Opening and closing a shift is a till action like any other; the
+    // kitchen role below deliberately has neither, which is what makes the
+    // permission check testable.
+    'shifts.open',
+    'shifts.close',
     'delivery.assign',
     'delivery.update_status',
     'iam.manage_users',
