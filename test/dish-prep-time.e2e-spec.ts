@@ -140,4 +140,78 @@ describe('how long a dish takes', () => {
       expect(await stored(world.dishId)).toBeNull();
     });
   });
+
+  /// The kitchen screen needs one number per ticket, and the rule is the
+  /// longest dish rather than the sum: a kitchen cooks a ticket in parallel,
+  /// so the guest waits for the slowest thing on it, not for all of them end
+  /// to end. Computed once here so every screen agrees.
+  describe('what the kitchen queue makes of it', () => {
+    const queue = () =>
+      request(server())
+        .get('/kitchen/queue')
+        .set('Authorization', `Bearer ${fixture.tokenFor(world.kitchenCtx)}`);
+
+    async function sendOrder(items: Record<string, unknown>[]) {
+      const res = await request(server())
+        .post('/orders')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ orderType: 'DINE_IN', tableId: world.assignedTableId, items })
+        .expect(201);
+      await request(server())
+        .post(`/orders/${res.body.id}/send-to-kitchen`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+      return res.body.id as string;
+    }
+
+    it('gives a ticket the longest of its dishes, not their sum', async () => {
+      await patch(world.dishId, { prepMinutes: 5 }).expect(200);
+      await patch(world.altDishId, { prepMinutes: 12 }).expect(200);
+
+      await sendOrder([
+        { itemType: 'DISH', dishId: world.dishId, quantity: 1 },
+        { itemType: 'DISH', dishId: world.altDishId, quantity: 1 },
+      ]);
+
+      const res = await queue().expect(200);
+      expect(res.body).toHaveLength(1);
+      expect(res.body[0].prepMinutes).toBe(12);
+    });
+
+    it('carries each line its own estimate', async () => {
+      await patch(world.dishId, { prepMinutes: 5 }).expect(200);
+      await patch(world.altDishId, { prepMinutes: 12 }).expect(200);
+
+      await sendOrder([
+        { itemType: 'DISH', dishId: world.dishId, quantity: 1 },
+        { itemType: 'DISH', dishId: world.altDishId, quantity: 1 },
+      ]);
+
+      const res = await queue().expect(200);
+      const minutes = (res.body[0].items as { prepMinutes: number | null }[])
+        .map((i) => i.prepMinutes)
+        .sort();
+      expect(minutes).toEqual([12, 5]);
+    });
+
+    it('ignores the dishes nobody timed, rather than counting them as zero', async () => {
+      await patch(world.dishId, { prepMinutes: 7 }).expect(200);
+      // altDish stays untimed.
+
+      await sendOrder([
+        { itemType: 'DISH', dishId: world.dishId, quantity: 1 },
+        { itemType: 'DISH', dishId: world.altDishId, quantity: 1 },
+      ]);
+
+      const res = await queue().expect(200);
+      expect(res.body[0].prepMinutes).toBe(7);
+    });
+
+    it('leaves a ticket of untimed dishes without an estimate at all', async () => {
+      await sendOrder([{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }]);
+
+      const res = await queue().expect(200);
+      expect(res.body[0].prepMinutes).toBeNull();
+    });
+  });
 });

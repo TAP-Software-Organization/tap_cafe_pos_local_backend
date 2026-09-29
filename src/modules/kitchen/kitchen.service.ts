@@ -84,6 +84,34 @@ interface StationJob {
   slots: TicketComboSlot[];
 }
 
+/// The longest of several estimates, ignoring the ones nobody made.
+///
+/// Null when nothing was timed — which is not zero, and every screen above
+/// has to keep telling those apart.
+function longestOf(values: (number | null | undefined)[]): number | null {
+  const timed = values.filter((v): v is number => typeof v === 'number');
+  return timed.length ? Math.max(...timed) : null;
+}
+
+/// How long one order line takes.
+///
+/// A combo is the slowest thing in it, not the sum of its parts: the slots go
+/// to the pass together. A plain dish is its own estimate.
+function linePrepMinutes(item: {
+  itemType: string;
+  dish?: { prepMinutes: number | null } | null;
+  comboSlots?: { options: { dish?: { prepMinutes: number | null } | null }[] }[];
+}): number | null {
+  if (item.itemType === 'COMBO') {
+    return longestOf(
+      (item.comboSlots ?? []).flatMap((slot) =>
+        slot.options.map((option) => option.dish?.prepMinutes ?? null),
+      ),
+    );
+  }
+  return item.dish?.prepMinutes ?? null;
+}
+
 @Injectable()
 export class KitchenService {
   private readonly logger = new Logger(KitchenService.name);
@@ -266,7 +294,14 @@ export class KitchenService {
           },
           include: {
             extras: true,
-            comboSlots: { include: { options: { include: { extras: true } } } },
+            comboSlots: {
+              include: {
+                options: {
+                  include: { extras: true, dish: { select: { prepMinutes: true } } },
+                },
+              },
+            },
+            dish: { select: { prepMinutes: true } },
           },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         },
@@ -285,6 +320,11 @@ export class KitchenService {
       note: string | null;
       sentAt: Date | null;
       createdAt: Date;
+      /// Longest line on this ticket, in minutes — null when nothing on it is
+      /// timed. The rule is the max rather than the sum because a kitchen
+      /// cooks a ticket in parallel: the guest waits for the slowest dish,
+      /// not for all of them end to end.
+      prepMinutes: number | null;
       items: ReturnType<KitchenService['queueLine']>[];
     }[] = [];
     for (const order of orders) {
@@ -299,7 +339,7 @@ export class KitchenService {
         if (!destinations) continue;
         for (const [stationId, job] of destinations) {
           if (query.stationId && stationId !== query.stationId) continue;
-          items.push(this.queueLine(item, stationId, job.slots));
+          items.push(this.queueLine(item, stationId, job.slots, linePrepMinutes(item)));
         }
       }
 
@@ -313,6 +353,7 @@ export class KitchenService {
         note: order.note,
         sentAt: order.sentAt,
         createdAt: order.createdAt,
+        prepMinutes: longestOf(items.map((i) => i.prepMinutes)),
         items,
       });
     }
@@ -341,6 +382,7 @@ export class KitchenService {
     },
     stationId: string,
     slots: TicketComboSlot[],
+    prepMinutes: number | null,
   ) {
     const name = (n: {
       nameSnapshot: string;
@@ -356,6 +398,7 @@ export class KitchenService {
       id: item.id,
       stationId,
       itemType: item.itemType,
+      prepMinutes,
       ...name(item),
       quantity: item.quantity,
       note: item.note,
