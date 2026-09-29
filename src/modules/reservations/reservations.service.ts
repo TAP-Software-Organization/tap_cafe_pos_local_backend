@@ -1,7 +1,25 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import dayjs from 'dayjs';
+import timezonePlugin from 'dayjs/plugin/timezone';
+import utcPlugin from 'dayjs/plugin/utc';
+
 import { httpFail } from '../../common/utils/http-fail';
+
+dayjs.extend(utcPlugin);
+dayjs.extend(timezonePlugin);
+
+/// "18:30" as minutes past midnight. Anything unparseable is treated as
+/// unset by the caller rather than as midnight.
+function minutesOf(hhmm: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return null;
+  const hours = Number(m[1]);
+  const minutes = Number(m[2]);
+  if (hours > 24 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
 import { RequestContext } from '../../common/types/request-context';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
@@ -110,8 +128,57 @@ export class ReservationsService {
 
   /// Someone rang the cafe. Taken at the till, so it is confirmed the moment
   /// it is written: the person who took it is the person who decides.
+  /// A booking outside the hours the cafe keeps is one nobody will be there
+  /// for. The guest apps ought to offer only real slots, but a booking also
+  /// arrives from a waiter's tablet and over sync, and the server is the only
+  /// place that sees all three.
+  ///
+  /// Judged in the branch's own timezone: the stored instant is UTC, and a
+  /// cafe in Ashgabat closing at 23:00 closes at 18:00 UTC.
+  private async requireWithinOpeningHours(branchId: string, reservedFor: Date) {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: {
+        timezone: true,
+        branchHours: {
+          select: { weekday: true, opensAt: true, closesAt: true, isClosed: true },
+        },
+      },
+    });
+    if (!branch) return;
+
+    const local = dayjs(reservedFor).tz(branch.timezone || 'Asia/Ashgabat');
+    const today = branch.branchHours.find((h) => h.weekday === local.day());
+    // A cafe that has not filled in this day — or any day — has said nothing
+    // to hold the booking against, and refusing every one of them would be
+    // worse than accepting an odd hour.
+    if (!today) return;
+    if (today.isClosed) {
+      httpFail(400, 'The branch is closed that day');
+    }
+
+    const opens = minutesOf(today.opensAt);
+    const closes = minutesOf(today.closesAt);
+    if (opens === null || closes === null) return;
+
+    const at = local.hour() * 60 + local.minute();
+    // A cafe closing after midnight keeps one range that wraps: open until
+    // 24:00, then from 00:00 to closing.
+    const inside =
+      closes > opens ? at >= opens && at < closes : at >= opens || at < closes;
+
+    if (!inside) {
+      httpFail(
+        400,
+        `The branch is open ${today.opensAt}–${today.closesAt} that day; ` +
+          `${local.format('HH:mm')} is outside that`,
+      );
+    }
+  }
+
   async create(ctx: RequestContext, dto: CreateReservationDto) {
     if (dto.tableId) await this.requireTable(dto.tableId, ctx.branchId);
+    await this.requireWithinOpeningHours(ctx.branchId, new Date(dto.reservedFor));
 
     const created = await this.prisma.reservation.create({
       data: {
@@ -137,6 +204,11 @@ export class ReservationsService {
     const booking = await this.findOwned(id, ctx.branchId);
     this.requireOpen(booking);
     if (dto.tableId) await this.requireTable(dto.tableId, ctx.branchId);
+    // Moving a booking has to clear the same bar as making one, or the rule
+    // is one edit away from being nothing.
+    if (dto.reservedFor) {
+      await this.requireWithinOpeningHours(ctx.branchId, new Date(dto.reservedFor));
+    }
 
     const updated = await this.prisma.reservation.update({
       where: { id },
