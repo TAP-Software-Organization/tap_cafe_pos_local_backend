@@ -4,10 +4,12 @@ import {
   ArrayUnique,
   IsArray,
   IsBoolean,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -106,4 +108,17 @@ export class CreateDishDto {
   @ArrayUnique()
   @IsUUID('all', { each: true })
   extraIds?: string[];
+
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: 240,
+    description:
+      'How long the kitchen needs, in whole minutes. Omit it for a dish nobody has timed — ' +
+      'that is not the same as zero, and every screen tells the two apart.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(240)
+  prepMinutes?: number;
 }

@@ -599,6 +599,13 @@ model Dish {
   isVegetarian              Boolean                    @default(false) @map("is_vegetarian")
   spicyLevel                Int                        @default(0) @map("spicy_level")
   calories                  Int?
+  /// How long the kitchen needs for this dish, in whole minutes.
+  ///
+  /// Null means nobody has timed it — which is different from zero, so the
+  /// column is nullable rather than defaulted. A guest reading "~15 min" that
+  /// was never measured trusts it once and never again, so an untimed dish
+  /// shows nothing at all.
+  prepMinutes               Int?                       @map("prep_minutes")
   sortOrder                 Int                        @default(0) @map("sort_order")
   tags                      String[]                   @default([])
   createdAt                 DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)

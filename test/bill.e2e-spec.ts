@@ -137,7 +137,7 @@ describe('requesting the bill', () => {
   /// on its own counts a string of spaces as a reason, so it is trimmed
   /// before it is measured.
   describe('the reason an order came off', () => {
-    const cancel = (orderId: string, body: unknown) =>
+    const cancel = (orderId: string, body: Record<string, unknown>) =>
       request(fixture.app.getHttpServer())
         .post(`/orders/${orderId}/cancel`)
         .set('Authorization', `Bearer ${token}`)
