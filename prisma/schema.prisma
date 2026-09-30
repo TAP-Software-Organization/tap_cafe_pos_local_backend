@@ -266,6 +266,17 @@ model Branch {
   dineInEnabled           Boolean                  @default(true) @map("dine_in_enabled")
   deliveryFee             Decimal                  @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   minOrder                Decimal                  @default(0) @map("min_order") @db.Decimal(10, 2)
+  /// Guest-facing cafe settings, authored in the remote cafe admin (TAPeatit
+  /// A-04/A-08/A-12/A-13/A-14). Parity with tap_backend_main — branch rows sync
+  /// both ways, so these columns must exist on both sides.
+  phones              Json      @default("[]") @db.JsonB
+  cuisines            String[]  @default([])
+  acceptsReservations Boolean   @default(true) @map("accepts_reservations")
+  allowsPreorder      Boolean   @default(true) @map("allows_preorder")
+  ordersPausedUntil   DateTime? @map("orders_paused_until") @db.Timestamptz(6)
+  freeDeliveryFrom    Decimal?  @map("free_delivery_from") @db.Decimal(10, 2)
+  deliveryEtaMin      Int?      @map("delivery_eta_min")
+  deliveryEtaMax      Int?      @map("delivery_eta_max")
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?
