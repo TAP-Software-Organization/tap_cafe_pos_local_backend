@@ -252,6 +252,11 @@ model Branch {
   promotions              Promotion[]
   slug                    String?                  @unique @db.VarChar(120)
   description             String?                  @db.VarChar(500)
+  /// Name, description and address per language (TAPeatit A-06 / A-07):
+  /// { name?: {tk,ru,en}, description?: {tk,ru,en}, address?: {tk,ru,en} }.
+  /// Written by the cafe admin on the remote and synced down; the plain
+  /// columns stay the fallback. Parity with tap_cafe_pos_backend (same name).
+  translations            Json                     @default("{}") @db.JsonB
   logoImageId             String?                  @map("logo_image_id") @db.Uuid
   coverImageId            String?                  @map("cover_image_id") @db.Uuid
   languages               String[]                 @default(["tk", "ru", "en"])
