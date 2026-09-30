@@ -4,16 +4,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { ZERO } from '../../common/utils/money';
 import { ReportPeriod } from './dto/report-query.dto';
-
-/// The window a report covers, in the branch's own clock. A day here starts at
-/// midnight rather than at the shift, because a manager comparing Tuesday to
-/// Wednesday is not thinking in shifts.
-export function windowFor(period: ReportPeriod, now = new Date()): { from: Date; to: Date } {
-  const from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  if (period === 'week') from.setDate(from.getDate() - 6);
-  if (period === 'month') from.setDate(from.getDate() - 29);
-  return { from, to: now };
-}
+import { windowFor } from './report-window';
 
 @Injectable()
 export class ReportsService {
@@ -25,11 +16,21 @@ export class ReportsService {
   /// number on it is about the same window, so they are counted together and
   /// cannot disagree with each other halfway down the page.
   async summary(ctx: RequestContext, period: ReportPeriod = 'today') {
-    const { from, to } = windowFor(period);
+    // Every date in this answer is the cafe's, not the server's: which day a
+    // bill falls on, which hour the room filled, which weekday to staff for.
+    // The column carries a default, so this is only ever a fallback for a row
+    // written before it existed.
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { timezone: true },
+    });
+    const timezone = branch.timezone || 'Asia/Ashgabat';
+
+    const { from, to } = windowFor(period, timezone);
     const [money, byHour, byWeekday, topDishes, kitchen, refusals] = await Promise.all([
       this.money(ctx.branchId, from, to),
-      this.byHour(ctx.branchId, from, to),
-      this.byWeekday(ctx.branchId, from, to),
+      this.byHour(ctx.branchId, from, to, timezone),
+      this.byWeekday(ctx.branchId, from, to, timezone),
       this.topDishes(ctx.branchId, from, to),
       this.kitchen(ctx.branchId, from, to),
       this.refusals(ctx.branchId, from, to),
@@ -89,13 +90,18 @@ export class ReportsService {
     };
   }
 
-  /// When the room is full. Grouped in the database's own timezone, which is
-  /// the branch's — a cafe reads its evening in local hours.
-  private async byHour(branchId: string, from: Date, to: Date) {
+  /// When the room is full, in the hours the cafe reads its evening by.
+  ///
+  /// `EXTRACT(HOUR FROM closed_at)` alone answers in whatever timezone the
+  /// database session is set to — UTC on a stock Postgres — so a cafe in
+  /// Ashgabat saw its seven o'clock rush drawn at two. The zone is named
+  /// explicitly instead of being inherited from whatever the session happens
+  /// to hold.
+  private async byHour(branchId: string, from: Date, to: Date, timezone: string) {
     const rows = await this.prisma.$queryRaw<
       { hour: number; orders: bigint; turnover: Prisma.Decimal }[]
     >`
-      SELECT EXTRACT(HOUR FROM closed_at)::int AS hour,
+      SELECT EXTRACT(HOUR FROM closed_at AT TIME ZONE ${timezone})::int AS hour,
              COUNT(*)                          AS orders,
              COALESCE(SUM(total), 0)           AS turnover
       FROM orders
@@ -118,11 +124,11 @@ export class ReportsService {
   /// Over a single day this says little — one day is one weekday — but over a
   /// month it answers the question the hourly chart cannot: which days are
   /// worth staffing for.
-  private async byWeekday(branchId: string, from: Date, to: Date) {
+  private async byWeekday(branchId: string, from: Date, to: Date, timezone: string) {
     const rows = await this.prisma.$queryRaw<
       { weekday: number; orders: bigint; turnover: Prisma.Decimal }[]
     >`
-      SELECT EXTRACT(ISODOW FROM closed_at)::int AS weekday,
+      SELECT EXTRACT(ISODOW FROM closed_at AT TIME ZONE ${timezone})::int AS weekday,
              COUNT(*)                            AS orders,
              COALESCE(SUM(total), 0)             AS turnover
       FROM orders

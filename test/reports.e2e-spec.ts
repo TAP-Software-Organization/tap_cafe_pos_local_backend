@@ -1,9 +1,15 @@
+import dayjs from 'dayjs';
+import timezonePlugin from 'dayjs/plugin/timezone';
+import utcPlugin from 'dayjs/plugin/utc';
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { TestWorld, buildWorld } from './seed-fixture';
 
 /// The summary an owner opens the console for: what came in, when the room
 /// was full, what sold, and how long the kitchen took.
+dayjs.extend(utcPlugin);
+dayjs.extend(timezonePlugin);
+
 describe('the summary report', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
@@ -34,6 +40,28 @@ describe('the summary report', () => {
   }
 
   const server = () => fixture.app.getHttpServer();
+
+  /// The clock these numbers are counted by: the cafe's, which is a column on
+  /// the branch and not the clock of whatever machine runs the tests. Asking
+  /// the date object directly — `d.getHours()` — passes on a laptop standing
+  /// in the same zone and fails on a CI runner in UTC, which is how the report
+  /// came to be bucketing by the database's timezone unnoticed.
+  const cafeClock = async () => {
+    const branch = await fixture.prisma.branch.findUniqueOrThrow({
+      where: { id: world.branchId },
+      select: { timezone: true },
+    });
+    const zone = branch.timezone || 'Asia/Ashgabat';
+    return {
+      zone,
+      hourOf: (at: Date) => dayjs(at).tz(zone).hour(),
+      /// Monday is 1 and Sunday is 7 — the order a week is read in.
+      isoDowOf: (at: Date) => {
+        const day = dayjs(at).tz(zone).day();
+        return day === 0 ? 7 : day;
+      },
+    };
+  };
 
   const summary = async (period?: string) => {
     const res = await request(server())
@@ -159,9 +187,10 @@ describe('the summary report', () => {
     await closedOrder({ closedAt: busy, total: 30 });
 
     const hours = (await summary()).byHour;
+    const cafe = await cafeClock();
 
-    expect(hours.find((h) => h.hour === quiet.getHours())?.orders).toBe(1);
-    const busiest = hours.find((h) => h.hour === busy.getHours());
+    expect(hours.find((h) => h.hour === cafe.hourOf(quiet))?.orders).toBe(1);
+    const busiest = hours.find((h) => h.hour === cafe.hourOf(busy));
     expect(busiest?.orders).toBe(2);
     expect(busiest?.turnover).toBe('50.00');
     // Hours nothing happened in are absent rather than zero-filled; the
@@ -179,13 +208,12 @@ describe('the summary report', () => {
     await closedOrder({ closedAt: quiet, total: 10 });
 
     const days = (await summary('month')).byWeekday;
+    const cafe = await cafeClock();
 
-    // Monday is 1 and Sunday is 7 — the order a week is read in.
-    const isoDow = (d: Date) => (d.getDay() === 0 ? 7 : d.getDay());
-    const busiest = days.find((d) => d.weekday === isoDow(busy));
+    const busiest = days.find((d) => d.weekday === cafe.isoDowOf(busy));
     expect(busiest?.orders).toBe(2);
     expect(busiest?.turnover).toBe('50.00');
-    expect(days.find((d) => d.weekday === isoDow(quiet))?.orders).toBe(1);
+    expect(days.find((d) => d.weekday === cafe.isoDowOf(quiet))?.orders).toBe(1);
     // A weekday nothing happened on is absent, the same way an empty hour is.
     expect(days).toHaveLength(2);
   });
