@@ -1168,3 +1168,88 @@ describe('putting the slogan, address and phone where the branch wants them', ()
     expect(printsBlock(undefined, 'sloganBottom')).toBe(false);
   });
 });
+
+describe('who is on the bill', () => {
+  it('names the waiter and the cashier, under the time', () => {
+    const lines = visibleLines(
+      receipt({ waiterName: 'Jemal', cashierName: 'Selbi' }),
+    );
+
+    expect(lines).toContain('Waiter: Jemal');
+    expect(lines).toContain('Cashier: Selbi');
+
+    // Beside the stamp rather than at the foot: same kind of fact, and a guest
+    // looking for a name should not have to read past their own total.
+    const stamp = lines.findIndex((l) => /^\d\d\.\d\d\.\d{4} \d\d:\d\d$/.test(l));
+    expect(stamp).toBeGreaterThanOrEqual(0);
+    expect(lines[stamp + 1]).toBe('Waiter: Jemal');
+    expect(lines[stamp + 2]).toBe('Cashier: Selbi');
+  });
+
+  it('a delivery carries the cashier alone', () => {
+    const lines = visibleLines(
+      receipt({ waiterName: null, cashierName: 'Selbi' }),
+    );
+
+    expect(lines).toContain('Cashier: Selbi');
+    expect(lines.some((l) => l.startsWith('Waiter'))).toBe(false);
+  });
+
+  it('a name nobody filled in prints no label', () => {
+    // Staff accounts may have no display name, and `Waiter:` with nothing
+    // after it reads as a broken printer rather than a missing name.
+    const lines = visibleLines(
+      receipt({ waiterName: null, cashierName: null }),
+    );
+
+    expect(lines.some((l) => l.startsWith('Waiter'))).toBe(false);
+    expect(lines.some((l) => l.startsWith('Cashier'))).toBe(false);
+  });
+
+  it('a name of nothing but spaces is no name', () => {
+    const lines = visibleLines(
+      receipt({ waiterName: '   ', cashierName: 'Selbi' }),
+    );
+
+    expect(lines.some((l) => l.startsWith('Waiter'))).toBe(false);
+    expect(lines).toContain('Cashier: Selbi');
+  });
+
+  it('the labels print in the roll language', () => {
+    const ru = visibleLines(
+      receipt({ lang: 'ru', waiterName: 'Jemal', cashierName: 'Selbi' }),
+    );
+    expect(ru).toContain('Официант: Jemal');
+    expect(ru).toContain('Кассир: Selbi');
+
+    const tm = visibleLines(
+      receipt({ lang: 'tm', waiterName: 'Jemal', cashierName: 'Selbi' }),
+    );
+    expect(tm).toContain('Ofisiant: Jemal');
+    expect(tm).toContain('Kassir: Selbi');
+  });
+
+  it('a name the printer has no glyphs for is made printable', () => {
+    // It arrives from a staff record, which nobody typed with a receipt roll
+    // in mind.
+    const lines = visibleLines(receipt({ cashierName: 'Şüle — Ğız' }));
+    expect(lines).toContain('Cashier: Şüle - Giz');
+  });
+
+  it('a kitchen ticket carries no names', () => {
+    // The rail knows who sent it, and every line of a ticket is read at a
+    // glance across a hot kitchen.
+    const lines = visibleLines(
+      buildTicket({
+        stationName: 'Grill',
+        orderNumber: 11,
+        lang: 'en',
+        orderType: 'DINE_IN',
+        items: [{ name: 'Lemonade', quantity: 2, details: [] }],
+      }),
+    );
+
+    expect(lines.some((l) => l.startsWith('Waiter'))).toBe(false);
+    expect(lines.some((l) => l.startsWith('Cashier'))).toBe(false);
+  });
+});

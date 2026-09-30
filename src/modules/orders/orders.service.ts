@@ -13,6 +13,7 @@ import {
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
+import { billStaff } from './bill-staff';
 import {
   buildReceipt,
   encodeTicket,
@@ -1212,12 +1213,29 @@ export class OrdersService {
 
     const selection = this.selectBillLines(order, dto.lines);
 
-    const [branch, table] = await Promise.all([
+    // The two names the bill carries. One query for both: at a counter the
+    // waiter and the cashier are often the same person, and the set collapses.
+    const staffIds = [
+      ...new Set(
+        [ctx.userId, order.servedBy].filter(
+          (id): id is string => typeof id === 'string',
+        ),
+      ),
+    ];
+
+    const [branch, table, staff] = await Promise.all([
       this.prisma.branch.findUniqueOrThrow({ where: { id: ctx.branchId } }),
       order.tableId
         ? this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
         : Promise.resolve(null),
+      this.prisma.user.findMany({
+        where: { id: { in: staffIds } },
+        select: { id: true, username: true },
+      }),
     ]);
+
+    const nameOf = (id: string | null | undefined) =>
+      staff.find((u) => u.id === id)?.username ?? null;
 
     // The bill prints in the receipt printer's language, which is the
     // counter's, not whatever the console happens to be set to.
@@ -1233,6 +1251,13 @@ export class OrdersService {
       // The courier needs a number to call from the door; a dine-in guest does
       // not need their own phone printed back at them.
       customerPhone: order.orderType === 'DELIVERY' ? order.customerPhone : null,
+      // Which of the two names this kind of order gets, and why, is in
+      // bill-staff.ts.
+      ...billStaff({
+        orderType: order.orderType,
+        servedByName: nameOf(order.servedBy),
+        billedByName: nameOf(ctx.userId),
+      }),
       // A written-off dish is not on the bill, so it is not on the paper
       // either — a guest reading a line they are not paying for would ask.
       items: selection.lines.map(({ item: i, quantity }) => ({

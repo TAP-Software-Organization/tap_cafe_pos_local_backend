@@ -112,6 +112,11 @@ export class SettingsService {
       orderNumber: 108,
       lang: isTicketLang(language) ? language : 'en',
       tableLabel: 'Stol 4',
+      // The sample carries names because every real bill will. A manager
+      // styling the stamp block is styling these lines too, and should be able
+      // to see what that does before saving it.
+      waiterName: 'Jemal',
+      cashierName: 'Selbi',
       items: [
         {
           name: 'Plov',

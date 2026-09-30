@@ -84,6 +84,8 @@ const WORDS = {
   dineIn: { en: 'DINE-IN', ru: 'В ЗАЛ', tm: 'ZALDA' },
   takeaway: { en: 'TAKEAWAY', ru: 'С СОБОЙ', tm: 'ÖZI BILEN' },
   phone: { en: 'Phone', ru: 'Телефон', tm: 'Telefon' },
+  waiter: { en: 'Waiter', ru: 'Официант', tm: 'Ofisiant' },
+  cashier: { en: 'Cashier', ru: 'Кассир', tm: 'Kassir' },
   cancel: { en: '** CANCEL **', ru: '** ОТМЕНА **', tm: '** GOÝBOLSUN **' },
   doNotMake: { en: 'DO NOT MAKE', ru: 'НЕ ГОТОВИТЬ', tm: 'TAÝÝARLAMAŇ' },
   reason: { en: 'Reason', ru: 'Причина', tm: 'Sebäbi' },
@@ -717,6 +719,9 @@ function header(
   lang: TicketLang,
   tableLabel?: string,
   design?: ReceiptDesign,
+  /// Who served and who billed, ready to print. Empty on a kitchen ticket:
+  /// the rail knows who sent it and has no room to spare.
+  staff: string[] = [],
 ): void {
   sheet.add(
     'name',
@@ -743,6 +748,18 @@ function header(
     dress(styleOf(design, 'order'), orderLine(orderNumber, lang, tableLabel)),
   );
   sheet.add('stamp', dress(styleOf(design, 'stamp'), stamp()));
+
+  // With the date rather than at the foot: it is the same kind of fact — who
+  // and when — and a guest looking for a name should not have to read past
+  // their own total to find it.
+  //
+  // Untagged on purpose. Every tagged block is one a manager can restyle from
+  // the design screen, and a new one there means a new column on both
+  // backends; these ride on the stamp's styling instead.
+  for (const line of staff) {
+    sheet.add(null, dress(styleOf(design, 'stamp'), line));
+  }
+
   sheet.add(null, ALIGN_LEFT + rule('='));
 }
 
@@ -1057,6 +1074,13 @@ export interface ReceiptParams {
   serviceChargePercent: number;
   total: string;
   currency: string;
+  /// The waiter who served the order. A delivery has none — what the order
+  /// carries there is whoever keyed it in, and printing that as the waiter
+  /// names somebody who never saw the guest — so the caller leaves it out.
+  waiterName?: string | null;
+  /// Whoever printed the bill. Named on every kind of order, including a
+  /// delivery, where it is the only staff name a guest gets.
+  cashierName?: string | null;
   /// A URL to print as a QR at the foot of the bill — the diner scans it to
   /// add the order to their app account (cashback). Omit for no QR.
   qrUrl?: string;
@@ -1076,6 +1100,17 @@ export function composeReceipt(params: ReceiptParams): {
   const lang = params.lang;
   const design = params.design;
   const sheet = new Sheet();
+
+  // A guest with a question about the bill has a name to ask for, and a
+  // manager holding a kept receipt can tell who was on it. Either line is
+  // dropped when there is no name: `Waiter:` with nothing after it reads as a
+  // fault, and staff accounts are allowed to have no display name.
+  const staff: string[] = [];
+  const waiter = clean(params.waiterName);
+  const cashier = clean(params.cashierName);
+  if (waiter) staff.push(`${word('waiter', lang)}: ${waiter}`);
+  if (cashier) staff.push(`${word('cashier', lang)}: ${cashier}`);
+
   header(
     sheet,
     params.branchName,
@@ -1083,6 +1118,7 @@ export function composeReceipt(params: ReceiptParams): {
     lang,
     params.tableLabel,
     design,
+    staff,
   );
 
   if (params.deliveryAddress || params.customerPhone) {
