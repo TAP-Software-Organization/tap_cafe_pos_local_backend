@@ -277,6 +277,14 @@ model Branch {
   freeDeliveryFrom    Decimal?  @map("free_delivery_from") @db.Decimal(10, 2)
   deliveryEtaMin      Int?      @map("delivery_eta_min")
   deliveryEtaMax      Int?      @map("delivery_eta_max")
+  /// Booking rules (A-21), special dates (A-20), delivery radius (A-16) —
+  /// authored in the remote cafe admin; parity with tap_backend_main.
+  bookingSlotMinutes  Int       @default(30) @map("booking_slot_minutes")
+  bookingHorizonDays  Int       @default(90) @map("booking_horizon_days")
+  tableHoldMinutes    Int       @default(15) @map("table_hold_minutes")
+  lastSeatingMinutes  Int       @default(30) @map("last_seating_minutes")
+  specialDays         Json      @default("[]") @map("special_days") @db.JsonB
+  deliveryRadiusKm    Decimal?  @map("delivery_radius_km") @db.Decimal(6, 2)
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?
