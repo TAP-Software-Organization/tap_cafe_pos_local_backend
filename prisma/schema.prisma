@@ -285,6 +285,9 @@ model Branch {
   lastSeatingMinutes  Int       @default(30) @map("last_seating_minutes")
   specialDays         Json      @default("[]") @map("special_days") @db.JsonB
   deliveryRadiusKm    Decimal?  @map("delivery_radius_km") @db.Decimal(6, 2)
+  /// Schema batch 3 — parity with tap_cafe_pos_backend (remote).
+  /// C-10: what a courier earns per delivery; snapshotted on the delivery.
+  courierFee          Decimal?  @map("courier_fee") @db.Decimal(10, 2)
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?
@@ -833,6 +836,12 @@ model Order {
   deliveryLat     Float?        @map("delivery_lat")
   deliveryLng     Float?        @map("delivery_lng")
   deliveryNote    String?       @map("delivery_note") @db.VarChar(250)
+  /// C-11: the rest of the address, in parts (remote parity).
+  deliveryEntrance String?      @map("delivery_entrance") @db.VarChar(20)
+  deliveryFloor    String?      @map("delivery_floor") @db.VarChar(20)
+  deliveryFlat     String?      @map("delivery_flat") @db.VarChar(20)
+  /// W-011: the number guests and couriers see (#1042), per branch.
+  publicNumber     Int?         @map("public_number")
   /// When the cafe expects the order to be ready or delivered.
   estimatedAt     DateTime?     @map("estimated_at") @db.Timestamptz(6)
   /// An order-level discount, distinct from discountTotal, which is the money
@@ -905,6 +914,7 @@ model Order {
   /// Order numbers restart each shift and must not repeat inside one — the
   /// kitchen and the receipt call an order by this number.
   @@unique([shiftId, orderNumber], map: "orders_shift_order_number")
+  @@unique([branchId, publicNumber])
   @@map("orders")
 }
 
@@ -1131,6 +1141,14 @@ model Promotion {
   /// Global usage cap across all customers. Null = unlimited. Current usage
   /// is derived from order_promotions, never stored as a counter.
   maxUses           Int?           @map("max_uses")
+  /// A-56 / A-57 (remote parity): uses per app guest; guest-facing badge,
+  /// 16:9 banner, and whether it is featured on the guest home page.
+  maxUsesPerGuest   Int?           @map("max_uses_per_guest")
+  badgeEn           String?        @map("badge_en") @db.VarChar(30)
+  badgeRu           String?        @map("badge_ru") @db.VarChar(30)
+  badgeTm           String?        @map("badge_tm") @db.VarChar(30)
+  bannerUrl         String?        @map("banner_url") @db.VarChar(500)
+  showOnHome        Boolean        @default(false) @map("show_on_home")
   priority          Int            @default(0)
   isExclusive       Boolean        @default(false) @map("is_exclusive")
   isActive          Boolean        @default(true) @map("is_active")
@@ -1423,6 +1441,8 @@ model Reservation {
   durationMinutes       Int               @default(90) @map("duration_minutes")
   status                ReservationStatus @default(PENDING)
   notes                 String?           @db.Text
+  /// A-37: why it was declined or cancelled (remote parity).
+  cancelReason          String?           @map("cancel_reason") @db.VarChar(250)
   /// Who took the booking. Null when nobody here did: a guest booking from
   /// home reaches the remote server, and the row arrives with no staff member
   /// behind it — the same reason a tablet's order carries no creator.
@@ -1490,6 +1510,8 @@ model Courier {
   isOnline    Boolean     @default(false) @map("is_online")
   lat         Float?
   lng         Float?
+  /// A-84: the last time the courier app was heard from (remote parity).
+  lastSeenAt  DateTime?   @map("last_seen_at") @db.Timestamptz(6)
 
   user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   branch     Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
@@ -1508,6 +1530,12 @@ model Delivery {
   deliveredAt DateTime?      @map("delivered_at") @db.Timestamptz(6)
   failedAt    DateTime?      @map("failed_at") @db.Timestamptz(6)
   failReason  String?        @map("fail_reason") @db.VarChar(250)
+  /// C-10 / C-31 (remote parity): the courier's fee, the cash they collected,
+  /// and when the cafe took it back. No FK on handed_over_by.
+  courierFee       Decimal?  @map("courier_fee") @db.Decimal(10, 2)
+  cashCollected    Decimal?  @map("cash_collected") @db.Decimal(10, 2)
+  cashHandedOverAt DateTime? @map("cash_handed_over_at") @db.Timestamptz(6)
+  handedOverBy     String?   @map("handed_over_by") @db.Uuid
 
   order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
   courier Courier? @relation(fields: [courierId], references: [id], onDelete: SetNull)
