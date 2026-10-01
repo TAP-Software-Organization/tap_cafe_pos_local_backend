@@ -263,6 +263,8 @@ model Branch {
   defaultLanguage         String                   @default("tk") @map("default_language") @db.VarChar(5)
   themeColor              String                   @default("#E11D48") @map("theme_color") @db.VarChar(9)
   instagram               String?                  @db.VarChar(120)
+  /// TikTok handle (no @). Parity with tap_cafe_pos_backend.
+  tiktok             String?  @db.VarChar(120)
   dineInEnabled           Boolean                  @default(true) @map("dine_in_enabled")
   deliveryFee             Decimal                  @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   minOrder                Decimal                  @default(0) @map("min_order") @db.Decimal(10, 2)
