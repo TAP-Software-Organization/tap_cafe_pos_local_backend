@@ -215,6 +215,21 @@ export class SyncEngineService {
     return true;
   }
 
+  /// The newest migration applied to this database — what the remote needs to
+  /// know to send rows this box can apply (it strips columns added later).
+  async latestMigration(): Promise<string | null> {
+    try {
+      const rows = await this.prisma.$queryRawUnsafe<{ name: string }[]>(
+        `SELECT migration_name AS name FROM _prisma_migrations
+          WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
+          ORDER BY migration_name DESC LIMIT 1`,
+      );
+      return rows[0]?.name ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Whether this DB role may switch to `session_replication_role = replica`,
    * which {@link applySnapshot} needs to load a provisioning snapshot with

@@ -62,6 +62,7 @@ export class HttpSyncTransport implements SyncTransport {
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${this.cfg.branchToken}`,
+          ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,

@@ -46,6 +46,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // A box provisioned through the app keeps its branch + token on disk; that
     // overrides whatever env shipped with the build.
     this.loadPersistedConfig();
+    // Known before anything talks to the remote — provisioning's snapshot too.
+    this.cfg.schema = await this.engine.latestMigration();
 
     // Warn loudly at boot if this box can't load a snapshot, so the missing
     // grant is seen before someone tries to (re)provision rather than after the
@@ -87,6 +89,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
     // Initial full sync of any pre-existing rows, then run forever.
     await this.engine.bootstrap().catch((e) => this.log.error(`bootstrap: ${e.message}`));
+    // Tell the remote how far this database is migrated, so it never sends a
+    // column we don't have (which would stop apply with 42703).
+    this.cfg.schema ??= await this.engine.latestMigration();
 
     this.transport = this.cfg.transport === 'http'
       ? new HttpSyncTransport(this.cfg)
