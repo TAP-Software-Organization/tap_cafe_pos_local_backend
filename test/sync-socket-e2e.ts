@@ -12,6 +12,8 @@
  */
 import { execSync } from 'child_process';
 import { randomUUID } from 'crypto';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -23,6 +25,19 @@ import { SyncNotifyService } from '../src/modules/sync/sync-notify.service';
 import { ImageMirrorService } from '../src/modules/sync/image-mirror.service';
 import { SyncClientService } from '../src/modules/sync/sync-client.service';
 import type { SyncConfig } from '../src/modules/sync/sync.config';
+
+// A provisioned box keeps its branch and token in `sync-config.json` at the
+// repo root, and `loadPersistedConfig()` adopts that file over whatever env
+// or literal config supplied — including the client built below. On a machine
+// that has ever been provisioned, `cfg.branchId` silently becomes the real
+// cafe's id, the client then asks for `/sync/pull?branch=<that id>`, and the
+// server scopes the feed to it: outbox rows with no branch (tenants, branches)
+// still arrive, while every row belonging to the branch this test created is
+// filtered out. local -> remote passes, remote -> local never arrives, and it
+// reads as broken replication rather than as a test reading a file it has no
+// business reading. Pointing the lookup at a path that does not exist keeps
+// this run dependent on this file alone.
+process.env.SYNC_CONFIG_PATH = join(tmpdir(), 'sync-e2e-no-provisioned-box.json');
 
 const BASE = process.env.DATABASE_URL || 'postgresql://rasuljumaniyazov@localhost:5432/pos_local_backend';
 const withDb = (n: string) => {
