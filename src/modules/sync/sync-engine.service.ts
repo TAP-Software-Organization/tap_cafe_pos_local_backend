@@ -1,6 +1,9 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { readdir } from 'fs/promises';
+import { join } from 'path';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { migrationWatermark } from './migration-watermark';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 import type { ApplyResult, OutboxEntry, SyncStatus } from './sync.types';
@@ -215,18 +218,48 @@ export class SyncEngineService {
     return true;
   }
 
-  /// The newest migration applied to this database — what the remote needs to
-  /// know to send rows this box can apply (it strips columns added later).
+  /// How far this database is migrated — what the remote needs to know to send
+  /// rows this box can apply (it strips columns added later).
+  ///
+  /// Not the newest applied name: see {@link migrationWatermark} for why that
+  /// one jams apply with the 42703 this header exists to avoid.
   async latestMigration(): Promise<string | null> {
     try {
       const rows = await this.prisma.$queryRawUnsafe<{ name: string }[]>(
         `SELECT migration_name AS name FROM _prisma_migrations
-          WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
-          ORDER BY migration_name DESC LIMIT 1`,
+          WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`,
       );
-      return rows[0]?.name ?? null;
-    } catch {
+      const watermark = migrationWatermark({
+        applied: rows.map((r) => r.name),
+        expected: await this.shippedMigrations(),
+      });
+      if (!watermark) {
+        // Without the header the remote treats this box as un-migrated and
+        // holds every new column back. That looks exactly like a box where the
+        // new features simply never arrive, so it is said out loud here rather
+        // than discovered later in someone else's bug report.
+        this.log.warn(
+          'cannot tell the remote how far this box is migrated; it will be sent no new columns',
+        );
+      }
+      return watermark;
+    } catch (e: any) {
+      this.log.warn(`could not read this box's migration state: ${e?.message ?? e}`);
       return null;
+    }
+  }
+
+  /// The migrations this build ships, which is what a hole is measured against.
+  /// Empty when the folder is not there to read — {@link migrationWatermark}
+  /// then refuses to guess.
+  private async shippedMigrations(): Promise<string[]> {
+    const dir = join(process.cwd(), 'prisma', 'migrations');
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+      return entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    } catch (e: any) {
+      this.log.warn(`no migration folder at ${dir}: ${e?.message ?? e}`);
+      return [];
     }
   }
 
