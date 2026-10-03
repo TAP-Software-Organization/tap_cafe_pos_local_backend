@@ -45,7 +45,13 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit() {
     // A box provisioned through the app keeps its branch + token on disk; that
     // overrides whatever env shipped with the build.
-    this.loadPersistedConfig();
+    //
+    // Only a box, though. The file is a *client's* provisioning record — one
+    // cafe's branch id, sync token, remote URL and media host. A node running
+    // as the server that found such a file in its working directory would take
+    // all four as its own, and serve the estate while believing it was a till.
+    // Its own env is the only thing that should speak for it.
+    if (this.cfg.role === 'client') this.loadPersistedConfig();
 
     // Warn loudly at boot if this box can't load a snapshot, so the missing
     // grant is seen before someone tries to (re)provision rather than after the
