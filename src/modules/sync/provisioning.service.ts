@@ -125,7 +125,11 @@ export class ProvisioningService {
   ): Promise<{ cursor: string; tables: { name: string; rows: unknown[] }[] } | null> {
     try {
       const res = await fetch(`${this.cfg.remoteUrl}/sync/snapshot`, {
-        headers: { Authorization: `Bearer ${branchToken}` },
+        headers: {
+          Authorization: `Bearer ${branchToken}`,
+          // A snapshot this database can load: no columns it hasn't migrated to.
+          ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
+        },
       });
       if (res.status === 404) return null; // remote predates snapshot support
       if (!res.ok) {

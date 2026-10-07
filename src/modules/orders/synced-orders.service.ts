@@ -31,6 +31,7 @@ export class SyncedOrdersService implements OnModuleInit {
   }
 
   private async announce(entries: OutboxEntry[]): Promise<void> {
+    await this.numberArrivals(entries);
     // Only orders, and only ones that turned up: an order changing status on
     // the remote is not news the till needs to be interrupted for, and its
     // items arrive as rows of their own that would each announce the same
@@ -60,6 +61,21 @@ export class SyncedOrdersService implements OnModuleInit {
     }
 
     await this.announceDeliveries(entries);
+  }
+
+  /// W-011: a guest order from home arrives without a public number — this
+  /// box is the only allocator. Number it now, as an ordinary local write, so
+  /// the capture trigger sends the number back to the remote and the guest's
+  /// "#1042" appears. Also heals a number a last-write-wins update blanked.
+  private async numberArrivals(entries: OutboxEntry[]): Promise<void> {
+    if (!entries.some((e) => e.tableName === 'orders' && e.op !== 'DELETE')) return;
+    try {
+      const [{ n }] = await this.prisma.$queryRaw<{ n: number }[]>`SELECT assign_missing_public_numbers() AS n`;
+      if (n) this.log.log(`numbered ${n} synced order(s)`);
+    } catch (err: any) {
+      // Next batch retries; never stall replication over a number.
+      this.log.warn(`could not number synced orders: ${err?.message ?? err}`);
+    }
   }
 
   /// A courier accepting, rejecting, starting or finishing happens on the remote

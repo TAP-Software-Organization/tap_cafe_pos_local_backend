@@ -6,6 +6,9 @@
 export interface SyncConfig {
   /** This node's own origin label. Local backend = 'local', remote = 'remote'. */
   selfNode: string;
+  /// This box's latest applied migration, sent to the remote so it holds back
+  /// columns this database doesn't have yet (remote box-schema.ts). Set at start.
+  schema?: string | null;
   /** The peer's origin label — the value applied-writes are tagged with. */
   peerNode: string;
   /** 'client' dials out and runs the push/pull loops (local). 'server' only

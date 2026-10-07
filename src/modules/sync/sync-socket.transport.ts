@@ -37,6 +37,7 @@ export class SocketSyncTransport implements SyncTransport {
         node: this.cfg.selfNode,
         token: this.cfg.branchToken,
         branchId: this.cfg.branchId,
+        schema: this.cfg.schema ?? undefined,
       },
       reconnection: true,
       reconnectionDelay: this.cfg.reconnectMs,
