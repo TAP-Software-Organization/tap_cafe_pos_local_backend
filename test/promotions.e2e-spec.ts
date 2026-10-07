@@ -224,4 +224,113 @@ describe('a promotion on a whole category', () => {
       expect(Number(first.body.billAmount) + Number(second.body.billAmount)).toBe(58);
     });
   });
+
+  /// Pricing the basket before it is sent. The till used to add its own lines
+  /// up, so a promotion was invisible until the order came back: the card
+  /// said 8 for a drink and the basket said 10.
+  describe('quoting a basket', () => {
+    const quote = (items: { dishId: string; quantity: number }[], extra = {}) =>
+      request(fixture.app.getHttpServer())
+        .post('/orders/quote')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          orderType: 'DINE_IN',
+          items: items.map((i) => ({ itemType: 'DISH', ...i })),
+          ...extra,
+        });
+
+    it('names the promotion and what it takes off', async () => {
+      await categoryPromotion();
+
+      const res = await quote([
+        { dishId: world.dishId, quantity: 1 },
+        { dishId: plainDishId, quantity: 1 },
+      ]).expect(201);
+
+      expect(res.body.subtotal).toBe('60.00');
+      expect(res.body.discountTotal).toBe('2.00');
+      expect(res.body.total).toBe('58.00');
+      expect(res.body.promotions).toEqual([
+        expect.objectContaining({
+          nameSnapshot: 'Drinks -20%',
+          discountAmount: '2.00',
+        }),
+      ]);
+    });
+
+    it('says the same thing the order then charges', async () => {
+      // The whole point of the endpoint. If these two ever disagree, the
+      // cashier reads one figure out loud and the guest is charged another.
+      await categoryPromotion();
+      const basket = [
+        { dishId: world.dishId, quantity: 2 },
+        { dishId: plainDishId, quantity: 1 },
+      ];
+
+      const quoted = await quote(basket).expect(201);
+      const orderId = await openOrder(basket);
+      const order = await reload(orderId);
+
+      expect(quoted.body.subtotal).toBe(Number(order.subtotal).toFixed(2));
+      expect(quoted.body.discountTotal).toBe(Number(order.discountTotal).toFixed(2));
+      expect(quoted.body.total).toBe(Number(order.total).toFixed(2));
+    });
+
+    it('takes nothing off a basket the promotion does not cover', async () => {
+      await categoryPromotion();
+
+      const res = await quote([{ dishId: plainDishId, quantity: 1 }]).expect(201);
+
+      expect(res.body.discountTotal).toBe('0.00');
+      expect(res.body.promotions).toEqual([]);
+      expect(res.body.total).toBe('50.00');
+    });
+
+    it('adds a delivery fee on top, undiscounted', async () => {
+      await categoryPromotion();
+
+      const res = await quote([{ dishId: world.dishId, quantity: 1 }], {
+        orderType: 'DELIVERY',
+        deliveryFee: 15,
+      }).expect(201);
+
+      // 10 of food, 2 off it, 15 for the courier which no promotion touches.
+      expect(res.body.discountTotal).toBe('2.00');
+      expect(res.body.deliveryFee).toBe('15.00');
+      expect(res.body.total).toBe('23.00');
+    });
+
+    it('creates nothing', async () => {
+      await categoryPromotion();
+      const before = await fixture.prisma.order.count();
+
+      await quote([{ dishId: world.dishId, quantity: 1 }]).expect(201);
+
+      expect(await fixture.prisma.order.count()).toBe(before);
+      expect(await fixture.prisma.orderItem.count()).toBe(0);
+    });
+
+    it('refuses a dish that is not on sale here', async () => {
+      const other = await fixture.prisma.branch.create({
+        data: { tenantId: world.tenantId, name: 'Other', address: 'y' },
+      });
+      // A dish is required to have a station — one with nowhere to be made
+      // is one the kitchen never sees.
+      const theirStation = await fixture.prisma.kitchenStation.create({
+        data: { branchId: other.id, name: 'Their pass' },
+      });
+      const theirs = await fixture.prisma.dish.create({
+        data: {
+          branchId: other.id,
+          nameEn: 'Theirs',
+          nameRu: 'Чужое',
+          nameTm: 'Olaryňky',
+          price: 5,
+          kitchenStationId: theirStation.id,
+        },
+      });
+
+      await quote([{ dishId: theirs.id, quantity: 1 }]).expect(400);
+    });
+  });
 });

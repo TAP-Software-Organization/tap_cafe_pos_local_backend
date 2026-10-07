@@ -1,0 +1,93 @@
+import { Prisma } from '@prisma/client';
+import { priceOrder } from './order-pricing';
+import { AppliedPromotion } from '../promotions/promotion-engine';
+
+const D = (n: string | number) => new Prisma.Decimal(n);
+
+const promo = (amount: string, id = 'p1'): AppliedPromotion => ({
+  promotionId: id,
+  nameSnapshot: id,
+  typeSnapshot: 'PERCENT_OFF',
+  discountAmount: D(amount),
+  byLine: [],
+});
+
+const price = (input: Parameters<typeof priceOrder>[0]) => {
+  const out = priceOrder(input);
+  return {
+    discount: out.discountTotal.toFixed(2),
+    tax: out.taxTotal.toFixed(2),
+    total: out.total.toFixed(2),
+  };
+};
+
+describe('what an order comes to', () => {
+  it('takes the promotions off the subtotal', () => {
+    expect(price({ subtotal: D(60), applied: [promo('2')] })).toEqual({
+      discount: '2.00',
+      tax: '0.00',
+      total: '58.00',
+    });
+  });
+
+  it('adds up several promotions', () => {
+    expect(
+      price({ subtotal: D(60), applied: [promo('2'), promo('6', 'p2')] }),
+    ).toEqual({ discount: '8.00', tax: '0.00', total: '52.00' });
+  });
+
+  it('holds the discount to the branch guardrail', () => {
+    // Stacked promotions coming to 30 on a 60 order, where the branch allows
+    // a fifth off at most.
+    expect(
+      price({
+        subtotal: D(60),
+        applied: [promo('30')],
+        maxOrderDiscountPercent: 20,
+      }),
+    ).toEqual({ discount: '12.00', tax: '0.00', total: '48.00' });
+  });
+
+  it('never discounts past the order itself', () => {
+    expect(price({ subtotal: D(10), applied: [promo('25')] })).toEqual({
+      discount: '10.00',
+      tax: '0.00',
+      total: '0.00',
+    });
+  });
+
+  it('charges service on what is left after the discount', () => {
+    // 10% of 58, not of 60 — the guest is not charged service on money they
+    // did not pay.
+    expect(
+      price({ subtotal: D(60), applied: [promo('2')], taxPercent: 10 }),
+    ).toEqual({ discount: '2.00', tax: '5.80', total: '63.80' });
+  });
+
+  it('leaves delivery out of the discount and out of the service charge', () => {
+    // A promotion takes money off the food, not off the courier: service is
+    // 10% of 58, and the 10 fee rides on top of everything.
+    expect(
+      price({
+        subtotal: D(60),
+        applied: [promo('2')],
+        taxPercent: 10,
+        deliveryFee: 10,
+      }),
+    ).toEqual({ discount: '2.00', tax: '5.80', total: '73.80' });
+  });
+
+  it('prices an order nothing applies to', () => {
+    expect(price({ subtotal: D(60), applied: [] })).toEqual({
+      discount: '0.00',
+      tax: '0.00',
+      total: '60.00',
+    });
+  });
+
+  it('keeps the cents honest', () => {
+    expect(
+      price({ subtotal: D('33.33'), applied: [promo('11.11')], taxPercent: 7 }),
+    ).toEqual({ discount: '11.11', tax: '1.56', total: '23.78' });
+  });
+});

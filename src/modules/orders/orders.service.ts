@@ -6,6 +6,8 @@ import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
 import { billDiscount } from './bill-discount-share';
+import { priceOrder } from './order-pricing';
+import { QuoteOrderDto } from './dto/quote-order.dto';
 import {
   AppliedPromotion,
   computeAppliedPromotions,
@@ -183,6 +185,10 @@ const nameSnapshots = (source: {
   nameRuSnapshot: source.nameRu ?? null,
   nameTmSnapshot: source.nameTm ?? null,
 });
+
+/// Stands in for "no order of its own" when a basket is priced before it is
+/// sent. Never stored; it only has to match nothing.
+const NO_ORDER = '00000000-0000-0000-0000-000000000000';
 
 /// The part of Prisma a promotion evaluation touches, named so the same code
 /// can run inside the transaction that prices an order and outside it when a
@@ -1638,15 +1644,104 @@ export class OrdersService {
     return this.prisma.orderItem.count({ where: { orderId } });
   }
 
-  private async addDishItem(
-    branchId: string,
-    orderId: string,
-    dto: AddItemDto,
-    quantity: number,
-    acceptedAt: Date | null,
-    roundNumber = 1,
-    sortOrder = 0,
-  ) {
+  /// What a basket would cost if it were sent now.
+  ///
+  /// The till used to answer this itself by adding its lines up, which meant
+  /// it could not know about a promotion at all: the basket read 28 for a
+  /// drink the menu card had just shown at 22.40, and the discount only
+  /// appeared once the order came back from the server. Everything here is
+  /// the same code that prices a real order — the same line pricing, the same
+  /// engine, the same arithmetic — so the figure the cashier reads out is the
+  /// figure the guest is charged.
+  ///
+  /// Writes nothing. An order that does not exist cannot hold a promotion's
+  /// global use, so a promotion down to its last use quotes as applying; the
+  /// order is what claims it, and whoever sends first gets it.
+  async quote(ctx: RequestContext, dto: QuoteOrderDto) {
+    // Priced lines only. The categories each one belongs to are looked up by
+    // the evaluation below, which is the same lookup a real order gets.
+    const lines: BillableLine[] = [];
+    for (const [index, item] of dto.items.entries()) {
+      const quantity = item.quantity ?? 1;
+      if (item.itemType === 'DISH') {
+        const { dish, unitPrice } = await this.priceDishLine(ctx.branchId, item);
+        lines.push({
+          // The basket has no order items to name, so a line is identified by
+          // where it sits. Nothing outside this call sees these.
+          id: `line-${index}`,
+          itemType: 'DISH',
+          dishId: dish.id,
+          comboId: null,
+          unitPrice,
+          quantity,
+        });
+      } else {
+        if (!item.comboId) httpFail(400, 'comboId is required for a COMBO item');
+        const { unitPrice } = await this.buildComboSlots(
+          ctx.branchId,
+          item.comboId!,
+          item.comboSlotSelections ?? [],
+        );
+        lines.push({
+          id: `line-${index}`,
+          itemType: 'COMBO',
+          dishId: null,
+          comboId: item.comboId!,
+          unitPrice,
+          quantity,
+        });
+      }
+    }
+
+    const subtotal = round2(sumMoney(lines.map((l) => round2(l.unitPrice.mul(l.quantity)))));
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { maxOrderDiscountPercent: true, serviceTaxPercent: true },
+    });
+
+    const applied = await this.evaluatePromotions(this.prisma, {
+      // No order of its own yet, so every recorded use counts against the
+      // max-uses gate — which is the honest reading before one exists.
+      orderId: NO_ORDER,
+      branchId: ctx.branchId,
+      billable: lines,
+      subtotal,
+    });
+
+    const taxPercent = branch.serviceTaxPercent ?? 0;
+    const pricing = priceOrder({
+      subtotal,
+      applied,
+      maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
+      taxPercent,
+      deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+    });
+
+    return {
+      subtotal: pricing.subtotal.toFixed(2),
+      discountTotal: pricing.discountTotal.toFixed(2),
+      // Named, so the till can say what the money came off for instead of
+      // printing an anonymous "Скидка" the cashier cannot explain.
+      promotions: applied.map((a) => ({
+        promotionId: a.promotionId,
+        nameSnapshot: a.nameSnapshot,
+        discountAmount: a.discountAmount.toFixed(2),
+      })),
+      serviceCharge: pricing.taxTotal.toFixed(2),
+      serviceChargePercent: taxPercent,
+      deliveryFee: pricing.deliveryFee.toFixed(2),
+      total: pricing.total.toFixed(2),
+      currency: 'TMT',
+    };
+  }
+
+  /// What one dish line costs, and the dish and extras behind it.
+  ///
+  /// Separate from writing the line so a basket can be priced without being
+  /// sent: `POST /orders/quote` runs exactly this, and a till showing one
+  /// price while the order is written at another is the thing worth going to
+  /// some trouble to prevent.
+  private async priceDishLine(branchId: string, dto: AddItemDto) {
     if (!dto.dishId) httpFail(400, 'dishId is required for a DISH item');
     const dish = await this.prisma.dish.findUnique({ where: { id: dto.dishId } });
     if (!dish || dish.branchId !== branchId || dish.deletedAt) {
@@ -1657,7 +1752,23 @@ export class OrdersService {
 
     const extras = await this.resolveDishExtras(dish!.id, dto.extraIds ?? []);
     const extrasTotal = sumMoney(extras.map((e) => e.priceDelta));
-    const unitPrice = round2(money(dish!.price).add(extrasTotal));
+    return {
+      dish: dish!,
+      extras,
+      unitPrice: round2(money(dish!.price).add(extrasTotal)),
+    };
+  }
+
+  private async addDishItem(
+    branchId: string,
+    orderId: string,
+    dto: AddItemDto,
+    quantity: number,
+    acceptedAt: Date | null,
+    roundNumber = 1,
+    sortOrder = 0,
+  ) {
+    const { dish, extras, unitPrice } = await this.priceDishLine(branchId, dto);
 
     await this.prisma.orderItem.create({
       data: {
@@ -1666,11 +1777,11 @@ export class OrdersService {
         sortOrder,
         lockedAt: acceptedAt,
         itemType: 'DISH',
-        dishId: dish!.id,
-        kitchenStationId: dish!.kitchenStationId,
-        ...nameSnapshots(dish!),
-        priceSnapshot: dish!.price,
-        imageIdSnapshot: dish!.imageId,
+        dishId: dish.id,
+        kitchenStationId: dish.kitchenStationId,
+        ...nameSnapshots(dish),
+        priceSnapshot: dish.price,
+        imageIdSnapshot: dish.imageId,
         quantity,
         unitPrice,
         totalPrice: round2(unitPrice.mul(quantity)),
@@ -2008,23 +2119,20 @@ export class OrdersService {
           });
         }
 
-        let discountTotal = round2(sumMoney(applied.map((a) => a.discountAmount)));
-        // Cap the total discount: never below zero, and never past the
-        // branch's max-discount-per-order guardrail (stops stacked promos
-        // gutting a bill).
-        const maxPct = branch.maxOrderDiscountPercent ?? 100;
-        const discountCap = round2(subtotal.mul(maxPct).div(100));
-        if (discountTotal.gt(discountCap)) discountTotal = discountCap;
-        if (discountTotal.gt(subtotal)) discountTotal = subtotal;
-
         const taxPercent = order.taxPercent ?? branch.serviceTaxPercent ?? 0;
         const serviceChargeApplied = taxPercent > 0 ? taxPercent : null;
-        const taxable = subtotal.sub(discountTotal);
-        const taxTotal = round2(taxable.mul(taxPercent).div(100));
-        // Delivery is charged on top and is not discountable — a promotion
-        // takes money off the food, not off the courier.
-        const deliveryFee = order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
-        const total = round2(subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee));
+        // The same arithmetic the till is answered with when it prices a
+        // basket that has not been sent (`POST /orders/quote`). One function,
+        // so the figure a cashier reads out cannot drift from the one the
+        // guest is charged.
+        const { discountTotal, taxTotal, total } = priceOrder({
+          subtotal,
+          applied,
+          maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
+          taxPercent,
+          deliveryFee:
+            order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO,
+        });
 
         // A bill already printed is void the moment the total moves — a guest
         // who orders a dessert after asking for the bill must not be charged
