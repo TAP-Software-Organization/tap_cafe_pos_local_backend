@@ -241,10 +241,21 @@ function applyRegularItemPromos(
   }
 }
 
-// Phase 2 — buy_x_get_y. Reward sets repeat per full BUY set (capped by
-// max_reward_sets and by GET items actually present). The cheapest matching
-// GET units are discounted first, on top of any regular discount already on
-// that line (sequential stacking). A GET unit gets at most one bxgy reward.
+// Phase 2 — buy_x_get_y. A set is bought and then rewarded: the units that
+// earn the reward are spent earning it and cannot be the reward as well.
+//
+// That is the whole of the fix this function once needed. It used to count
+// sets as floor(units / required) and then hand the reward out of the same
+// units, so "buy 2 get 1" gave a free one to a guest holding two — the cafe
+// paid for every third smoothie out of its own pocket, and four in the
+// basket cost the price of two. It only showed when the buying dish and the
+// rewarded dish were the same, which is the commonest way the offer is
+// written.
+//
+// Sets are allocated greedily, one at a time, and a set is only taken when
+// every BUY target and the reward can all be satisfied from units nothing
+// else has claimed. Buying units are taken dearest-first and rewards
+// cheapest-first, so the guest keeps the better end of it.
 function applyBuyXGetYPromos(
   promos: EnginePromotion[],
   lines: WLine[],
@@ -263,47 +274,88 @@ function applyBuyXGetYPromos(
     const getTargets = promo.targets.filter((t) => t.role === 'GET');
     if (buyTargets.length === 0 || getTargets.length === 0) continue;
 
-    // Reward sets = min over BUY targets of floor(matching units / required).
-    let sets = Number.POSITIVE_INFINITY;
-    for (const bt of buyTargets) {
-      const required = Math.max(1, bt.quantity);
-      const units = lines
-        .filter((l) => targetMatchesLine(bt, l.base))
-        .reduce((s, l) => s + l.base.quantity, 0);
-      sets = Math.min(sets, Math.floor(units / required));
-    }
-    if (!Number.isFinite(sets) || sets <= 0) continue;
-    if (promo.maxRewardSets != null) sets = Math.min(sets, promo.maxRewardSets);
-    if (sets <= 0) continue;
+    // Units of each line still free to be claimed by this promotion.
+    const free = new Map<WLine, number>(
+      lines.map((l) => [l, l.base.quantity - l.bxgyUnitsUsed]),
+    );
+    const effective = (l: WLine) =>
+      l.base.unitPrice.sub(l.regularDiscount.div(l.base.quantity));
 
+    /// Takes `count` units matching `target`, dearest or cheapest first.
+    /// Returns the units taken, or null when there are not enough — in which
+    /// case nothing is taken at all.
+    const claim = (
+      target: PromoTarget,
+      count: number,
+      cheapestFirst: boolean,
+    ): { line: WLine; price: Prisma.Decimal }[] | null => {
+      const pool: { line: WLine; price: Prisma.Decimal }[] = [];
+      for (const line of lines) {
+        if (!targetMatchesLine(target, line.base)) continue;
+        const price = effective(line);
+        for (let i = 0; i < (free.get(line) ?? 0); i++) pool.push({ line, price });
+      }
+      pool.sort((a, b) =>
+        a.price.gt(b.price) ? 1 : a.price.lt(b.price) ? -1 : 0,
+      );
+      if (!cheapestFirst) pool.reverse();
+      if (pool.length < count) return null;
+      return pool.slice(0, count);
+    };
+
+    let sets = 0;
     let promoDiscount = ZERO;
     const rewarded: PromotionLineShare[] = [];
-    for (const gt of getTargets) {
-      const rewardUnits = sets * Math.max(1, gt.quantity);
-      const pct = gt.discountPercent ?? money(100);
+    const maxSets = promo.maxRewardSets ?? Number.POSITIVE_INFINITY;
 
-      // Expand candidate GET units (not already bxgy-discounted) and take the
-      // cheapest ones — effective price is after the line's regular discount.
-      const candidates: { line: WLine; effPrice: Prisma.Decimal }[] = [];
-      for (const line of lines) {
-        if (!targetMatchesLine(gt, line.base)) continue;
-        const free = line.base.quantity - line.bxgyUnitsUsed;
-        if (free <= 0) continue;
-        const regularPerUnit = line.regularDiscount.div(line.base.quantity);
-        const effPrice = line.base.unitPrice.sub(regularPerUnit);
-        for (let i = 0; i < free; i++) candidates.push({ line, effPrice });
+    while (sets < maxSets) {
+      const taken: { line: WLine; price: Prisma.Decimal }[] = [];
+      let possible = true;
+
+      for (const bt of buyTargets) {
+        const units = claim(bt, Math.max(1, bt.quantity), false);
+        if (!units) {
+          possible = false;
+          break;
+        }
+        for (const u of units) {
+          free.set(u.line, (free.get(u.line) ?? 0) - 1);
+          taken.push(u);
+        }
       }
-      candidates.sort((a, b) => (a.effPrice.gt(b.effPrice) ? 1 : a.effPrice.lt(b.effPrice) ? -1 : 0));
 
-      const take = Math.min(rewardUnits, candidates.length);
-      for (let i = 0; i < take; i++) {
-        const { line, effPrice } = candidates[i];
-        const unitDiscount = round2(effPrice.mul(pct).div(100));
+      const rewards: { line: WLine; price: Prisma.Decimal; pct: Prisma.Decimal }[] = [];
+      if (possible) {
+        for (const gt of getTargets) {
+          const units = claim(gt, Math.max(1, gt.quantity), true);
+          if (!units) {
+            possible = false;
+            break;
+          }
+          const pct = gt.discountPercent ?? money(100);
+          for (const u of units) {
+            free.set(u.line, (free.get(u.line) ?? 0) - 1);
+            taken.push(u);
+            rewards.push({ ...u, pct });
+          }
+        }
+      }
+
+      if (!possible) {
+        // Put back everything this half-made set claimed.
+        for (const u of taken) free.set(u.line, (free.get(u.line) ?? 0) + 1);
+        break;
+      }
+
+      for (const r of rewards) {
+        const unitDiscount = round2(r.price.mul(r.pct).div(100));
         promoDiscount = promoDiscount.add(unitDiscount);
-        rewarded.push({ itemId: line.base.itemId, amount: unitDiscount });
-        line.bxgyUnitsUsed += 1;
+        rewarded.push({ itemId: r.line.base.itemId, amount: unitDiscount });
+        r.line.bxgyUnitsUsed += 1;
       }
+      sets += 1;
     }
+
     addToLedger(promo, round2(promoDiscount), rewarded);
   }
 }
@@ -371,6 +423,175 @@ function mergeShares(
     byItem.set(share.itemId, (byItem.get(share.itemId) ?? ZERO).add(share.amount));
   }
   return [...byItem].map(([itemId, amount]) => ({ itemId, amount: round2(amount) }));
+}
+
+// ---------------------------------------------------------------------------
+// What has NOT applied yet, and what it would take.
+// ---------------------------------------------------------------------------
+
+/// A promotion the basket is close to, and how close.
+///
+/// The till and the guest tablet can both only say what did apply, which
+/// leaves the commonest promotion in a cafe — "25 off from 200" — invisible
+/// to the guest it was written for: nothing on screen says they are 36 short
+/// of it. Same for a buy-two-get-one with two in the basket.
+export interface UnmetPromotion {
+  promotionId: string;
+  nameSnapshot: string;
+  typeSnapshot: PromoType;
+
+  /// Money still needed before it applies at all, and the figure it is
+  /// measured against. Null when money is not what is missing.
+  shortfallAmount: Prisma.Decimal | null;
+  minOrderAmount: Prisma.Decimal | null;
+
+  /// Units of a qualifying dish still needed before the next reward, and how
+  /// many that reward is. Null when quantity is not what is missing.
+  shortfallUnits: number | null;
+  rewardUnits: number | null;
+}
+
+/// Promotions within reach of this basket.
+///
+/// Deliberately only what the guest can do something about. A promotion
+/// outside its hours, past its end date or out of uses is not "nearly" —
+/// adding a dish will not bring it back, and saying so would be a tease.
+export function unmetPromotions(input: EngineInput): UnmetPromotion[] {
+  const { now, subtotal, promotions, usageByPromotion, lines } = input;
+  const out: UnmetPromotion[] = [];
+
+  for (const p of promotions) {
+    // Everything except the two gates a basket can actually move.
+    if (p.startsAt && now < p.startsAt) continue;
+    if (p.endsAt && now > p.endsAt) continue;
+    if (p.daysOfWeek.length > 0) {
+      const iso = ((now.getDay() + 6) % 7) + 1;
+      if (!p.daysOfWeek.includes(iso)) continue;
+    }
+    if (p.timeFromMinutes != null && p.timeToMinutes != null) {
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+      const from = p.timeFromMinutes;
+      const to = p.timeToMinutes;
+      const within =
+        from <= to ? nowMin >= from && nowMin <= to : nowMin >= from || nowMin <= to;
+      if (!within) continue;
+    }
+    if (p.maxUses != null && (usageByPromotion.get(p.id) ?? 0) >= p.maxUses) continue;
+
+    const short = p.minOrderAmount && subtotal.lt(p.minOrderAmount)
+      ? round2(p.minOrderAmount.sub(subtotal))
+      : null;
+
+    if (p.type === 'BUY_X_GET_Y') {
+      // Money first: a buy-two-get-one with a minimum is short of the
+      // minimum, whatever the count says.
+      if (short) {
+        out.push(unmet(p, short, null, null));
+        continue;
+      }
+      const units = buyUnitsShort(p, lines);
+      if (units) out.push(unmet(p, null, units.missing, units.reward));
+      continue;
+    }
+
+    if (!short) continue;
+    // An item promotion nothing in the basket qualifies for is not within
+    // reach by adding money — the guest would have to add the right dish,
+    // which the dish's own card already says.
+    if (p.scope === 'ITEMS' && !lines.some((l) => promoMatchesLine(p, l))) continue;
+    out.push(unmet(p, short, null, null));
+  }
+
+  return out;
+}
+
+function unmet(
+  p: EnginePromotion,
+  shortfallAmount: Prisma.Decimal | null,
+  shortfallUnits: number | null,
+  rewardUnits: number | null,
+): UnmetPromotion {
+  return {
+    promotionId: p.id,
+    nameSnapshot: p.nameEn,
+    typeSnapshot: p.type,
+    shortfallAmount,
+    minOrderAmount: p.minOrderAmount,
+    shortfallUnits,
+    rewardUnits,
+  };
+}
+
+/// How many more units until the next reward, and how big that reward is.
+///
+/// Counts the way the discount is actually allocated: a set costs the units
+/// that buy it plus the units it gives away, so "buy 2 get 1" on one dish
+/// takes three. Null when the basket holds none of the buying dish — a guest
+/// who has not started is not nearly there, and the dish's own card is where
+/// that offer belongs — or when the promotion has given out every set it
+/// allows.
+function buyUnitsShort(
+  promo: EnginePromotion,
+  lines: PromoLine[],
+): { missing: number; reward: number } | null {
+  const buyTargets = promo.targets.filter((t) => t.role === 'BUY');
+  const getTargets = promo.targets.filter((t) => t.role === 'GET');
+  if (buyTargets.length === 0 || getTargets.length === 0) return null;
+
+  const unitsFor = (t: PromoTarget) =>
+    lines.filter((l) => targetMatchesLine(t, l)).reduce((sum, l) => sum + l.quantity, 0);
+
+  // Two targets draw on the same units when they name the same dish or the
+  // same category — "buy two smoothies, get a smoothie" — and on different
+  // ones when they do not: "buy two coffees, get a cake".
+  const sharesPool = (a: PromoTarget, b: PromoTarget) =>
+    (a.dishId != null && a.dishId === b.dishId) ||
+    (a.categoryId != null && a.categoryId === b.categoryId) ||
+    (a.comboId != null && a.comboId === b.comboId);
+
+  let sets = Number.POSITIVE_INFINITY;
+  let started = false;
+  const perTarget: { need: number; units: number }[] = [];
+
+  for (const bt of buyTargets) {
+    const shared = getTargets
+      .filter((gt) => sharesPool(bt, gt))
+      .reduce((sum, gt) => sum + Math.max(1, gt.quantity), 0);
+    const need = Math.max(1, bt.quantity) + shared;
+    const units = unitsFor(bt);
+    if (units > 0) started = true;
+    perTarget.push({ need, units });
+    sets = Math.min(sets, Math.floor(units / need));
+  }
+
+  // A reward drawn from its own pool gates the set as surely as the buying
+  // does: two coffees earn nothing while there is no cake to give away.
+  for (const gt of getTargets) {
+    if (buyTargets.some((bt) => sharesPool(bt, gt))) continue;
+    sets = Math.min(sets, Math.floor(unitsFor(gt) / Math.max(1, gt.quantity)));
+  }
+
+  if (!started || !Number.isFinite(sets)) return null;
+  if (promo.maxRewardSets != null && sets >= promo.maxRewardSets) return null;
+
+  let missing = 0;
+  for (const { need, units } of perTarget) {
+    missing = Math.max(missing, need * (sets + 1) - units);
+  }
+
+  // The buying is done and the reward itself is what is absent: "add a cake,
+  // it is free".
+  if (missing <= 0) {
+    for (const gt of getTargets) {
+      if (buyTargets.some((bt) => sharesPool(bt, gt))) continue;
+      const short = Math.max(1, gt.quantity) * (sets + 1) - unitsFor(gt);
+      missing = Math.max(missing, short);
+    }
+  }
+  if (missing <= 0) return null;
+
+  const reward = getTargets.reduce((sum, gt) => sum + Math.max(1, gt.quantity), 0);
+  return { missing, reward };
 }
 
 function promoMatchesLine(promo: EnginePromotion, line: PromoLine): boolean {

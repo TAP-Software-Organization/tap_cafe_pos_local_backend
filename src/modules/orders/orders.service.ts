@@ -14,6 +14,8 @@ import {
   computeAppliedPromotions,
   EnginePromotion,
   PromoLine,
+  UnmetPromotion,
+  unmetPromotions,
 } from '../promotions/promotion-engine';
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
@@ -1273,7 +1275,7 @@ export class OrdersService {
     }
 
     const billableNow = order.items.filter(isBillable);
-    const applied = await this.evaluatePromotions(this.prisma, {
+    const { applied } = await this.evaluatePromotions(this.prisma, {
       orderId: order.id,
       branchId: order.branchId,
       billable: billableNow,
@@ -1781,13 +1783,14 @@ export class OrdersService {
       select: { maxOrderDiscountPercent: true, serviceTaxPercent: true },
     });
 
-    const applied = await this.evaluatePromotions(this.prisma, {
+    const { applied, nearly } = await this.evaluatePromotions(this.prisma, {
       // No order of its own yet, so every recorded use counts against the
       // max-uses gate — which is the honest reading before one exists.
       orderId: NO_ORDER,
       branchId: ctx.branchId,
       billable: lines,
       subtotal,
+      includeNearly: true,
     });
 
     const booking =
@@ -1820,6 +1823,17 @@ export class OrdersService {
       deliveryFee: pricing.deliveryFee.toFixed(2),
       bookingFee: pricing.bookingFee.toFixed(2),
       total: pricing.total.toFixed(2),
+      // What this basket is close to. A guest 36 short of "25 off from 200"
+      // has no way of knowing unless something says so.
+      nearly: nearly.map((n) => ({
+        promotionId: n.promotionId,
+        nameSnapshot: n.nameSnapshot,
+        typeSnapshot: n.typeSnapshot,
+        shortfallAmount: n.shortfallAmount?.toFixed(2) ?? null,
+        minOrderAmount: n.minOrderAmount?.toFixed(2) ?? null,
+        shortfallUnits: n.shortfallUnits,
+        rewardUnits: n.rewardUnits,
+      })),
       currency: 'TMT',
     };
   }
@@ -2076,10 +2090,14 @@ export class OrdersService {
       branchId: string;
       billable: BillableLine[];
       subtotal: Prisma.Decimal;
+      /// Also report the promotions this basket is close to. Only the quote
+      /// asks for it: an order that exists has been priced, and telling a
+      /// cashier what a closed bill nearly earned helps nobody.
+      includeNearly?: boolean;
     },
-  ): Promise<AppliedPromotion[]> {
+  ): Promise<{ applied: AppliedPromotion[]; nearly: UnmetPromotion[] }> {
     const { orderId, branchId, billable, subtotal } = args;
-    if (billable.length === 0) return [];
+    if (billable.length === 0) return { applied: [], nearly: [] };
 
     // Category membership for each line — promotions target dishes,
     // combos, or the categories they belong to.
@@ -2162,13 +2180,18 @@ export class OrdersService {
       if (u.promotionId) usageByPromotion.set(u.promotionId, u._count._all);
     }
 
-    return computeAppliedPromotions({
+    const input = {
       now: new Date(),
       subtotal,
       lines,
       promotions: enginePromotions,
       usageByPromotion,
-    });
+    };
+
+    return {
+      applied: computeAppliedPromotions(input),
+      nearly: args.includeNearly ? unmetPromotions(input) : [],
+    };
   }
 
   private async recomputeTotals(orderId: string) {
@@ -2187,7 +2210,7 @@ export class OrdersService {
         const billable = order.items.filter(isBillable);
         const subtotal = round2(sumMoney(billable.map((i) => i.totalPrice)));
 
-        const applied = await this.evaluatePromotions(tx, {
+        const { applied } = await this.evaluatePromotions(tx, {
           orderId,
           branchId: order.branchId,
           billable,

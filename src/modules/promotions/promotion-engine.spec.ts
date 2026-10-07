@@ -3,6 +3,7 @@ import {
   computeAppliedPromotions,
   EnginePromotion,
   PromoLine,
+  unmetPromotions,
 } from './promotion-engine';
 
 /// A promotion aimed at a category, and an order that is not entirely made of
@@ -115,5 +116,277 @@ describe('a promotion on a category', () => {
         [promo()],
       ),
     ).toEqual([['10% breakfast', '18.00']]);
+  });
+});
+
+/// What the basket is close to but has not earned. Without this the
+/// commonest promotion in a cafe — "25 off from 200" — is invisible to the
+/// guest it was written for: nothing says they are 36 short.
+describe('a promotion within reach', () => {
+  const orderPromo = (over: Partial<EnginePromotion> = {}) =>
+    promo({
+      id: 'order',
+      nameEn: '-25 from 200',
+      type: 'FIXED_OFF',
+      scope: 'ORDER',
+      percent: null,
+      amount: D('25'),
+      minOrderAmount: D('200'),
+      targets: [],
+      ...over,
+    });
+
+  const bxgy = (over: Partial<EnginePromotion> = {}) =>
+    promo({
+      id: 'bxgy',
+      nameEn: 'Smoothie 2 + 1',
+      type: 'BUY_X_GET_Y',
+      percent: null,
+      targets: [
+        {
+          role: 'BUY',
+          dishId: 'dish-a',
+          categoryId: null,
+          comboId: null,
+          quantity: 2,
+          discountPercent: null,
+        },
+        {
+          role: 'GET',
+          dishId: 'dish-a',
+          categoryId: null,
+          comboId: null,
+          quantity: 1,
+          discountPercent: D('100'),
+        },
+      ],
+      ...over,
+    });
+
+  const reach = (lines: PromoLine[], promotions: EnginePromotion[]) => {
+    const subtotal = lines.reduce(
+      (sum, l) => sum.add(l.unitPrice.mul(l.quantity)),
+      new Prisma.Decimal(0),
+    );
+    return unmetPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal,
+      lines,
+      promotions,
+      usageByPromotion: new Map(),
+    });
+  };
+
+  it('says how much more money an order discount needs', () => {
+    const near = reach([line('a', '164', [])], [orderPromo()]);
+
+    expect(near).toEqual([
+      expect.objectContaining({
+        nameSnapshot: '-25 from 200',
+        shortfallAmount: D('36'),
+        minOrderAmount: D('200'),
+      }),
+    ]);
+  });
+
+  it('says nothing once it has been earned', () => {
+    expect(reach([line('a', '212', [])], [orderPromo()])).toEqual([]);
+  });
+
+  it('says how many more units a buy-two-get-one needs', () => {
+    const near = reach([line('a', '28', [], 2)], [bxgy()]);
+
+    expect(near).toEqual([
+      expect.objectContaining({ shortfallUnits: 1, rewardUnits: 1 }),
+    ]);
+  });
+
+  it('counts towards the next reward once one is earned', () => {
+    // Three in the basket is one set: two bought, one free. The next set
+    // costs three more.
+    expect(reach([line('a', '28', [], 3)], [bxgy()])[0]).toMatchObject({
+      shortfallUnits: 3,
+      rewardUnits: 1,
+    });
+
+    // Four: one still free, one unit towards the next, two more to go —
+    // which is what the design's own panel says at four.
+    expect(reach([line('a', '28', [], 4)], [bxgy()])[0]).toMatchObject({
+      shortfallUnits: 2,
+      rewardUnits: 1,
+    });
+  });
+
+  it('asks for the reward itself when that is what is missing', () => {
+    // Buy two coffees, get a cake. The coffees are in; the cake is not, and
+    // nothing happens until it is.
+    const coffeeAndCake = promo({
+      id: 'cake',
+      nameEn: 'Two coffees, a cake',
+      type: 'BUY_X_GET_Y',
+      percent: null,
+      targets: [
+        {
+          role: 'BUY',
+          dishId: 'dish-a',
+          categoryId: null,
+          comboId: null,
+          quantity: 2,
+          discountPercent: null,
+        },
+        {
+          role: 'GET',
+          dishId: 'dish-cake',
+          categoryId: null,
+          comboId: null,
+          quantity: 1,
+          discountPercent: D('100'),
+        },
+      ],
+    });
+
+    expect(reach([line('a', '28', [], 2)], [coffeeAndCake])[0]).toMatchObject({
+      shortfallUnits: 1,
+      rewardUnits: 1,
+    });
+  });
+
+  it('stops counting when the offer has given out all it allows', () => {
+    const near = reach([line('a', '28', [], 2)], [bxgy({ maxRewardSets: 0 })]);
+
+    expect(near).toEqual([]);
+  });
+
+  it('does not tease a guest who has none of the dish', () => {
+    // "Add one more and the third is free" means nothing to someone holding
+    // a burger. The smoothie's own card is where that offer belongs.
+    expect(reach([line('b', '50', [])], [bxgy()])).toEqual([]);
+  });
+
+  it('keeps quiet about a promotion that is not running', () => {
+    // Nothing a guest adds brings back yesterday's offer, and saying they
+    // are 36 short of it is worse than silence.
+    const yesterday = orderPromo({ endsAt: new Date('2026-10-06T23:59:59') });
+
+    expect(reach([line('a', '164', [])], [yesterday])).toEqual([]);
+  });
+
+  it('keeps quiet about one that has run out of uses', () => {
+    const subtotal = D('164');
+    const near = unmetPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal,
+      lines: [line('a', '164', [])],
+      promotions: [orderPromo({ maxUses: 5 })],
+      usageByPromotion: new Map([['order', 5]]),
+    });
+
+    expect(near).toEqual([]);
+  });
+
+  it('does not offer a dish promotion to a basket holding none of it', () => {
+    // An item promotion with a minimum, on a category this basket does not
+    // touch: adding money will not earn it, and the dish's own card already
+    // says what would.
+    const itemPromo = promo({
+      minOrderAmount: D('200'),
+      targets: [
+        {
+          role: 'APPLIES',
+          dishId: null,
+          categoryId: BREAKFAST,
+          comboId: null,
+          quantity: 1,
+          discountPercent: null,
+        },
+      ],
+    });
+
+    expect(reach([line('b', '164', [DRINKS])], [itemPromo])).toEqual([]);
+    expect(reach([line('a', '164', [BREAKFAST])], [itemPromo])).toHaveLength(1);
+  });
+});
+
+/// What "buy two, get one" actually charges. The design says a guest with two
+/// in the basket pays for two and is invited to take a third; worth checking
+/// what the engine does before trusting either.
+describe('buy two get one, by the numbers', () => {
+  const smoothie = (quantity: number): PromoLine => ({
+    itemId: 'line-a',
+    itemType: 'DISH',
+    dishId: 'dish-a',
+    comboId: null,
+    categoryIds: new Set<string>(),
+    unitPrice: D('28'),
+    quantity,
+  });
+
+  const twoPlusOne = promo({
+    id: 'bxgy',
+    nameEn: 'Smoothie 2 + 1',
+    type: 'BUY_X_GET_Y',
+    percent: null,
+    targets: [
+      { role: 'BUY', dishId: 'dish-a', categoryId: null, comboId: null, quantity: 2, discountPercent: null },
+      { role: 'GET', dishId: 'dish-a', categoryId: null, comboId: null, quantity: 1, discountPercent: D('100') },
+    ],
+  });
+
+  const chargedFor = (quantity: number) => {
+    const lines = [smoothie(quantity)];
+    const applied = computeAppliedPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: D('28').mul(quantity),
+      lines,
+      promotions: [twoPlusOne],
+      usageByPromotion: new Map(),
+    });
+    const off = applied.reduce((sum, a) => sum.add(a.discountAmount), new Prisma.Decimal(0));
+    return { discount: off.toFixed(2), paid: D('28').mul(quantity).sub(off).toFixed(2) };
+  };
+
+  it('charges for both when two are in the basket', () => {
+    expect(chargedFor(2)).toEqual({ discount: '0.00', paid: '56.00' });
+  });
+
+  it('gives the third one away', () => {
+    expect(chargedFor(3)).toEqual({ discount: '28.00', paid: '56.00' });
+  });
+
+  it('gives away the cheapest of the lot', () => {
+    // "Buy two coffees, any dessert free", with two desserts in the basket at
+    // different prices. The one the cafe hands over is the cheap one.
+    const DESSERTS = 'cat-desserts';
+    const anyDessert = promo({
+      id: 'cat-bxgy',
+      nameEn: 'Two coffees, a dessert',
+      type: 'BUY_X_GET_Y',
+      percent: null,
+      targets: [
+        { role: 'BUY', dishId: null, categoryId: DRINKS, comboId: null, quantity: 2, discountPercent: null },
+        { role: 'GET', dishId: null, categoryId: DESSERTS, comboId: null, quantity: 1, discountPercent: D('100') },
+      ],
+    });
+
+    const applied = computeAppliedPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: D('140'),
+      lines: [
+        line('coffee', '30', [DRINKS], 2),
+        line('cake', '50', [DESSERTS], 1),
+        line('cookie', '30', [DESSERTS], 1),
+      ],
+      promotions: [anyDessert],
+      usageByPromotion: new Map(),
+    });
+
+    // The 30 cookie goes free, not the 50 cake.
+    expect(applied[0].discountAmount.toFixed(2)).toBe('30.00');
+    expect(applied[0].byLine).toEqual([{ itemId: 'cookie', amount: D('30') }]);
+  });
+
+  it('gives a second away at six, not at four', () => {
+    expect(chargedFor(4)).toEqual({ discount: '28.00', paid: '84.00' });
+    expect(chargedFor(6)).toEqual({ discount: '56.00', paid: '112.00' });
   });
 });

@@ -333,4 +333,96 @@ describe('a promotion on a whole category', () => {
       await quote([{ dishId: theirs.id, quantity: 1 }]).expect(400);
     });
   });
+
+  /// What the basket is close to. The commonest promotion a cafe writes —
+  /// "25 off from 200" — is invisible to the guest it was written for unless
+  /// the basket says how far off it is.
+  describe('promotions within reach', () => {
+    const quote = (items: { dishId: string; quantity: number }[]) =>
+      request(fixture.app.getHttpServer())
+        .post('/orders/quote')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          orderType: 'DINE_IN',
+          items: items.map((i) => ({ itemType: 'DISH', ...i })),
+        });
+
+    it('says how much more an order discount needs', async () => {
+      await fixture.prisma.promotion.create({
+        data: {
+          branchId: world.branchId,
+          nameEn: '-25 from 200',
+          type: 'FIXED_OFF',
+          scope: 'ORDER',
+          amount: 25,
+          minOrderAmount: 200,
+          isActive: true,
+        },
+      });
+
+      // Two burgers at 50 and a drink at 10: 110, which is 90 short.
+      const res = await quote([
+        { dishId: plainDishId, quantity: 2 },
+        { dishId: world.dishId, quantity: 1 },
+      ]).expect(201);
+
+      expect(res.body.discountTotal).toBe('0.00');
+      expect(res.body.nearly).toEqual([
+        expect.objectContaining({
+          nameSnapshot: '-25 from 200',
+          shortfallAmount: '90.00',
+          minOrderAmount: '200.00',
+        }),
+      ]);
+    });
+
+    it('says nothing once the basket has earned it', async () => {
+      await fixture.prisma.promotion.create({
+        data: {
+          branchId: world.branchId,
+          nameEn: '-25 from 200',
+          type: 'FIXED_OFF',
+          scope: 'ORDER',
+          amount: 25,
+          minOrderAmount: 200,
+          isActive: true,
+        },
+      });
+
+      const res = await quote([{ dishId: plainDishId, quantity: 5 }]).expect(201);
+
+      expect(res.body.discountTotal).toBe('25.00');
+      expect(res.body.nearly).toEqual([]);
+    });
+
+    it('says how many more a buy-two-get-one needs', async () => {
+      await fixture.prisma.promotion.create({
+        data: {
+          branchId: world.branchId,
+          nameEn: 'Latte 2 + 1',
+          type: 'BUY_X_GET_Y',
+          isActive: true,
+          targets: {
+            create: [
+              { role: 'BUY', dishId: world.dishId, quantity: 2 },
+              { role: 'GET', dishId: world.dishId, quantity: 1, discountPercent: 100 },
+            ],
+          },
+        },
+      });
+
+      const two = await quote([{ dishId: world.dishId, quantity: 2 }]).expect(201);
+
+      // Two are bought and paid for; the third is the free one.
+      expect(two.body.discountTotal).toBe('0.00');
+      expect(two.body.nearly).toEqual([
+        expect.objectContaining({ shortfallUnits: 1, rewardUnits: 1 }),
+      ]);
+
+      const three = await quote([{ dishId: world.dishId, quantity: 3 }]).expect(201);
+
+      expect(three.body.discountTotal).toBe('10.00');
+      expect(three.body.total).toBe('20.00');
+    });
+  });
 });
