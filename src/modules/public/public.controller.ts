@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Post,
+  Query,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
@@ -92,6 +93,21 @@ export class PublicController {
     }
     const ok = await bcrypt.compare(dto.password, branch.menuPasswordHash);
     return { ok, reason: ok ? null : ('WRONG' as const) };
+  }
+
+  @Get('tables/:tableId/order')
+  @ApiOperation({
+    summary: "What the guests at this table have ordered — no auth",
+    description:
+      'The dishes with their quantities and what the kitchen has done with each, the money, and ' +
+      'the order number. Deliberately narrow: no staff names and no internal ids, because a ' +
+      'tablet sitting on a table can be picked up by anyone in the room.',
+  })
+  tableOrder(
+    @Param('tableId') tableId: string,
+    @Query('lang') lang?: string,
+  ) {
+    return this.ordersService.getPublicOrderForTable(tableId, lang ?? 'en');
   }
 
   @Post('orders/quote')

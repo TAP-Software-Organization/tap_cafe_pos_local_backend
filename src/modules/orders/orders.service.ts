@@ -1729,6 +1729,69 @@ export class OrdersService {
     return updated;
   }
 
+  /// What the guests at this table have ordered so far, for the tablet in
+  /// front of them.
+  ///
+  /// No login, so it is deliberately a narrow view: the dishes with their
+  /// quantities and what the kitchen has done with each, the money, and the
+  /// order number. Not who took it, not who is cooking it, not the internal
+  /// ids of anything a guest could then ask about. A tablet sitting on a
+  /// table can be picked up by anyone in the room.
+  ///
+  /// A table joined into a banquet answers with the banquet's order: that is
+  /// the bill the people sitting there are running.
+  async getPublicOrderForTable(tableId: string, lang: string) {
+    const tapped = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+    });
+    if (!tapped) throw new NotFoundException('Table not found');
+
+    const order = await this.findActiveOrderForTable(
+      tapped.parentTableId ?? tapped.id,
+    );
+    if (!order) return { order: null };
+
+    const named = (row: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }) =>
+      (lang === 'ru' ? row.nameRuSnapshot : lang === 'tm' ? row.nameTmSnapshot : null) ??
+      row.nameSnapshot;
+
+    return {
+      order: {
+        orderNumber: order.orderNumber,
+        publicNumber: order.publicNumber,
+        status: order.orderStatus,
+        // The guest asked for the bill and is waiting for it; the tablet can
+        // stop offering to add more.
+        billRequested: order.billRequestedAt !== null,
+        createdAt: order.createdAt,
+        items: order.items
+          .filter((i) => i.cancelledAt === null)
+          .map((i) => ({
+            name: named(i),
+            quantity: i.quantity,
+            unitPrice: i.unitPrice.toFixed(2),
+            totalPrice: i.totalPrice.toFixed(2),
+            // What the kitchen has done with it, which is the question a
+            // guest actually has while waiting.
+            // The same derivation every other order response carries.
+            status: orderItemStatus(i),
+            extras: i.extras.map((e) => named(e)),
+          })),
+        subtotal: order.subtotal.toFixed(2),
+        discountTotal: order.discountTotal.toFixed(2),
+        promotions: order.orderPromotions.map((p) => ({
+          name: p.nameSnapshot,
+          amount: p.discountAmount.toFixed(2),
+        })),
+        serviceCharge: order.taxTotal.toFixed(2),
+        bookingFee: order.bookingFee.toFixed(2),
+        deliveryFee: order.deliveryFee.toFixed(2),
+        total: order.total.toFixed(2),
+        currency: 'TMT',
+      },
+    };
+  }
+
   /// The same price a guest tablet would be charged, before it sends.
   ///
   /// The tablet has no login, so it cannot use the till's quote — and it
