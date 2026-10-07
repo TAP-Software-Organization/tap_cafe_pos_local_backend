@@ -11,7 +11,11 @@ import type { SyncConfig } from './sync.config';
 /// role must not: the file names one cafe, and a server that adopted it would
 /// hold a till's branch id and sync token while serving the whole estate.
 describe('SyncClientService provisioning file', () => {
-  const engine = { canReplicate: async () => true, bootstrap: async () => undefined } as any;
+  const engine = {
+    canReplicate: async () => true,
+    bootstrap: async () => undefined,
+    latestMigration: async () => '20261003090000_branch_tiktok',
+  } as any;
   const notify = { start: async () => true, on: () => undefined } as any;
   const images = {} as any;
 
@@ -53,6 +57,9 @@ describe('SyncClientService provisioning file', () => {
 
     expect(cfg.branchId).toBe('11111111-1111-4111-8111-111111111111');
     expect(cfg.branchToken).toBe('from-file');
+    // Taken at boot, before anything dials out: the remote holds back columns
+    // this box has no migration for, and only this snapshot tells it which.
+    expect(cfg.schema).toBe('20261003090000_branch_tiktok');
   });
 
   it('a server ignores a box provisioning file in its working directory', async () => {
