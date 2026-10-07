@@ -5,7 +5,9 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
+import { billDiscount } from './bill-discount-share';
 import {
+  AppliedPromotion,
   computeAppliedPromotions,
   EnginePromotion,
   PromoLine,
@@ -181,6 +183,24 @@ const nameSnapshots = (source: {
   nameRuSnapshot: source.nameRu ?? null,
   nameTmSnapshot: source.nameTm ?? null,
 });
+
+/// The part of Prisma a promotion evaluation touches, named so the same code
+/// can run inside the transaction that prices an order and outside it when a
+/// bill is printed.
+type PromotionReader = Pick<
+  Prisma.TransactionClient,
+  'dishCategory' | 'comboCategory' | 'promotion' | 'orderPromotion'
+>;
+
+/// An order line as the engine needs it priced.
+type BillableLine = {
+  id: string;
+  itemType: 'DISH' | 'COMBO';
+  dishId: string | null;
+  comboId: string | null;
+  unitPrice: Prisma.Decimal;
+  quantity: number;
+};
 
 @Injectable()
 export class OrdersService {
@@ -1139,6 +1159,10 @@ export class OrdersService {
   private selectBillLines(
     order: Awaited<ReturnType<OrdersService['findOwned']>>,
     lines: BillLineDto[] | undefined,
+    /// The promotions on this order and the lines each took its money off.
+    /// A bill for part of an order carries the discounts of the dishes on it,
+    /// not a slice of the order's discount by weight of money.
+    applied: AppliedPromotion[],
   ) {
     const billable = order.items.filter(isBillable);
     const byId = new Map(billable.map((i) => [i.id, i]));
@@ -1174,11 +1198,20 @@ export class OrdersService {
     );
 
     const orderSubtotal = money(order.subtotal);
-    const share = orderSubtotal.gt(0) ? subtotal.div(orderSubtotal) : ZERO;
     const whole = subtotal.equals(orderSubtotal);
     const discountTotal = whole
       ? money(order.discountTotal)
-      : round2(money(order.discountTotal).mul(share));
+      : billDiscount({
+          chosen: chosen.map((c) => ({
+            itemId: c.item.id,
+            quantity: c.quantity,
+            lineQuantity: c.item.quantity,
+          })),
+          applied,
+          billSubtotal: subtotal,
+          orderSubtotal,
+          orderDiscountTotal: money(order.discountTotal),
+        });
 
     const taxPercent = order.taxPercent ?? 0;
     const serviceCharge = round2(
@@ -1211,7 +1244,14 @@ export class OrdersService {
       httpFail(400, 'There is nothing to bill for');
     }
 
-    const selection = this.selectBillLines(order, dto.lines);
+    const billableNow = order.items.filter(isBillable);
+    const applied = await this.evaluatePromotions(this.prisma, {
+      orderId: order.id,
+      branchId: order.branchId,
+      billable: billableNow,
+      subtotal: money(order.subtotal),
+    });
+    const selection = this.selectBillLines(order, dto.lines, applied);
 
     // The two names the bill carries. One query for both: at a counter the
     // waiter and the cashier are often the same person, and the set collapses.
@@ -1822,6 +1862,115 @@ export class OrdersService {
   /// (rewritten into the order_promotions ledger each time), tax, and total.
   /// The whole pass runs in one Serializable transaction so the global
   /// max_uses gate can't be raced past by two orders claiming the last use.
+  /// Which promotions this order earns, and off which line each one's money
+  /// came off.
+  ///
+  /// Shared by the recompute that prices an order and by the bill that splits
+  /// it: a part-bill has to know not only how much came off but what it came
+  /// off, and the only way for those two to agree is to ask the same engine
+  /// the same question.
+  private async evaluatePromotions(
+    client: PromotionReader,
+    args: {
+      orderId: string;
+      branchId: string;
+      billable: BillableLine[];
+      subtotal: Prisma.Decimal;
+    },
+  ): Promise<AppliedPromotion[]> {
+    const { orderId, branchId, billable, subtotal } = args;
+    if (billable.length === 0) return [];
+
+    // Category membership for each line — promotions target dishes,
+    // combos, or the categories they belong to.
+    const dishIds = billable.filter((i) => i.dishId).map((i) => i.dishId!);
+    const comboIds = billable.filter((i) => i.comboId).map((i) => i.comboId!);
+    const [dishCats, comboCats] = await Promise.all([
+      dishIds.length
+        ? client.dishCategory.findMany({ where: { dishId: { in: dishIds } } })
+        : Promise.resolve([]),
+      comboIds.length
+        ? client.comboCategory.findMany({ where: { comboId: { in: comboIds } } })
+        : Promise.resolve([]),
+    ]);
+    const dishCatMap = new Map<string, Set<string>>();
+    for (const dc of dishCats) {
+      (dishCatMap.get(dc.dishId) ?? dishCatMap.set(dc.dishId, new Set()).get(dc.dishId)!).add(
+        dc.categoryId,
+      );
+    }
+    const comboCatMap = new Map<string, Set<string>>();
+    for (const cc of comboCats) {
+      (
+        comboCatMap.get(cc.comboId) ?? comboCatMap.set(cc.comboId, new Set()).get(cc.comboId)!
+      ).add(cc.categoryId);
+    }
+
+    const lines: PromoLine[] = billable.map((i) => ({
+      itemId: i.id,
+      itemType: i.itemType,
+      dishId: i.dishId,
+      comboId: i.comboId,
+      categoryIds:
+        (i.itemType === 'DISH'
+          ? dishCatMap.get(i.dishId ?? '')
+          : comboCatMap.get(i.comboId ?? '')) ?? new Set<string>(),
+      unitPrice: i.unitPrice,
+      quantity: i.quantity,
+    }));
+
+    const promotions = await client.promotion.findMany({
+      where: { branchId, isActive: true },
+      include: { targets: true },
+    });
+    const enginePromotions: EnginePromotion[] = promotions.map((p) => ({
+      id: p.id,
+      nameEn: p.nameEn,
+      type: p.type,
+      scope: p.scope,
+      percent: p.percent,
+      amount: p.amount,
+      maxDiscountAmount: p.maxDiscountAmount,
+      maxRewardSets: p.maxRewardSets,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      daysOfWeek: p.daysOfWeek,
+      timeFromMinutes: p.timeFromMinutes,
+      timeToMinutes: p.timeToMinutes,
+      minOrderAmount: p.minOrderAmount,
+      maxUses: p.maxUses,
+      priority: p.priority,
+      isExclusive: p.isExclusive,
+      targets: p.targets.map((t) => ({
+        role: t.role,
+        dishId: t.dishId,
+        categoryId: t.categoryId,
+        comboId: t.comboId,
+        quantity: t.quantity,
+        discountPercent: t.discountPercent,
+      })),
+    }));
+
+    // Uses already recorded on OTHER orders — the global max_uses gate.
+    const usageRows = await client.orderPromotion.groupBy({
+      by: ['promotionId'],
+      where: { orderId: { not: orderId }, promotionId: { not: null } },
+      _count: { _all: true },
+    });
+    const usageByPromotion = new Map<string, number>();
+    for (const u of usageRows) {
+      if (u.promotionId) usageByPromotion.set(u.promotionId, u._count._all);
+    }
+
+    return computeAppliedPromotions({
+      now: new Date(),
+      subtotal,
+      lines,
+      promotions: enginePromotions,
+      usageByPromotion,
+    });
+  }
+
   private async recomputeTotals(orderId: string) {
     await this.prisma.$transaction(
       async (tx) => {
@@ -1838,93 +1987,11 @@ export class OrdersService {
         const billable = order.items.filter(isBillable);
         const subtotal = round2(sumMoney(billable.map((i) => i.totalPrice)));
 
-        // Category membership for each line — promotions target dishes,
-        // combos, or the categories they belong to.
-        const dishIds = billable.filter((i) => i.dishId).map((i) => i.dishId!);
-        const comboIds = billable.filter((i) => i.comboId).map((i) => i.comboId!);
-        const [dishCats, comboCats] = await Promise.all([
-          dishIds.length
-            ? tx.dishCategory.findMany({ where: { dishId: { in: dishIds } } })
-            : Promise.resolve([]),
-          comboIds.length
-            ? tx.comboCategory.findMany({ where: { comboId: { in: comboIds } } })
-            : Promise.resolve([]),
-        ]);
-        const dishCatMap = new Map<string, Set<string>>();
-        for (const dc of dishCats) {
-          (dishCatMap.get(dc.dishId) ?? dishCatMap.set(dc.dishId, new Set()).get(dc.dishId)!).add(
-            dc.categoryId,
-          );
-        }
-        const comboCatMap = new Map<string, Set<string>>();
-        for (const cc of comboCats) {
-          (
-            comboCatMap.get(cc.comboId) ?? comboCatMap.set(cc.comboId, new Set()).get(cc.comboId)!
-          ).add(cc.categoryId);
-        }
-
-        const lines: PromoLine[] = billable.map((i) => ({
-          itemId: i.id,
-          itemType: i.itemType,
-          dishId: i.dishId,
-          comboId: i.comboId,
-          categoryIds:
-            (i.itemType === 'DISH'
-              ? dishCatMap.get(i.dishId ?? '')
-              : comboCatMap.get(i.comboId ?? '')) ?? new Set<string>(),
-          unitPrice: i.unitPrice,
-          quantity: i.quantity,
-        }));
-
-        const promotions = await tx.promotion.findMany({
-          where: { branchId: order.branchId, isActive: true },
-          include: { targets: true },
-        });
-        const enginePromotions: EnginePromotion[] = promotions.map((p) => ({
-          id: p.id,
-          nameEn: p.nameEn,
-          type: p.type,
-          scope: p.scope,
-          percent: p.percent,
-          amount: p.amount,
-          maxDiscountAmount: p.maxDiscountAmount,
-          maxRewardSets: p.maxRewardSets,
-          startsAt: p.startsAt,
-          endsAt: p.endsAt,
-          daysOfWeek: p.daysOfWeek,
-          timeFromMinutes: p.timeFromMinutes,
-          timeToMinutes: p.timeToMinutes,
-          minOrderAmount: p.minOrderAmount,
-          maxUses: p.maxUses,
-          priority: p.priority,
-          isExclusive: p.isExclusive,
-          targets: p.targets.map((t) => ({
-            role: t.role,
-            dishId: t.dishId,
-            categoryId: t.categoryId,
-            comboId: t.comboId,
-            quantity: t.quantity,
-            discountPercent: t.discountPercent,
-          })),
-        }));
-
-        // Uses already recorded on OTHER orders — the global max_uses gate.
-        const usageRows = await tx.orderPromotion.groupBy({
-          by: ['promotionId'],
-          where: { orderId: { not: orderId }, promotionId: { not: null } },
-          _count: { _all: true },
-        });
-        const usageByPromotion = new Map<string, number>();
-        for (const u of usageRows) {
-          if (u.promotionId) usageByPromotion.set(u.promotionId, u._count._all);
-        }
-
-        const applied = computeAppliedPromotions({
-          now: new Date(),
+        const applied = await this.evaluatePromotions(tx, {
+          orderId,
+          branchId: order.branchId,
+          billable,
           subtotal,
-          lines,
-          promotions: enginePromotions,
-          usageByPromotion,
         });
 
         // Rewrite the ledger for this order to match the fresh evaluation.

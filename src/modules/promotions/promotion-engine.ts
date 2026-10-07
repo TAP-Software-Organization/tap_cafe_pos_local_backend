@@ -65,11 +65,25 @@ export interface EnginePromotion {
   targets: PromoTarget[];
 }
 
+/// How much of one promotion's discount landed on one order line.
+export interface PromotionLineShare {
+  itemId: string;
+  amount: Prisma.Decimal;
+}
+
 export interface AppliedPromotion {
   promotionId: string;
   nameSnapshot: string;
   typeSnapshot: PromoType;
   discountAmount: Prisma.Decimal;
+
+  /// The lines this promotion's money came off, and how much from each.
+  ///
+  /// Empty for an order-scope promotion: it is taken off the order as a
+  /// whole and belongs to no dish, so a part-bill can only be given a share
+  /// of it. For everything else this is what lets a guest paying for his own
+  /// dish take that dish's discount with him.
+  byLine: PromotionLineShare[];
 }
 
 export interface EngineInput {
@@ -135,17 +149,26 @@ function runPipeline(
   }));
 
   const ledger = new Map<string, AppliedPromotion>();
-  const addToLedger = (p: EnginePromotion, amount: Prisma.Decimal) => {
+  // Which lines a promotion took its money off. Empty for an order-scope
+  // promotion, which is taken off the order and belongs to no dish in
+  // particular — the one case where spreading it across the bill is right.
+  const addToLedger = (
+    p: EnginePromotion,
+    amount: Prisma.Decimal,
+    byLine: PromotionLineShare[] = [],
+  ) => {
     if (amount.lte(0)) return;
     const existing = ledger.get(p.id);
     if (existing) {
       existing.discountAmount = round2(existing.discountAmount.add(amount));
+      existing.byLine = mergeShares(existing.byLine, byLine);
     } else {
       ledger.set(p.id, {
         promotionId: p.id,
         nameSnapshot: p.nameEn,
         typeSnapshot: p.type,
         discountAmount: round2(amount),
+        byLine: mergeShares([], byLine),
       });
     }
   };
@@ -170,7 +193,11 @@ function runPipeline(
 function applyRegularItemPromos(
   promos: EnginePromotion[],
   lines: WLine[],
-  addToLedger: (p: EnginePromotion, amount: Prisma.Decimal) => void,
+  addToLedger: (
+    p: EnginePromotion,
+    amount: Prisma.Decimal,
+    byLine?: PromotionLineShare[],
+  ) => void,
 ): void {
   const regulars = promos.filter(
     (p) => p.scope === 'ITEMS' && p.type !== 'BUY_X_GET_Y',
@@ -206,7 +233,11 @@ function applyRegularItemPromos(
       for (const l of owned) l.regularDiscount = round2(l.regularDiscount.mul(factor));
       total = promo.maxDiscountAmount;
     }
-    addToLedger(promo, total);
+    addToLedger(
+      promo,
+      total,
+      owned.map((l) => ({ itemId: l.base.itemId, amount: l.regularDiscount })),
+    );
   }
 }
 
@@ -217,7 +248,11 @@ function applyRegularItemPromos(
 function applyBuyXGetYPromos(
   promos: EnginePromotion[],
   lines: WLine[],
-  addToLedger: (p: EnginePromotion, amount: Prisma.Decimal) => void,
+  addToLedger: (
+    p: EnginePromotion,
+    amount: Prisma.Decimal,
+    byLine?: PromotionLineShare[],
+  ) => void,
 ): void {
   const bxgy = promos
     .filter((p) => p.type === 'BUY_X_GET_Y')
@@ -242,6 +277,7 @@ function applyBuyXGetYPromos(
     if (sets <= 0) continue;
 
     let promoDiscount = ZERO;
+    const rewarded: PromotionLineShare[] = [];
     for (const gt of getTargets) {
       const rewardUnits = sets * Math.max(1, gt.quantity);
       const pct = gt.discountPercent ?? money(100);
@@ -264,10 +300,11 @@ function applyBuyXGetYPromos(
         const { line, effPrice } = candidates[i];
         const unitDiscount = round2(effPrice.mul(pct).div(100));
         promoDiscount = promoDiscount.add(unitDiscount);
+        rewarded.push({ itemId: line.base.itemId, amount: unitDiscount });
         line.bxgyUnitsUsed += 1;
       }
     }
-    addToLedger(promo, round2(promoDiscount));
+    addToLedger(promo, round2(promoDiscount), rewarded);
   }
 }
 
@@ -321,6 +358,19 @@ function regularLineDiscount(promo: EnginePromotion, line: WLine): Prisma.Decima
     default:
       return ZERO;
   }
+}
+
+/// Sums shares per line, dropping the ones that came to nothing.
+function mergeShares(
+  into: PromotionLineShare[],
+  more: PromotionLineShare[],
+): PromotionLineShare[] {
+  const byItem = new Map<string, Prisma.Decimal>();
+  for (const share of [...into, ...more]) {
+    if (share.amount.lte(0)) continue;
+    byItem.set(share.itemId, (byItem.get(share.itemId) ?? ZERO).add(share.amount));
+  }
+  return [...byItem].map(([itemId, amount]) => ({ itemId, amount: round2(amount) }));
 }
 
 function promoMatchesLine(promo: EnginePromotion, line: PromoLine): boolean {
