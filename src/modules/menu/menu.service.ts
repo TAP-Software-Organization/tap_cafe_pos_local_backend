@@ -8,6 +8,8 @@ import {
   bxgyDisplays,
   scheduleActive,
   DisplayPromo,
+  categoryPromotions,
+  dishOffer,
   NamedRef,
 } from '../promotions/promotion-display';
 import { CreateCategoryDto } from './dto/create-category.dto';
@@ -593,6 +595,10 @@ export class MenuService {
         extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
         // Display-only discount badge (null when nothing applies right now).
         discount: bestDishDiscount(rest.price, rest.id, categoryIds, activePromos),
+        // A buy-x-get-y the dish counts towards. Changes no price — the badge
+        // is the whole point, because without it nothing on the card says the
+        // third one is free.
+        offer: dishOffer(rest.id, categoryIds, activePromos),
       };
     });
     const combosWithCategoryIds = combos.map((c) => this.toComboResponse(c));
@@ -622,6 +628,9 @@ export class MenuService {
       ...category,
       dishes: dishesByCategory.get(category.id) ?? [],
       combos: combosByCategory.get(category.id) ?? [],
+      // What is on offer across the whole section, for the chip on the tab
+      // and the line under its heading.
+      promotions: categoryPromotions(category.id, activePromos),
     }));
 
     if (uncategorized.length > 0) {
@@ -642,6 +651,7 @@ export class MenuService {
         isActive: true,
         dishes: uncategorized,
         combos: [],
+        promotions: [],
       } as unknown as (typeof categoriesWithContent)[number]);
     }
 
