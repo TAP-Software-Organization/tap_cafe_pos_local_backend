@@ -1252,4 +1252,38 @@ describe('who is on the bill', () => {
     expect(lines.some((l) => l.startsWith('Waiter'))).toBe(false);
     expect(lines.some((l) => l.startsWith('Cashier'))).toBe(false);
   });
+
+  it('names the promotion that took the money off', () => {
+    const lines = visibleLines(
+      receipt({
+        discountTotal: '8.40',
+        promotions: [{ nameSnapshot: '10% breakfast', discountAmount: '8.40' }],
+      }),
+    );
+
+    expect(lines.some((l) => l.includes('10% breakfast') && l.includes('-8.40'))).toBe(true);
+    // The vague word it replaced is gone, not printed beside it.
+    expect(lines.some((l) => l.includes('Discount'))).toBe(false);
+  });
+
+  it('still says Discount for money no promotion explains', () => {
+    // A cashier took five off by hand on top of the promotion. Both lines, so
+    // the figures on the paper add up to the total on the paper.
+    const lines = visibleLines(
+      receipt({
+        discountTotal: '13.00',
+        promotions: [{ nameSnapshot: '10% breakfast', discountAmount: '8.00' }],
+      }),
+    );
+
+    expect(lines.some((l) => l.includes('10% breakfast') && l.includes('-8.00'))).toBe(true);
+    expect(lines.some((l) => l.includes('Discount') && l.includes('-5.00'))).toBe(true);
+  });
+
+  it('prints the same one line as before when no promotion applied', () => {
+    const lines = visibleLines(receipt({ discountTotal: '5.00' }));
+
+    expect(lines.filter((l) => l.includes('Discount'))).toHaveLength(1);
+  });
+
 });

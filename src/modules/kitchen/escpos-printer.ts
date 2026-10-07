@@ -1,5 +1,7 @@
 import { Socket } from 'net';
 import { Logger } from '@nestjs/common';
+import { discountLines } from '../orders/bill-discounts';
+import type { AppliedPromotion } from '../orders/bill-discounts';
 
 /// Columns on the roll at normal font. An 80mm printer gives 48, a 58mm one
 /// 32; the builders lay every line out against this, so a different roll is a
@@ -1070,6 +1072,10 @@ export interface ReceiptParams {
   deliveryFee?: string;
   subtotal: string;
   discountTotal: string;
+  /// What the discount was for, as the order's ledger recorded it. Each one
+  /// gets its own named line; anything the ledger does not explain stays on a
+  /// plain "discount" line so the paper still adds up. See bill-discounts.ts.
+  promotions?: AppliedPromotion[];
   serviceCharge: string;
   serviceChargePercent: number;
   total: string;
@@ -1166,8 +1172,12 @@ export function composeReceipt(params: ReceiptParams): {
   // Each of these is a figure a guest checks on its own, so each gets its own
   // row of the table rather than sharing one open cell with the rest.
   const summary: [string, string][] = [[word('subtotal', lang), params.subtotal]];
-  if (Number(params.discountTotal) > 0) {
-    summary.push([word('discount', lang), `-${params.discountTotal}`]);
+  for (const line of discountLines({
+    discountTotal: params.discountTotal,
+    promotions: params.promotions ?? [],
+    plainLabel: word('discount', lang),
+  })) {
+    summary.push([line.label, `-${line.amount}`]);
   }
   // Charged on top of what was ordered, so it is named and shown as its own
   // line — a guest should never have to work out why the total is bigger than

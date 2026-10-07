@@ -1223,7 +1223,7 @@ export class OrdersService {
       ),
     ];
 
-    const [branch, table, staff] = await Promise.all([
+    const [branch, table, staff, promotions] = await Promise.all([
       this.prisma.branch.findUniqueOrThrow({ where: { id: ctx.branchId } }),
       order.tableId
         ? this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
@@ -1231,6 +1231,15 @@ export class OrdersService {
       this.prisma.user.findMany({
         where: { id: { in: staffIds } },
         select: { id: true, username: true },
+      }),
+      // What the money came off for, under the name each promotion had when it
+      // applied. On a split bill the ledger covers the whole order while the
+      // discount does not, and bill-discounts.ts falls back to one plain line
+      // rather than printing names that overstate what this guest got.
+      this.prisma.orderPromotion.findMany({
+        where: { orderId: order.id },
+        select: { nameSnapshot: true, discountAmount: true },
+        orderBy: { appliedAt: 'asc' },
       }),
     ]);
 
@@ -1281,6 +1290,10 @@ export class OrdersService {
       deliveryFee: selection.deliveryFee.toFixed(2),
       subtotal: selection.subtotal.toFixed(2),
       discountTotal: selection.discountTotal.toFixed(2),
+      promotions: promotions.map((p) => ({
+        nameSnapshot: p.nameSnapshot,
+        discountAmount: p.discountAmount.toFixed(2),
+      })),
       serviceCharge: selection.serviceCharge.toFixed(2),
       serviceChargePercent: order.taxPercent ?? 0,
       total: selection.total.toFixed(2),
