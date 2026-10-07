@@ -8,6 +8,7 @@ import { isBillable, orderItemStatus } from './order-item-status';
 import { billDiscount } from './bill-discount-share';
 import { priceOrder } from './order-pricing';
 import { QuoteOrderDto } from './dto/quote-order.dto';
+import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import {
   AppliedPromotion,
   computeAppliedPromotions,
@@ -506,6 +507,11 @@ export class OrdersService {
       );
     }
 
+    const booking =
+      dto.orderType === 'DINE_IN'
+        ? await this.bookingCharge(ctx.branchId, dto.tableId)
+        : null;
+
     try {
       const created = await this.prisma.$transaction(async (tx) => {
         const orderNumber = await this.nextOrderNumber(tx, shift!.id);
@@ -525,6 +531,11 @@ export class OrdersService {
             deliveryAddress:
               dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
             deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+            // What the table cost, if it was held for this guest. Snapshotted
+            // here and not read from the branch again: the price can change
+            // tomorrow and this bill must not change with it.
+            bookingFee: booking?.bookingFee ?? 0,
+            reservationId: booking?.reservationId ?? null,
             note: dto.note,
             createdBy: ctx.userId,
             servedBy: ctx.userId,
@@ -1225,6 +1236,10 @@ export class OrdersService {
     );
     const deliveryFee =
       whole && order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
+    // Charged once, on the bill that settles the order. Splitting it between
+    // guests would be arithmetic nobody asked for — the table was booked by
+    // one of them.
+    const bookingFee = whole ? money(order.bookingFee) : ZERO;
 
     return {
       lines: chosen,
@@ -1232,7 +1247,14 @@ export class OrdersService {
       discountTotal,
       serviceCharge,
       deliveryFee,
-      total: round2(subtotal.sub(discountTotal).add(serviceCharge).add(deliveryFee)),
+      bookingFee,
+      total: round2(
+        subtotal
+          .sub(discountTotal)
+          .add(serviceCharge)
+          .add(deliveryFee)
+          .add(bookingFee),
+      ),
       isWholeOrder: whole,
     };
   }
@@ -1334,6 +1356,7 @@ export class OrdersService {
       })),
       deliveryAddress: order.deliveryAddress,
       deliveryFee: selection.deliveryFee.toFixed(2),
+      bookingFee: selection.bookingFee.toFixed(2),
       subtotal: selection.subtotal.toFixed(2),
       discountTotal: selection.discountTotal.toFixed(2),
       promotions: promotions.map((p) => ({
@@ -1644,6 +1667,65 @@ export class OrdersService {
     return this.prisma.orderItem.count({ where: { orderId } });
   }
 
+  /// What to charge this order for the table, and which booking for.
+  ///
+  /// Once per booking: a party that settles up and orders again under the
+  /// same booking is not charged twice, and neither is the second round that
+  /// opens its own order after the first was closed.
+  private async bookingCharge(
+    branchId: string,
+    tableId: string | null | undefined,
+  ): Promise<{ reservationId: string; bookingFee: Prisma.Decimal } | null> {
+    if (!tableId) return null;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { bookingFee: true },
+    });
+    const fee = money(branch?.bookingFee ?? 0);
+    if (fee.lte(0)) return null;
+
+    const booking = await this.tables.bookingCovering(tableId);
+    if (!booking) return null;
+
+    const alreadyCharged = await this.prisma.order.findFirst({
+      where: {
+        reservationId: booking.id,
+        orderStatus: { not: 'CANCELLED' },
+      },
+      select: { id: true },
+    });
+    if (alreadyCharged) return null;
+
+    return { reservationId: booking.id, bookingFee: fee };
+  }
+
+  /// Change what this order is charged for its table, or take the charge off.
+  ///
+  /// The fee lands automatically on an order opened at a booked table, which
+  /// is right nearly always and wrong sometimes: the booking was the cafe's
+  /// own, the guest was moved, the manager waived it. Someone has to be able
+  /// to say so without cancelling the order.
+  async setBookingFee(
+    ctx: RequestContext,
+    orderId: string,
+    dto: SetBookingFeeDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    if (['CLOSED', 'CANCELLED'].includes(order.orderStatus)) {
+      httpFail(400, 'This order is already closed');
+    }
+
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: { bookingFee: dto.bookingFee },
+    });
+    await this.recomputeTotals(order.id);
+
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
   /// What a basket would cost if it were sent now.
   ///
   /// The till used to answer this itself by adding its lines up, which meant
@@ -1708,6 +1790,11 @@ export class OrdersService {
       subtotal,
     });
 
+    const booking =
+      dto.orderType === 'DINE_IN'
+        ? await this.bookingCharge(ctx.branchId, dto.tableId)
+        : null;
+
     const taxPercent = branch.serviceTaxPercent ?? 0;
     const pricing = priceOrder({
       subtotal,
@@ -1715,6 +1802,7 @@ export class OrdersService {
       maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
       taxPercent,
       deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+      bookingFee: booking?.bookingFee ?? 0,
     });
 
     return {
@@ -1730,6 +1818,7 @@ export class OrdersService {
       serviceCharge: pricing.taxTotal.toFixed(2),
       serviceChargePercent: taxPercent,
       deliveryFee: pricing.deliveryFee.toFixed(2),
+      bookingFee: pricing.bookingFee.toFixed(2),
       total: pricing.total.toFixed(2),
       currency: 'TMT',
     };
@@ -2132,6 +2221,7 @@ export class OrdersService {
           taxPercent,
           deliveryFee:
             order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO,
+          bookingFee: order.bookingFee,
         });
 
         // A bill already printed is void the moment the total moves — a guest

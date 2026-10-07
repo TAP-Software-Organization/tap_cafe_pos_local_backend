@@ -344,6 +344,38 @@ export class TablesService {
   /// Returns the hold rather than throwing, because seating anyway is allowed —
   /// the waiter can see the guests and the room, and the till is told after the
   /// fact rather than standing in the way.
+  /// The booking this table is sitting on right now, seated guests included.
+  ///
+  /// Wider than [bookingHold], which answers "is this table spoken for" and
+  /// so counts only bookings nobody has been seated under yet. The guest who
+  /// booked is seated through the bookings panel, which marks the reservation
+  /// SEATED — and that is exactly the guest a table fee is for, so the status
+  /// belongs here and not there.
+  async bookingCovering(
+    tableId: string,
+  ): Promise<{ id: string; reservedFor: Date; durationMinutes: number } | null> {
+    const now = Date.now();
+    const candidates = await this.prisma.reservation.findMany({
+      where: {
+        tableId,
+        status: { in: ['PENDING', 'CONFIRMED', 'SEATED'] },
+        reservedFor: {
+          gte: new Date(now - 10 * 60 * 60_000),
+          lte: new Date(now + HOLD_MINUTES * 60_000),
+        },
+      },
+      orderBy: { reservedFor: 'asc' },
+      select: { id: true, reservedFor: true, durationMinutes: true },
+    });
+
+    for (const r of candidates) {
+      const from = r.reservedFor.getTime() - HOLD_MINUTES * 60_000;
+      const to = r.reservedFor.getTime() + r.durationMinutes * 60_000;
+      if (now >= from && now <= to) return r;
+    }
+    return null;
+  }
+
   async bookingHold(tableId: string): Promise<BookingHold | null> {
     const now = Date.now();
     const table = await this.prisma.diningTable.findUnique({

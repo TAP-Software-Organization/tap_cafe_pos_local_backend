@@ -7,6 +7,7 @@ import {
   IsIn,
   IsNumber,
   IsOptional,
+  IsUUID,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -44,4 +45,12 @@ export class QuoteOrderDto {
   @IsNumber()
   @Min(0)
   deliveryFee?: number;
+
+  /// Which table this would be opened on. Only needed to price a booking:
+  /// a table held for a guest carries the branch's table fee, and a basket
+  /// that did not know would quote one figure and charge another.
+  @ApiProperty({ required: false, description: 'The dine-in table, for the booking fee' })
+  @IsOptional()
+  @IsUUID()
+  tableId?: string;
 }

@@ -80,6 +80,7 @@ const WORDS = {
   discount: { en: 'Discount', ru: 'Скидка', tm: 'Arzanladys' },
   service: { en: 'Service', ru: 'Обслуживание', tm: 'Hyzmat' },
   delivery: { en: 'Delivery', ru: 'Доставка', tm: 'Eltip bermek' },
+  booking: { en: 'Table booking', ru: 'Бронь стола', tm: 'Stol brony' },
   total: { en: 'TOTAL', ru: 'ИТОГО', tm: 'JEMI' },
   thanks: { en: 'Thank you!', ru: 'Спасибо!', tm: 'Sag boluň!' },
   deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
@@ -1070,6 +1071,10 @@ export interface ReceiptParams {
   /// address, on a delivery bill only.
   customerPhone?: string | null;
   deliveryFee?: string;
+
+  /// What the table was booked for. Printed beside the service charge, on
+  /// top of the food like the delivery fee.
+  bookingFee?: string;
   subtotal: string;
   discountTotal: string;
   /// What the discount was for, as the order's ledger recorded it. Each one
@@ -1190,6 +1195,9 @@ export function composeReceipt(params: ReceiptParams): {
   }
   if (Number(params.deliveryFee ?? 0) > 0) {
     summary.push([word('delivery', lang), params.deliveryFee!]);
+  }
+  if (Number(params.bookingFee ?? 0) > 0) {
+    summary.push([word('booking', lang), params.bookingFee!]);
   }
 
   sheet.add(null, tableMergeRule());

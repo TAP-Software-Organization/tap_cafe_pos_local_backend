@@ -23,6 +23,11 @@ export interface OrderPricingInput {
   /// Charged on top and never discounted — a promotion takes money off the
   /// food, not off the courier.
   deliveryFee?: Prisma.Decimal | number | null;
+
+  /// What holding the table cost. On top like the delivery fee, and outside
+  /// the service charge for the same reason: service is charged on the food,
+  /// and a guest who booked has not eaten any more because of it.
+  bookingFee?: Prisma.Decimal | number | null;
 }
 
 export interface OrderPricing {
@@ -30,6 +35,7 @@ export interface OrderPricing {
   discountTotal: Prisma.Decimal;
   taxTotal: Prisma.Decimal;
   deliveryFee: Prisma.Decimal;
+  bookingFee: Prisma.Decimal;
   total: Prisma.Decimal;
 }
 
@@ -48,7 +54,10 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
   const taxTotal = round2(taxable.mul(taxPercent).div(100));
 
   const deliveryFee = input.deliveryFee == null ? ZERO : money(input.deliveryFee);
-  const total = round2(subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee));
+  const bookingFee = input.bookingFee == null ? ZERO : money(input.bookingFee);
+  const total = round2(
+    subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee).add(bookingFee),
+  );
 
-  return { subtotal, discountTotal, taxTotal, deliveryFee, total };
+  return { subtotal, discountTotal, taxTotal, deliveryFee, bookingFee, total };
 }

@@ -6,6 +6,7 @@ import {
   Post,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -15,6 +16,7 @@ import { MenuService } from '../menu/menu.service';
 import { TablesService } from '../tables/tables.service';
 import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
+import { MenuPasswordDto } from './dto/menu-password.dto';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
 /// table tablet talks to. A local install serves exactly one branch, so
@@ -65,6 +67,30 @@ export class PublicController {
   @ApiOperation({ summary: 'Halls + tables in one call' })
   async getFloorPlan() {
     return this.tablesService.getFloorPlan(await this.localBranchCtx());
+  }
+
+  /// The gate in front of the controls a guest must not reach — changing the
+  /// tablet's table, above all. One password for every menu in the branch,
+  /// set in the console.
+  ///
+  /// Checked here rather than on the tablet because the only way a tablet
+  /// could check it is to hold it, and that tablet is handed to guests.
+  /// Answers yes or no and nothing else: no hash, no hint, no difference in
+  /// shape between a wrong password and an unset one — except the plain fact
+  /// that none is set, which a waiter standing there does need to be told.
+  @Post('menu/unlock')
+  @ApiOperation({ summary: 'Check the menu password a waiter typed' })
+  async unlockMenu(@Body() dto: MenuPasswordDto) {
+    const ctx = await this.localBranchCtx();
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { menuPasswordHash: true },
+    });
+    if (!branch.menuPasswordHash) {
+      return { ok: false, reason: 'NOT_SET' as const };
+    }
+    const ok = await bcrypt.compare(dto.password, branch.menuPasswordHash);
+    return { ok, reason: ok ? null : ('WRONG' as const) };
   }
 
   @Post('orders')

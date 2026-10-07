@@ -77,6 +77,31 @@ describe('what an order comes to', () => {
     ).toEqual({ discount: '2.00', tax: '5.80', total: '73.80' });
   });
 
+  it('adds what the table cost, beside the service charge', () => {
+    // Service is 10% of the 58 of food. The 20 for the table rides on top of
+    // both, the way the courier's fee does: the guest who booked has not
+    // eaten any more because of it.
+    expect(
+      price({
+        subtotal: D(60),
+        applied: [promo('2')],
+        taxPercent: 10,
+        bookingFee: 20,
+      }),
+    ).toEqual({ discount: '2.00', tax: '5.80', total: '83.80' });
+  });
+
+  it('carries a booking and a delivery at once', () => {
+    expect(
+      price({
+        subtotal: D(60),
+        applied: [],
+        deliveryFee: 10,
+        bookingFee: 20,
+      }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '90.00' });
+  });
+
   it('prices an order nothing applies to', () => {
     expect(price({ subtotal: D(60), applied: [] })).toEqual({
       discount: '0.00',

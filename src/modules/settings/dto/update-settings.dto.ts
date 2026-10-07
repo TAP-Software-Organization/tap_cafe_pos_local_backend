@@ -11,6 +11,7 @@ import {
   Max,
   MaxLength,
   Min,
+  MinLength,
   Validate,
   ValidatorConstraint,
   type ValidatorConstraintInterface,
@@ -131,6 +132,29 @@ export class UpdateBranchSettingsDto {
   @Min(0)
   @Max(100)
   maxOrderDiscountPercent?: number;
+
+  /// Charged once per booking, on top of the food and outside the service
+  /// charge. 0 turns it off.
+  @ApiPropertyOptional({ description: 'What holding a table costs the guest', minimum: 0 })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  bookingFee?: number;
+
+  /// One password for every menu tablet in the branch. Sent in the clear over
+  /// the cafe's own network and stored only as a bcrypt hash; null clears it,
+  /// and then the tablets say there is none rather than letting anyone past.
+  @ApiPropertyOptional({
+    description: 'Password the menu tablets ask for; null clears it',
+    minLength: 4,
+    maxLength: 64,
+  })
+  @Transform(blankToNull)
+  @IsOptional()
+  @IsString()
+  @MinLength(4)
+  @MaxLength(64)
+  menuPassword?: string | null;
 
   @ApiPropertyOptional({ description: 'Where receipts print. Blank or null = no receipt printer.' })
   @Transform(blankToNull)

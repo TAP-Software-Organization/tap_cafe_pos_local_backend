@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
 import {
   PreviewLine,
   PrinterStatus,
@@ -53,6 +54,8 @@ export class SettingsService {
         name: true,
         serviceTaxPercent: true,
         maxOrderDiscountPercent: true,
+        bookingFee: true,
+        menuPasswordHash: true,
         receiptPrinterIp: true,
         receiptPrinterLanguage: true,
         receiptPrinterPort: true,
@@ -66,7 +69,15 @@ export class SettingsService {
         receiptShowQr: true,
       },
     });
-    return { ...branch, serviceTaxPercent: branch.serviceTaxPercent ?? 0 };
+    const { menuPasswordHash, ...rest } = branch;
+    return {
+      ...rest,
+      serviceTaxPercent: branch.serviceTaxPercent ?? 0,
+      bookingFee: branch.bookingFee.toFixed(2),
+      // Whether one is set, never what it is. A hash on the wire is a hash
+      // on a tablet, and one of those tablets is handed to guests.
+      menuPasswordSet: menuPasswordHash !== null,
+    };
   }
 
   /// Live condition of the receipt printer, for the console's test button.
@@ -165,6 +176,18 @@ export class SettingsService {
           : {}),
         ...(dto.maxOrderDiscountPercent !== undefined
           ? { maxOrderDiscountPercent: dto.maxOrderDiscountPercent }
+          : {}),
+        ...(dto.bookingFee !== undefined ? { bookingFee: dto.bookingFee } : {}),
+        // Stored as a hash and never read back. Null clears it, which leaves
+        // the tablets saying no password has been set rather than silently
+        // opening the gate it guards.
+        ...(dto.menuPassword !== undefined
+          ? {
+              menuPasswordHash:
+                dto.menuPassword === null
+                  ? null
+                  : await bcrypt.hash(dto.menuPassword, 10),
+            }
           : {}),
         ...(dto.receiptPrinterIp !== undefined
           ? { receiptPrinterIp: dto.receiptPrinterIp || null }
