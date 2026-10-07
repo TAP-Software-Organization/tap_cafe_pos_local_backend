@@ -586,6 +586,37 @@ export class TablesService {
     return response;
   }
 
+  /// The guest takes the call back.
+  ///
+  /// Only a call nobody has picked up yet: once a waiter has acknowledged it
+  /// they are already walking over, and a tablet quietly deleting the reason
+  /// would send them to a table that has forgotten asking. Then the honest
+  /// answer is "someone is on the way", not an error.
+  ///
+  /// A withdrawn call is deleted rather than marked: it is a request for
+  /// someone's attention, and a request taken back before anyone saw it did
+  /// not happen. Nothing reports on table calls, and the row would only ever
+  /// be noise in a count of how often guests needed help.
+  async cancelTableCall(tableId: string) {
+    const call = await this.prisma.tableCall.findFirst({
+      where: { tableId, status: { in: ['PENDING', 'ACKNOWLEDGED'] } },
+      include: { table: { include: { waiterAssignments: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!call) return { cancelled: false, reason: 'NONE' as const };
+    if (call.status === 'ACKNOWLEDGED') {
+      return { cancelled: false, reason: 'ON_THE_WAY' as const };
+    }
+
+    await this.prisma.tableCall.delete({ where: { id: call.id } });
+    const assignedWaiterIds = call.table.waiterAssignments.map((a) => a.waiterId);
+    this.realtime.notifyWaiters(assignedWaiterIds, {
+      type: 'TABLE_CALL_CANCELLED',
+      call: { id: call.id, tableId, assignedWaiterIds },
+    });
+    return { cancelled: true, reason: null };
+  }
+
   async resolveTableCall(ctx: RequestContext, id: string) {
     const existing = await this.prisma.tableCall.findUnique({
       where: { id },

@@ -1,4 +1,4 @@
-import { Controller, Param, Post } from '@nestjs/common';
+import { Controller, Delete, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { TablesService } from './tables.service';
 
@@ -14,5 +14,16 @@ export class PublicTablesController {
   @ApiOperation({ summary: 'Customer taps "Call Waiter" on the table tablet — no auth' })
   callWaiter(@Param('tableId') tableId: string) {
     return this.tablesService.createTableCall(tableId);
+  }
+
+  @Delete(':tableId/call-waiter')
+  @ApiOperation({
+    summary: 'Customer takes the call back — no auth',
+    description:
+      'Only while nobody has picked it up. Once a waiter has acknowledged the call they are ' +
+      'already walking over, and the answer is ON_THE_WAY rather than an error.',
+  })
+  cancelCall(@Param('tableId') tableId: string) {
+    return this.tablesService.cancelTableCall(tableId);
   }
 }
