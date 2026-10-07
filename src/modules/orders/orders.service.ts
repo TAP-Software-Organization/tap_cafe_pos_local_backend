@@ -9,6 +9,7 @@ import { billDiscount } from './bill-discount-share';
 import { priceOrder } from './order-pricing';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
+import { PublicQuoteDto } from './dto/public-quote.dto';
 import {
   AppliedPromotion,
   computeAppliedPromotions,
@@ -1726,6 +1727,40 @@ export class OrdersService {
     const updated = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
+  }
+
+  /// The same price a guest tablet would be charged, before it sends.
+  ///
+  /// The tablet has no login, so it cannot use the till's quote — and it
+  /// needs one more than the till does: it adds up its own basket in front
+  /// of the guest, and it cannot work out a buy-two-get-one at all, so the
+  /// figure on screen was simply wrong whenever one applied.
+  ///
+  /// The branch comes from the table, exactly as a public order's does. A
+  /// table joined into a banquet is priced as the banquet, because that is
+  /// the bill the guest's dishes land on.
+  async quotePublic(dto: PublicQuoteDto) {
+    const tapped = await this.prisma.diningTable.findUnique({
+      where: { id: dto.tableId },
+      include: { hall: true },
+    });
+    if (!tapped) throw new NotFoundException('Table not found');
+    const table = tapped.parentTableId
+      ? await this.prisma.diningTable.findUniqueOrThrow({
+          where: { id: tapped.parentTableId },
+          include: { hall: true },
+        })
+      : tapped;
+
+    return this.quote(
+      {
+        userId: '',
+        tenantId: '',
+        branchId: table.hall.branchId,
+        roleId: '',
+      },
+      { items: dto.items, orderType: 'DINE_IN', tableId: table.id },
+    );
   }
 
   /// What a basket would cost if it were sent now.

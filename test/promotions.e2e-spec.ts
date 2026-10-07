@@ -425,4 +425,68 @@ describe('a promotion on a whole category', () => {
       expect(three.body.total).toBe('20.00');
     });
   });
+
+  /// The guest tablet has no login and adds its own basket up in front of
+  /// the guest. It cannot work out a buy-two-get-one at all, so the figure
+  /// on its screen was simply wrong whenever one applied.
+  describe('a guest tablet quoting its basket', () => {
+    const quote = (body: Record<string, unknown>) =>
+      request(fixture.app.getHttpServer()).post('/public/orders/quote').send(body);
+
+    it('prices the basket without a login', async () => {
+      await categoryPromotion();
+
+      const res = await quote({
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      }).expect(201);
+
+      expect(res.body.subtotal).toBe('10.00');
+      expect(res.body.discountTotal).toBe('2.00');
+      expect(res.body.total).toBe('8.00');
+    });
+
+    it('works out the buy-two-get-one the tablet cannot', async () => {
+      await fixture.prisma.promotion.create({
+        data: {
+          branchId: world.branchId,
+          nameEn: 'Latte 2 + 1',
+          type: 'BUY_X_GET_Y',
+          isActive: true,
+          targets: {
+            create: [
+              { role: 'BUY', dishId: world.dishId, quantity: 2 },
+              { role: 'GET', dishId: world.dishId, quantity: 1, discountPercent: 100 },
+            ],
+          },
+        },
+      });
+
+      const res = await quote({
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 3 }],
+      }).expect(201);
+
+      expect(res.body.discountTotal).toBe('10.00');
+      expect(res.body.total).toBe('20.00');
+    });
+
+    it('creates nothing, and says so by the count', async () => {
+      const before = await fixture.prisma.order.count();
+
+      await quote({
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      }).expect(201);
+
+      expect(await fixture.prisma.order.count()).toBe(before);
+    });
+
+    it('refuses a table that does not exist', async () => {
+      await quote({
+        tableId: '00000000-0000-4000-8000-0000000000ff',
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      }).expect(404);
+    });
+  });
 });

@@ -16,6 +16,7 @@ import { MenuService } from '../menu/menu.service';
 import { TablesService } from '../tables/tables.service';
 import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
+import { PublicQuoteDto } from '../orders/dto/public-quote.dto';
 import { MenuPasswordDto } from './dto/menu-password.dto';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
@@ -91,6 +92,18 @@ export class PublicController {
     }
     const ok = await bcrypt.compare(dto.password, branch.menuPasswordHash);
     return { ok, reason: ok ? null : ('WRONG' as const) };
+  }
+
+  @Post('orders/quote')
+  @ApiOperation({
+    summary: "Price a guest tablet's basket without creating anything",
+    description:
+      'The tablet adds its own lines up to show the guest a figure, and cannot work out a ' +
+      'buy-x-get-y or an order-level discount at all. This answers with what the order would ' +
+      'actually come to, the promotions by name, and the ones it is close to.',
+  })
+  quoteOrder(@Body() dto: PublicQuoteDto) {
+    return this.ordersService.quotePublic(dto);
   }
 
   @Post('orders')
