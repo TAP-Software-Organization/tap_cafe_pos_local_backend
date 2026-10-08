@@ -128,16 +128,50 @@ export class SyncEngineService {
   async apply(entries: OutboxEntry[], peerNode = this.cfg.peerNode): Promise<ApplyResult> {
     let applied = 0;
     let conflicts = 0;
+    let parked = 0;
     let throughId = 0n;
     const landed: OutboxEntry[] = [];
     for (const e of entries) {
+      const res = await this.applyWithRecovery(e, peerNode);
+      if (res === 'applied') {
+        applied++;
+        landed.push(e);
+      } else if (res === 'salvaged') {
+        applied++;
+        conflicts++;
+        landed.push(e);
+      } else if (res === 'conflict') {
+        conflicts++;
+      } else if (res === 'parked') {
+        parked++;
+      }
+      // Always. An entry that could not land is parked, not retried in place:
+      // the cursor moving on is the whole point, because everything behind it
+      // is somebody's order.
+      throughId = e.id;
+      await this.unpark(e.id).catch(() => undefined);
+    }
+    this.announce(landed);
+    // Something that failed earlier may be applicable now — the row it was
+    // waiting for could be in the batch that just landed.
+    if (await this.hasParked()) await this.retryParked(peerNode).catch(() => undefined);
+    return { applied, conflicts, parked, throughId };
+  }
+
+  /// One entry, with every recovery this box knows, and parking as the floor.
+  ///
+  /// Order matters: each salvage below changes the row to make it fit a rule
+  /// this box has and the server does not, so the most specific goes first and
+  /// the least specific last. Parking is what happens when none of them fits —
+  /// it keeps the entry and gives up on this attempt, rather than giving up on
+  /// the queue.
+  private async applyWithRecovery(
+    e: OutboxEntry,
+    peerNode: string,
+  ): Promise<'applied' | 'conflict' | 'skipped' | 'salvaged' | 'parked'> {
+    {
       try {
-        const res = await this.applyOne(e, peerNode);
-        if (res === 'applied') {
-          applied++;
-          landed.push(e);
-        } else if (res === 'conflict') conflicts++;
-        throughId = e.id;
+        return await this.applyOne(e, peerNode);
       } catch (err: any) {
         // One row whose foreign key points at a parent we don't have — and may
         // never get, e.g. an order referencing an app_customer that isn't yet
@@ -153,42 +187,30 @@ export class SyncEngineService {
         const renumbered = await this.applyRenumberedOrder(e, peerNode, err).catch(
           () => false,
         );
-        if (renumbered) {
-          applied++;
-          conflicts++;
-          landed.push(e);
-          throughId = e.id;
-          continue;
-        }
+        if (renumbered) return 'salvaged';
 
         // An order the server put on a table this box already has a live
         // bill on. The box cannot hold two; it can hold the order.
         const detached = await this.applyOrderWithoutTable(e, peerNode, err).catch(
           () => false,
         );
-        if (detached) {
-          applied++;
-          conflicts++;
-          landed.push(e);
-          throughId = e.id;
-          continue;
-        }
+        if (detached) return 'salvaged';
+
+        // A parent this box has not got. Ask the peer for it, apply it, then
+        // the child — the commonest cause of all three jams, and not an error
+        // at all once the row can be fetched.
+        const adopted = await this.applyAfterFetchingParent(e, peerNode, err).catch(
+          () => false,
+        );
+        if (adopted) return 'salvaged';
 
         const salvaged = await this.applyWithNulledFk(e, peerNode, err).catch(() => false);
-        if (salvaged) {
-          applied++;
-          conflicts++;
-          landed.push(e);
-          throughId = e.id;
-          continue;
-        }
-        this.log.error(`apply failed at entry ${e.id} (${e.tableName}): ${err?.message}`);
-        this.announce(landed);
-        return { applied, conflicts, throughId, error: err?.message ?? String(err) };
+        if (salvaged) return 'salvaged';
+
+        await this.park(e, err);
+        return 'parked';
       }
     }
-    this.announce(landed);
-    return { applied, conflicts, throughId };
   }
 
   /**
