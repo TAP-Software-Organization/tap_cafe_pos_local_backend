@@ -77,8 +77,24 @@ export class AppFixture {
       this.tables = rows.map((r) => `"${r.tablename}"`);
     }
 
-    await this.prisma.$executeRawUnsafe(
-      `TRUNCATE TABLE ${this.tables.join(', ')} RESTART IDENTITY CASCADE`,
-    );
+    // Retried, because the app does not stop reading when a request returns.
+    // Sync's applied-row handlers are deliberately fire-and-forget — they fan
+    // out to websockets and read the order back — so a reset can land while
+    // one of them still holds a share lock, and TRUNCATE's exclusive lock
+    // deadlocks against it. Postgres picks a victim; waiting a moment and
+    // asking again is the whole cure, and it is self-correcting rather than
+    // a sleep tuned to one machine.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.prisma.$executeRawUnsafe(
+          `TRUNCATE TABLE ${this.tables.join(', ')} RESTART IDENTITY CASCADE`,
+        );
+        return;
+      } catch (err: any) {
+        const deadlock = /40P01|deadlock/i.test(String(err?.message ?? err));
+        if (!deadlock || attempt >= 5) throw err;
+        await new Promise((r) => setTimeout(r, 50 * attempt));
+      }
+    }
   }
 }

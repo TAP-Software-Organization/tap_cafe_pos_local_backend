@@ -147,6 +147,20 @@ export class SyncEngineService {
         // moving; the link re-heals if the parent later arrives. A NOT NULL
         // reference still blocks: that is a real ordering/integrity problem
         // worth surfacing rather than papering over.
+        // A number the server handed out that this box has already used.
+        // Renumbering costs the order its number and nothing else; jamming
+        // costs the cafe every row behind it.
+        const renumbered = await this.applyRenumberedOrder(e, peerNode, err).catch(
+          () => false,
+        );
+        if (renumbered) {
+          applied++;
+          conflicts++;
+          landed.push(e);
+          throughId = e.id;
+          continue;
+        }
+
         const salvaged = await this.applyWithNulledFk(e, peerNode, err).catch(() => false);
         if (salvaged) {
           applied++;
@@ -162,6 +176,116 @@ export class SyncEngineService {
     }
     this.announce(landed);
     return { applied, conflicts, throughId };
+  }
+
+  /**
+   * Recover from an order arriving with a number this shift has already given
+   * out (23505 on `orders_shift_order_number`).
+   *
+   * The number is the box's own idea, not the server's: the server has no
+   * per-shift counter and no such rule, so it is free to send two orders that
+   * cannot both be numbered 5 here. Before this, apply stopped on the first
+   * one and the cafe's entire feed stopped behind it — orders, payments,
+   * menu, everything — until someone cleaned the server by hand. That is what
+   * happened at Mado.
+   *
+   * So the incoming order takes the next free number in that shift instead.
+   * It loses a number it was only ever given by accident; refusing it would
+   * lose the order, and jamming loses the cafe.
+   *
+   * The new number is then written a second time as a *local* change, which
+   * is the only way it reaches the server: the first write carries the peer's
+   * origin, and the capture trigger deliberately does not re-emit what the
+   * peer just sent. Without it the two sides would disagree about the number
+   * forever, and the server would keep sending the old one.
+   */
+  private async applyRenumberedOrder(
+    e: OutboxEntry,
+    peerNode: string,
+    err: any,
+  ): Promise<boolean> {
+    if (e.tableName !== 'orders' || e.op === 'DELETE' || !e.payload) return false;
+    // Postgres names the index; Prisma's raw error often reports only the
+    // columns ("Key (shift_id, order_number)=(…) already exists"). Both forms
+    // mean the same clash, and matching one of them only would make this
+    // depend on which layer happened to report it.
+    const message: string = err?.meta?.message ?? err?.message ?? '';
+    const clash =
+      /orders_shift_order_number/.test(message) ||
+      /\(shift_id,\s*order_number\)/.test(message);
+    if (!clash) return false;
+
+    const payload = e.payload as Record<string, unknown>;
+    const shiftId = payload['shift_id'];
+    const orderId = payload['id'];
+    const was = payload['order_number'];
+    if (typeof shiftId !== 'string' || typeof orderId !== 'string') return false;
+
+    const next = await this.nextOrderNumberForShift(shiftId);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        `INSERT INTO sync_conflicts
+           (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::timestamptz, $6::timestamptz, $7)`,
+        e.tableName,
+        e.rowPk,
+        e.origin,
+        e.op,
+        JSON.stringify(e.payload),
+        e.occurredAt.toISOString(),
+        `renumbered: order_number ${String(was)} was taken in this shift, used ${next}`,
+      );
+
+      await this.write(tx, { ...e, payload: { ...payload, order_number: next } }, peerNode);
+
+      // The shift's counter has to move too, or the next order opened at the
+      // till takes the number this one just claimed and lands right back here.
+      await tx.$executeRawUnsafe(
+        `UPDATE shifts SET last_order_number = GREATEST(last_order_number, $2)
+          WHERE id = $1::uuid`,
+        shiftId,
+        next,
+      );
+
+      // Written again as ours, so the capture trigger queues it for the
+      // server. Same value, on purpose: the point is the outbox entry, not
+      // the column.
+      //
+      // The settings `write()` left behind are transaction-local and still in
+      // force here, so without clearing them this second write would look
+      // like the peer's too — and be dropped on the floor exactly like the
+      // first. Empty, not unset: the capture function reads `nullif(…, '')`
+      // and falls back to this node.
+      await tx.$executeRawUnsafe(`SELECT set_config('sync.origin', '', true)`);
+      await tx.$executeRawUnsafe(`SELECT set_config('sync.updated_at', '', true)`);
+      await tx.$executeRawUnsafe(
+        `UPDATE orders SET order_number = $2 WHERE id = $1::uuid`,
+        orderId,
+        next,
+      );
+    });
+
+    this.log.warn(
+      `apply: order ${orderId} arrived as #${String(was)}, already used in shift ${shiftId}; renumbered to #${next}`,
+    );
+    return true;
+  }
+
+  /// The first number free in a shift, respecting both what has been handed
+  /// out and the counter — they can disagree after a clash, and taking only
+  /// one of them hands out a number that is already on an order.
+  private async nextOrderNumberForShift(shiftId: string): Promise<number> {
+    const [row] = await this.prisma.$queryRawUnsafe<{ next: number }[]>(
+      // Cast once, explicitly: the payload carries ids as text and these
+      // columns are uuid, which Postgres will not compare for you.
+      `SELECT GREATEST(
+                COALESCE((SELECT MAX(order_number) FROM orders WHERE shift_id = $1::uuid), 0),
+                COALESCE((SELECT last_order_number FROM shifts WHERE id = $1::uuid), 0)
+              ) + 1 AS next`,
+      shiftId,
+    );
+    return Number(row?.next ?? 1);
   }
 
   /**
