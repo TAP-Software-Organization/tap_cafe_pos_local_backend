@@ -11,6 +11,7 @@ import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
 import type { PullResponse, WireEntry } from './sync.types';
+import { randomUUID } from 'crypto';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -52,6 +53,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // all four as its own, and serve the estate while believing it was a till.
     // Its own env is the only thing that should speak for it.
     if (this.cfg.role === 'client') this.loadPersistedConfig();
+    if (this.cfg.role === 'client') await this.settleNodeIdentity();
 
     // Known before anything talks to the remote — provisioning's snapshot too.
     this.cfg.schema = await this.engine.latestMigration();
@@ -151,7 +153,12 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     remoteUrl?: string;
     mediaUrl?: string;
   }) {
-    fs.writeFileSync(this.configPath(), JSON.stringify(c, null, 2), 'utf8');
+    // The node id names the box, not the branch: a till re-bound to another
+    // restaurant is the same till, and the server tells boxes apart by this.
+    // Carried over rather than regenerated, so re-binding does not make the
+    // server treat it as a new box and re-send everything it already has.
+    const nodeId = this.readProvisioned()?.nodeId ?? this.cfg.selfNode;
+    fs.writeFileSync(this.configPath(), JSON.stringify({ ...c, nodeId }, null, 2), 'utf8');
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
     if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
@@ -162,12 +169,49 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   /** The persisted provisioning record (branch id/name), or null if the box
    *  has never been provisioned through the app. */
-  readProvisioned(): { branchId?: string; branchName?: string } | null {
+  readProvisioned(): { branchId?: string; branchName?: string; nodeId?: string } | null {
     try {
       return JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Decide what this box is called, once, and make it stick.
+   *
+   * Every box shipped so far answers to `local`. The server serves a box every
+   * row of its branch except the ones that box wrote, so two boxes sharing one
+   * name are indistinguishable to it — which is why a second Mado box never
+   * received the first one's orders, and then jammed on a delivery whose order
+   * it had never been sent.
+   *
+   * Order matters here. This runs before the client starts, so the name is
+   * settled before a single row is captured or pushed; a box that renamed
+   * itself mid-flight would leave rows signed by a name nobody will ask for.
+   */
+  private async settleNodeIdentity(): Promise<void> {
+    const persisted = this.readProvisioned();
+    // An operator who sets SYNC_NODE means it — two boxes run from one
+    // machine for testing need to be told apart somehow.
+    const explicit = process.env.SYNC_NODE?.trim();
+    const nodeId = explicit || persisted?.nodeId || randomUUID();
+
+    if (!explicit && persisted && !persisted.nodeId) {
+      // An existing box meeting this for the first time. Write the name down
+      // before using it, or a restart would invent another one and the server
+      // would see a new box every time this one rebooted.
+      fs.writeFileSync(
+        this.configPath(),
+        JSON.stringify({ ...persisted, nodeId }, null, 2),
+        'utf8',
+      );
+      this.log.warn(`sync: this box had no name of its own; it is now ${nodeId}`);
+    }
+
+    const previous = this.cfg.selfNode;
+    this.cfg.selfNode = nodeId;
+    await this.engine.adoptNodeIdentity(nodeId, previous);
   }
 
   private configPath(): string {

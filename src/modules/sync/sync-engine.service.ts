@@ -10,6 +10,9 @@ import type { ApplyResult, OutboxEntry, SyncStatus } from './sync.types';
 
 type Tx = Prisma.TransactionClient;
 
+/// What every box was called before boxes had names of their own.
+const LEGACY_NODE = 'local';
+
 /**
  * Transport-agnostic core of the sync engine. Reads/writes the outbox and
  * applies peer changes with last-write-wins + conflict logging. Both the
@@ -38,13 +41,38 @@ export class SyncEngineService {
     const rows = await this.prisma.$queryRawUnsafe<any[]>(
       `SELECT id, table_name, row_pk, op, payload, row_version, origin, occurred_at
          FROM sync_outbox
-        WHERE origin = $1 AND synced_at IS NULL
+        WHERE origin = ANY($1) AND synced_at IS NULL
         ORDER BY id ASC
         LIMIT $2`,
-      this.selfNode,
+      this.ourNames(),
       limit,
     );
     return rows.map(this.mapRow);
+  }
+
+  /**
+   * Every name a row this box wrote might be carrying.
+   *
+   * The capture trigger reads `sync.node` out of the database, and
+   * `ALTER DATABASE` only reaches sessions opened after it — a connection the
+   * pool already held keeps stamping the old name until it is recycled.
+   * Measured, not assumed: adopting a name at runtime and immediately reading
+   * the setting back gives the old one, because the read lands on a different
+   * connection.
+   *
+   * The rename in {@link adoptNodeIdentity} tidies history at every startup.
+   * This is what makes the gap harmless in between: a row stamped `local` by a
+   * connection that had not heard the news is still this box's row, and must
+   * still be pushed. Without it that row is invisible to the push loop and the
+   * server never hears about it at all.
+   *
+   * Client only. On the server `local` is a box's name, not its own, and
+   * claiming it would push somebody else's rows as its own.
+   */
+  private ourNames(): string[] {
+    return this.cfg.role === 'client' && this.selfNode !== LEGACY_NODE
+      ? [this.selfNode, LEGACY_NODE]
+      : [this.selfNode];
   }
 
   /**
@@ -95,8 +123,8 @@ export class SyncEngineService {
 
   async pendingCount(): Promise<number> {
     const r = await this.prisma.$queryRawUnsafe<any[]>(
-      `SELECT count(*)::int AS n FROM sync_outbox WHERE origin = $1 AND synced_at IS NULL`,
-      this.selfNode,
+      `SELECT count(*)::int AS n FROM sync_outbox WHERE origin = ANY($1) AND synced_at IS NULL`,
+      this.ourNames(),
     );
     return r[0]?.n ?? 0;
   }
@@ -789,6 +817,62 @@ export class SyncEngineService {
       JSON.stringify(row),
       note,
     );
+  }
+
+  /**
+   * Take on this box's own node name, in the database as well as in memory.
+   *
+   * The name is not a label the application keeps to itself: the capture
+   * trigger reads `sync.node` out of the database to stamp every row this box
+   * authors, and `ALTER DATABASE` is where that setting lives. A box that only
+   * changed its mind in TypeScript would keep writing rows signed `local`.
+   *
+   * Every box used to be called `local`, which is why one Mado box never saw
+   * the other's orders: the server serves rows by who wrote them, and two
+   * boxes with one name are one box as far as it can tell.
+   *
+   * Rows already written under the old name are renamed too. They have to be:
+   * `unsynced()` finds this box's queue by `origin = selfNode`, so leaving
+   * them behind would hide everything the box has not yet pushed — on the box
+   * this was written on, 260 rows the server has never seen.
+   *
+   * Idempotent, and cheap when there is nothing to do.
+   */
+  async adoptNodeIdentity(nodeId: string, previous = 'local'): Promise<void> {
+    // Not parameterisable: both are identifiers/literals inside a DDL string.
+    // nodeId is ours — generated here, never user input — but quote it anyway
+    // rather than trusting that to stay true.
+    await this.prisma.$executeRawUnsafe(
+      `DO $do$ BEGIN
+         EXECUTE format('ALTER DATABASE %I SET sync.node = %L', current_database(), ${this.quote(nodeId)});
+       END $do$`,
+    );
+    // ALTER DATABASE only reaches sessions opened afterwards; this one is
+    // already open and is about to write.
+    await this.prisma.$executeRawUnsafe(`SELECT set_config('sync.node', $1, false)`, nodeId);
+
+    if (previous === nodeId) return;
+    const queued = await this.prisma.$executeRawUnsafe(
+      `UPDATE sync_outbox SET origin = $1 WHERE origin = $2`,
+      nodeId,
+      previous,
+    );
+    const known = await this.prisma.$executeRawUnsafe(
+      `UPDATE sync_row_state SET origin = $1 WHERE origin = $2`,
+      nodeId,
+      previous,
+    );
+    if (queued || known) {
+      this.log.warn(
+        `sync: this box is now ${nodeId} — renamed ${queued} queued and ${known} known rows from "${previous}"`,
+      );
+    }
+  }
+
+  /// A single-quoted SQL literal. Only for the DDL above, which cannot take a
+  /// parameter.
+  private quote(value: string): string {
+    return `'${value.replace(/'/g, "''")}'`;
   }
 
   async getStatus(): Promise<SyncStatus> {
