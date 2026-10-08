@@ -3,6 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
+import { detached } from '../../common/detached';
 
 export interface ResolvedBranch {
   branchId: string | null;
@@ -62,9 +63,14 @@ export class SyncTokensService {
 
     if (rows.length) {
       // Best-effort: a failed timestamp update must not refuse a valid token.
-      void this.prisma
-        .$executeRawUnsafe(`UPDATE sync_branch_tokens SET last_seen_at = now() WHERE id = $1::uuid`, rows[0].id)
-        .catch(() => undefined);
+      detached(
+        this.log,
+        'token last-seen',
+        this.prisma.$executeRawUnsafe(
+          `UPDATE sync_branch_tokens SET last_seen_at = now() WHERE id = $1::uuid`,
+          rows[0].id,
+        ),
+      );
       return { branchId: rows[0].branch_id, via: 'token' };
     }
 

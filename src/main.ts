@@ -2,14 +2,40 @@ import 'reflect-metadata';
 import { join } from 'path';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { IoAdapter } from '@nestjs/platform-socket.io';
 import helmet from 'helmet';
 import compression from 'compression';
 import { AppModule } from './app.module';
 
+/// Keep serving when something nobody was waiting for goes wrong.
+///
+/// Node exits the process on an unhandled rejection, which is a sound default
+/// for a job that can be restarted and the wrong one for the only till in a
+/// cafe: on 8 October a sync socket timed out into an empty room and took the
+/// whole box down with it — orders, bills, kitchen screens, guest tablets.
+///
+/// This is the net, not the fix. The fix is `detached()`, which handles the
+/// rejection where the work is started; this exists so the next one written
+/// without it costs a loud log line instead of the service.
+function keepServing() {
+  const log = new Logger('Process');
+  process.on('unhandledRejection', (reason) => {
+    log.error(
+      `unhandled rejection — kept serving: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`,
+    );
+  });
+  // An exception nobody caught leaves the process in an unknown state, so this
+  // is the weaker claim: say so as loudly as possible and stay up, because a
+  // till that answers badly still beats a till that answers not at all.
+  process.on('uncaughtException', (err) => {
+    log.error(`uncaught exception — kept serving: ${err?.stack ?? err?.message ?? err}`);
+  });
+}
+
 async function bootstrap() {
+  keepServing();
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
   // The receipt logo is posted as a base64 PNG in a JSON body; express's 100KB

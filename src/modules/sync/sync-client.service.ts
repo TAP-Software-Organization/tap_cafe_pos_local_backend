@@ -11,6 +11,7 @@ import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
 import type { PullResponse, WireEntry } from './sync.types';
+import { detached } from '../../common/detached';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -107,9 +108,11 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.transport.onChanges((res) => this.enqueueApply(res));
     this.transport.onReconnect(() => {
       this.kick();
-      void this.catchUp();
-      void this.images.reconcile(); // repair any downloads missed while offline
-      void this.images.reconcileUpstream(); // and any uploads missed while offline
+      detached(this.log, 'reconnect catch-up', this.catchUp());
+      // repair any downloads missed while offline
+      detached(this.log, 'reconnect image reconcile', this.images.reconcile());
+      // and any uploads missed while offline
+      detached(this.log, 'reconnect image upload reconcile', this.images.reconcileUpstream());
     });
 
     await this.transport.start();
@@ -117,13 +120,13 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode}, branch=${this.cfg.branchId})`,
     );
 
-    void this.pushLoop();
-    void this.pullLoop();
+    detached(this.log, 'push loop', this.pushLoop());
+    detached(this.log, 'pull loop', this.pullLoop());
 
     // Catch up any image files this branch is missing, so photos render offline,
     // and push up any locally-authored photo the remote is still missing.
-    void this.images.reconcile();
-    void this.images.reconcileUpstream();
+    detached(this.log, 'image reconcile', this.images.reconcile());
+    detached(this.log, 'image upload reconcile', this.images.reconcileUpstream());
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
@@ -230,7 +233,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const acked = ackedEntries.map((e) => e.id);
     await this.engine.markSynced(acked);
     // Upload the files for any image rows we just pushed (fire-and-forget).
-    void this.images.uploadForEntries(ackedEntries);
+    detached(this.log, 'image upload for pushed rows', this.images.uploadForEntries(ackedEntries));
     await this.engine.patchState({
       lastPushedId: acked.length ? acked[acked.length - 1] : undefined,
       lastPushAt: new Date(),
@@ -289,7 +292,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const entries = res.entries.map(fromWire);
     const applied = await this.engine.apply(entries);
     // Pull down any image files these rows reference (fire-and-forget).
-    void this.images.onEntries(entries);
+    detached(this.log, 'image fetch for applied rows', this.images.onEntries(entries));
     // On a partial failure, only advance as far as actually landed, so the
     // rest is re-delivered rather than skipped. But never *rewind*: a batch
     // that fails on its very first entry reports throughId 0 (nothing landed),

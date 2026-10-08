@@ -3,6 +3,7 @@ import { io, type Socket } from 'socket.io-client';
 import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import { detached } from '../../common/detached';
 
 /**
  * One socket carrying both directions.
@@ -53,11 +54,18 @@ export class SocketSyncTransport implements SyncTransport {
       if (this.everConnected) this.reconnectHandler?.();
       this.everConnected = true;
     });
-    socket.on('disconnect', (why) => this.log.warn(`sync socket disconnected (${why})`));
+    socket.on('disconnect', (why) => {
+      this.log.warn(`sync socket disconnected (${why})`);
+      // Nothing is going to answer these now. Settle them here, where the
+      // reason is known, instead of leaving timers to fire into an empty room
+      // thirty seconds later — by then the caller has moved on and the
+      // rejection has nobody to belong to.
+      this.failPending(`sync socket disconnected (${why})`);
+    });
     socket.on('connect_error', (e) => this.log.warn(`sync socket: ${e.message}`));
 
     socket.on('sync:changes', (res: PullResponse) => {
-      void this.changeHandler?.(res);
+      detached(this.log, 'peer push handler', this.changeHandler?.(res));
     });
 
     // Resolve on the first connection, but never reject: the transport retries
@@ -70,9 +78,20 @@ export class SocketSyncTransport implements SyncTransport {
   }
 
   stop(): void {
+    this.failPending('sync socket stopped');
     this.socket?.removeAllListeners();
     this.socket?.close();
     this.socket = undefined;
+  }
+
+  /// Settle every request still waiting for an ack, now, with a reason.
+  private failPending(why: string): void {
+    const waiting = [...this.pending];
+    this.pending.clear();
+    for (const p of waiting) {
+      clearTimeout(p.timer);
+      p.reject(new Error(why));
+    }
   }
 
   connected(): boolean {
@@ -106,12 +125,27 @@ export class SocketSyncTransport implements SyncTransport {
     const socket = this.socket;
     if (!socket?.connected) return Promise.reject(new Error('sync socket not connected'));
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${event} timed out`)), 30000);
+      const entry = {
+        timer: setTimeout(() => {
+          this.pending.delete(entry);
+          reject(new Error(`${event} timed out`));
+        }, 30000),
+        reject,
+      };
+      this.pending.add(entry);
       socket.emit(event, payload, (res: any) => {
-        clearTimeout(timer);
+        this.pending.delete(entry);
+        clearTimeout(entry.timer);
         if (res && res.error) reject(new Error(res.error));
         else resolve(res as T);
       });
     });
   }
+
+  /// Requests that have been emitted and not yet answered, so a disconnect can
+  /// settle them instead of leaving their timers running.
+  private readonly pending = new Set<{
+    timer: ReturnType<typeof setTimeout>;
+    reject: (err: Error) => void;
+  }>();
 }

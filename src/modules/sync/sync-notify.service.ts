@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { Client } from 'pg';
+import { detached } from '../../common/detached';
 
 /**
  * Listens for the `sync_outbox` notification the capture trigger already fires,
@@ -57,9 +58,9 @@ export class SyncNotifyService implements OnModuleDestroy {
       // reconnect rather than waiting for a query to notice.
       client.on('error', (e) => {
         this.log.warn(`listen connection: ${e.message}`);
-        void this.reconnect(url);
+        detached(this.log, 'notify reconnect', this.reconnect(url));
       });
-      client.on('end', () => void this.reconnect(url));
+      client.on('end', () => detached(this.log, 'notify reconnect', this.reconnect(url)));
 
       await client.connect();
       await client.query('LISTEN sync_outbox');
@@ -69,7 +70,7 @@ export class SyncNotifyService implements OnModuleDestroy {
       return true;
     } catch (e: any) {
       this.log.warn(`could not listen: ${e?.message ?? e}`);
-      void this.reconnect(url);
+      detached(this.log, 'notify reconnect', this.reconnect(url));
       return false;
     }
   }
@@ -79,7 +80,7 @@ export class SyncNotifyService implements OnModuleDestroy {
     this.client = undefined;
     const wait = this.retryMs;
     this.retryMs = Math.min(30000, this.retryMs * 2);
-    setTimeout(() => void this.connect(url), wait);
+    setTimeout(() => detached(this.log, 'notify connect', this.connect(url)), wait);
   }
 
   /** Called with the node label that authored the write. */
