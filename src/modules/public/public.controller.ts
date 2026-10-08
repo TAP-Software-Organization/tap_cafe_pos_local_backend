@@ -4,8 +4,10 @@ import {
   Get,
   Param,
   Post,
+  Query,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -15,6 +17,8 @@ import { MenuService } from '../menu/menu.service';
 import { TablesService } from '../tables/tables.service';
 import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
+import { PublicQuoteDto } from '../orders/dto/public-quote.dto';
+import { MenuPasswordDto } from './dto/menu-password.dto';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
 /// table tablet talks to. A local install serves exactly one branch, so
@@ -65,6 +69,57 @@ export class PublicController {
   @ApiOperation({ summary: 'Halls + tables in one call' })
   async getFloorPlan() {
     return this.tablesService.getFloorPlan(await this.localBranchCtx());
+  }
+
+  /// The gate in front of the controls a guest must not reach — changing the
+  /// tablet's table, above all. One password for every menu in the branch,
+  /// set in the console.
+  ///
+  /// Checked here rather than on the tablet because the only way a tablet
+  /// could check it is to hold it, and that tablet is handed to guests.
+  /// Answers yes or no and nothing else: no hash, no hint, no difference in
+  /// shape between a wrong password and an unset one — except the plain fact
+  /// that none is set, which a waiter standing there does need to be told.
+  @Post('menu/unlock')
+  @ApiOperation({ summary: 'Check the menu password a waiter typed' })
+  async unlockMenu(@Body() dto: MenuPasswordDto) {
+    const ctx = await this.localBranchCtx();
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { menuPasswordHash: true },
+    });
+    if (!branch.menuPasswordHash) {
+      return { ok: false, reason: 'NOT_SET' as const };
+    }
+    const ok = await bcrypt.compare(dto.password, branch.menuPasswordHash);
+    return { ok, reason: ok ? null : ('WRONG' as const) };
+  }
+
+  @Get('tables/:tableId/order')
+  @ApiOperation({
+    summary: "What the guests at this table have ordered — no auth",
+    description:
+      'The dishes with their quantities and what the kitchen has done with each, the money, and ' +
+      'the order number. Deliberately narrow: no staff names and no internal ids, because a ' +
+      'tablet sitting on a table can be picked up by anyone in the room.',
+  })
+  tableOrder(
+    @Param('tableId') tableId: string,
+    @Query('lang') lang?: string,
+  ) {
+    return this.ordersService.getPublicOrderForTable(tableId, lang ?? 'en');
+  }
+
+  @Post('orders/quote')
+  @ApiOperation({
+    summary: "Price a guest tablet's basket without creating anything",
+    description:
+      'The tablet adds its own lines up to show the guest a figure, and cannot work out a ' +
+      'buy-x-get-y or an order-level discount at all. This answers with what the order would ' +
+      'actually come to, the promotions by name, and the ones it is close to.',
+  })
+  quoteOrder(@Body() dto: PublicQuoteDto) {
+    return this.ordersService.quotePublic(dto);
   }
 
   @Post('orders')

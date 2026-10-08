@@ -196,6 +196,15 @@ model Branch {
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
   /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
   maxOrderDiscountPercent Int      @default(100) @map("max_order_discount_percent")
+
+  /// What holding a table costs the guest. Charged once per booking, on top
+  /// of the food and never discounted. 0 turns it off.
+  bookingFee              Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
+
+  /// One password for every menu tablet in this branch, bcrypt. Null means
+  /// none has been set, and the tablets say so rather than letting anyone
+  /// past the gate it guards.
+  menuPasswordHash        String?  @map("menu_password_hash") @db.VarChar(255)
   currency                String   @default("TMT") @db.VarChar(5)
   timezone                String   @default("Asia/Ashgabat") @db.VarChar(50)
   /// Where receipts print. Kitchen tickets go to a station's own printer;
@@ -833,6 +842,15 @@ model Order {
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
   deliveryFee     Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  /// What this order was charged for holding the table, snapshotted the way
+  /// the delivery fee is: the branch's price can change tomorrow and a bill
+  /// printed today must not change with it.
+  bookingFee      Decimal       @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  /// The booking it was charged for, so a second trip to the same table
+  /// inside one booking is not charged twice. No foreign key on purpose —
+  /// sync applies rows with triggers off and in no guaranteed order, and a
+  /// booking that has not landed yet must not refuse the order naming it.
+  reservationId   String?       @map("reservation_id") @db.Uuid
   /// Where the courier is actually going, when the guest dropped a pin rather
   /// than only typing an address.
   deliveryLat     Float?        @map("delivery_lat")

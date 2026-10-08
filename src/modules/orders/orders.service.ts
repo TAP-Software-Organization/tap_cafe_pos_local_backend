@@ -5,10 +5,18 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
+import { billDiscount } from './bill-discount-share';
+import { priceOrder } from './order-pricing';
+import { QuoteOrderDto } from './dto/quote-order.dto';
+import { SetBookingFeeDto } from './dto/booking-fee.dto';
+import { PublicQuoteDto } from './dto/public-quote.dto';
 import {
+  AppliedPromotion,
   computeAppliedPromotions,
   EnginePromotion,
   PromoLine,
+  UnmetPromotion,
+  unmetPromotions,
 } from '../promotions/promotion-engine';
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
@@ -181,6 +189,28 @@ const nameSnapshots = (source: {
   nameRuSnapshot: source.nameRu ?? null,
   nameTmSnapshot: source.nameTm ?? null,
 });
+
+/// Stands in for "no order of its own" when a basket is priced before it is
+/// sent. Never stored; it only has to match nothing.
+const NO_ORDER = '00000000-0000-0000-0000-000000000000';
+
+/// The part of Prisma a promotion evaluation touches, named so the same code
+/// can run inside the transaction that prices an order and outside it when a
+/// bill is printed.
+type PromotionReader = Pick<
+  Prisma.TransactionClient,
+  'dishCategory' | 'comboCategory' | 'promotion' | 'orderPromotion'
+>;
+
+/// An order line as the engine needs it priced.
+type BillableLine = {
+  id: string;
+  itemType: 'DISH' | 'COMBO';
+  dishId: string | null;
+  comboId: string | null;
+  unitPrice: Prisma.Decimal;
+  quantity: number;
+};
 
 @Injectable()
 export class OrdersService {
@@ -480,6 +510,11 @@ export class OrdersService {
       );
     }
 
+    const booking =
+      dto.orderType === 'DINE_IN'
+        ? await this.bookingCharge(ctx.branchId, dto.tableId)
+        : null;
+
     try {
       const created = await this.prisma.$transaction(async (tx) => {
         const orderNumber = await this.nextOrderNumber(tx, shift!.id);
@@ -499,6 +534,11 @@ export class OrdersService {
             deliveryAddress:
               dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
             deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+            // What the table cost, if it was held for this guest. Snapshotted
+            // here and not read from the branch again: the price can change
+            // tomorrow and this bill must not change with it.
+            bookingFee: booking?.bookingFee ?? 0,
+            reservationId: booking?.reservationId ?? null,
             note: dto.note,
             createdBy: ctx.userId,
             servedBy: ctx.userId,
@@ -1139,6 +1179,10 @@ export class OrdersService {
   private selectBillLines(
     order: Awaited<ReturnType<OrdersService['findOwned']>>,
     lines: BillLineDto[] | undefined,
+    /// The promotions on this order and the lines each took its money off.
+    /// A bill for part of an order carries the discounts of the dishes on it,
+    /// not a slice of the order's discount by weight of money.
+    applied: AppliedPromotion[],
   ) {
     const billable = order.items.filter(isBillable);
     const byId = new Map(billable.map((i) => [i.id, i]));
@@ -1174,11 +1218,20 @@ export class OrdersService {
     );
 
     const orderSubtotal = money(order.subtotal);
-    const share = orderSubtotal.gt(0) ? subtotal.div(orderSubtotal) : ZERO;
     const whole = subtotal.equals(orderSubtotal);
     const discountTotal = whole
       ? money(order.discountTotal)
-      : round2(money(order.discountTotal).mul(share));
+      : billDiscount({
+          chosen: chosen.map((c) => ({
+            itemId: c.item.id,
+            quantity: c.quantity,
+            lineQuantity: c.item.quantity,
+          })),
+          applied,
+          billSubtotal: subtotal,
+          orderSubtotal,
+          orderDiscountTotal: money(order.discountTotal),
+        });
 
     const taxPercent = order.taxPercent ?? 0;
     const serviceCharge = round2(
@@ -1186,6 +1239,10 @@ export class OrdersService {
     );
     const deliveryFee =
       whole && order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
+    // Charged once, on the bill that settles the order. Splitting it between
+    // guests would be arithmetic nobody asked for — the table was booked by
+    // one of them.
+    const bookingFee = whole ? money(order.bookingFee) : ZERO;
 
     return {
       lines: chosen,
@@ -1193,7 +1250,14 @@ export class OrdersService {
       discountTotal,
       serviceCharge,
       deliveryFee,
-      total: round2(subtotal.sub(discountTotal).add(serviceCharge).add(deliveryFee)),
+      bookingFee,
+      total: round2(
+        subtotal
+          .sub(discountTotal)
+          .add(serviceCharge)
+          .add(deliveryFee)
+          .add(bookingFee),
+      ),
       isWholeOrder: whole,
     };
   }
@@ -1211,7 +1275,14 @@ export class OrdersService {
       httpFail(400, 'There is nothing to bill for');
     }
 
-    const selection = this.selectBillLines(order, dto.lines);
+    const billableNow = order.items.filter(isBillable);
+    const { applied } = await this.evaluatePromotions(this.prisma, {
+      orderId: order.id,
+      branchId: order.branchId,
+      billable: billableNow,
+      subtotal: money(order.subtotal),
+    });
+    const selection = this.selectBillLines(order, dto.lines, applied);
 
     // The two names the bill carries. One query for both: at a counter the
     // waiter and the cashier are often the same person, and the set collapses.
@@ -1288,6 +1359,7 @@ export class OrdersService {
       })),
       deliveryAddress: order.deliveryAddress,
       deliveryFee: selection.deliveryFee.toFixed(2),
+      bookingFee: selection.bookingFee.toFixed(2),
       subtotal: selection.subtotal.toFixed(2),
       discountTotal: selection.discountTotal.toFixed(2),
       promotions: promotions.map((p) => ({
@@ -1598,15 +1670,284 @@ export class OrdersService {
     return this.prisma.orderItem.count({ where: { orderId } });
   }
 
-  private async addDishItem(
+  /// What to charge this order for the table, and which booking for.
+  ///
+  /// Once per booking: a party that settles up and orders again under the
+  /// same booking is not charged twice, and neither is the second round that
+  /// opens its own order after the first was closed.
+  private async bookingCharge(
     branchId: string,
+    tableId: string | null | undefined,
+  ): Promise<{ reservationId: string; bookingFee: Prisma.Decimal } | null> {
+    if (!tableId) return null;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { bookingFee: true },
+    });
+    const fee = money(branch?.bookingFee ?? 0);
+    if (fee.lte(0)) return null;
+
+    const booking = await this.tables.bookingCovering(tableId);
+    if (!booking) return null;
+
+    const alreadyCharged = await this.prisma.order.findFirst({
+      where: {
+        reservationId: booking.id,
+        orderStatus: { not: 'CANCELLED' },
+      },
+      select: { id: true },
+    });
+    if (alreadyCharged) return null;
+
+    return { reservationId: booking.id, bookingFee: fee };
+  }
+
+  /// Change what this order is charged for its table, or take the charge off.
+  ///
+  /// The fee lands automatically on an order opened at a booked table, which
+  /// is right nearly always and wrong sometimes: the booking was the cafe's
+  /// own, the guest was moved, the manager waived it. Someone has to be able
+  /// to say so without cancelling the order.
+  async setBookingFee(
+    ctx: RequestContext,
     orderId: string,
-    dto: AddItemDto,
-    quantity: number,
-    acceptedAt: Date | null,
-    roundNumber = 1,
-    sortOrder = 0,
+    dto: SetBookingFeeDto,
   ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    if (['CLOSED', 'CANCELLED'].includes(order.orderStatus)) {
+      httpFail(400, 'This order is already closed');
+    }
+
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: { bookingFee: dto.bookingFee },
+    });
+    await this.recomputeTotals(order.id);
+
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// What the guests at this table have ordered so far, for the tablet in
+  /// front of them.
+  ///
+  /// No login, so it is deliberately a narrow view: the dishes with their
+  /// quantities and what the kitchen has done with each, the money, and the
+  /// order number. Not who took it, not who is cooking it, not the internal
+  /// ids of anything a guest could then ask about. A tablet sitting on a
+  /// table can be picked up by anyone in the room.
+  ///
+  /// A table joined into a banquet answers with the banquet's order: that is
+  /// the bill the people sitting there are running.
+  async getPublicOrderForTable(tableId: string, lang: string) {
+    const tapped = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+    });
+    if (!tapped) throw new NotFoundException('Table not found');
+
+    const order = await this.findActiveOrderForTable(
+      tapped.parentTableId ?? tapped.id,
+    );
+    if (!order) return { order: null };
+
+    const named = (row: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }) =>
+      (lang === 'ru' ? row.nameRuSnapshot : lang === 'tm' ? row.nameTmSnapshot : null) ??
+      row.nameSnapshot;
+
+    return {
+      order: {
+        orderNumber: order.orderNumber,
+        publicNumber: order.publicNumber,
+        status: order.orderStatus,
+        // The guest asked for the bill and is waiting for it; the tablet can
+        // stop offering to add more.
+        billRequested: order.billRequestedAt !== null,
+        createdAt: order.createdAt,
+        items: order.items
+          .filter((i) => i.cancelledAt === null)
+          .map((i) => ({
+            name: named(i),
+            quantity: i.quantity,
+            unitPrice: i.unitPrice.toFixed(2),
+            totalPrice: i.totalPrice.toFixed(2),
+            // What the kitchen has done with it, which is the question a
+            // guest actually has while waiting.
+            // The same derivation every other order response carries.
+            status: orderItemStatus(i),
+            extras: i.extras.map((e) => named(e)),
+          })),
+        subtotal: order.subtotal.toFixed(2),
+        discountTotal: order.discountTotal.toFixed(2),
+        promotions: order.orderPromotions.map((p) => ({
+          name: p.nameSnapshot,
+          amount: p.discountAmount.toFixed(2),
+        })),
+        serviceCharge: order.taxTotal.toFixed(2),
+        bookingFee: order.bookingFee.toFixed(2),
+        deliveryFee: order.deliveryFee.toFixed(2),
+        total: order.total.toFixed(2),
+        currency: 'TMT',
+      },
+    };
+  }
+
+  /// The same price a guest tablet would be charged, before it sends.
+  ///
+  /// The tablet has no login, so it cannot use the till's quote — and it
+  /// needs one more than the till does: it adds up its own basket in front
+  /// of the guest, and it cannot work out a buy-two-get-one at all, so the
+  /// figure on screen was simply wrong whenever one applied.
+  ///
+  /// The branch comes from the table, exactly as a public order's does. A
+  /// table joined into a banquet is priced as the banquet, because that is
+  /// the bill the guest's dishes land on.
+  async quotePublic(dto: PublicQuoteDto) {
+    const tapped = await this.prisma.diningTable.findUnique({
+      where: { id: dto.tableId },
+      include: { hall: true },
+    });
+    if (!tapped) throw new NotFoundException('Table not found');
+    const table = tapped.parentTableId
+      ? await this.prisma.diningTable.findUniqueOrThrow({
+          where: { id: tapped.parentTableId },
+          include: { hall: true },
+        })
+      : tapped;
+
+    return this.quote(
+      {
+        userId: '',
+        tenantId: '',
+        branchId: table.hall.branchId,
+        roleId: '',
+      },
+      { items: dto.items, orderType: 'DINE_IN', tableId: table.id },
+    );
+  }
+
+  /// What a basket would cost if it were sent now.
+  ///
+  /// The till used to answer this itself by adding its lines up, which meant
+  /// it could not know about a promotion at all: the basket read 28 for a
+  /// drink the menu card had just shown at 22.40, and the discount only
+  /// appeared once the order came back from the server. Everything here is
+  /// the same code that prices a real order — the same line pricing, the same
+  /// engine, the same arithmetic — so the figure the cashier reads out is the
+  /// figure the guest is charged.
+  ///
+  /// Writes nothing. An order that does not exist cannot hold a promotion's
+  /// global use, so a promotion down to its last use quotes as applying; the
+  /// order is what claims it, and whoever sends first gets it.
+  async quote(ctx: RequestContext, dto: QuoteOrderDto) {
+    // Priced lines only. The categories each one belongs to are looked up by
+    // the evaluation below, which is the same lookup a real order gets.
+    const lines: BillableLine[] = [];
+    for (const [index, item] of dto.items.entries()) {
+      const quantity = item.quantity ?? 1;
+      if (item.itemType === 'DISH') {
+        const { dish, unitPrice } = await this.priceDishLine(ctx.branchId, item);
+        lines.push({
+          // The basket has no order items to name, so a line is identified by
+          // where it sits. Nothing outside this call sees these.
+          id: `line-${index}`,
+          itemType: 'DISH',
+          dishId: dish.id,
+          comboId: null,
+          unitPrice,
+          quantity,
+        });
+      } else {
+        if (!item.comboId) httpFail(400, 'comboId is required for a COMBO item');
+        const { unitPrice } = await this.buildComboSlots(
+          ctx.branchId,
+          item.comboId!,
+          item.comboSlotSelections ?? [],
+        );
+        lines.push({
+          id: `line-${index}`,
+          itemType: 'COMBO',
+          dishId: null,
+          comboId: item.comboId!,
+          unitPrice,
+          quantity,
+        });
+      }
+    }
+
+    const subtotal = round2(sumMoney(lines.map((l) => round2(l.unitPrice.mul(l.quantity)))));
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { maxOrderDiscountPercent: true, serviceTaxPercent: true },
+    });
+
+    const { applied, nearly } = await this.evaluatePromotions(this.prisma, {
+      // No order of its own yet, so every recorded use counts against the
+      // max-uses gate — which is the honest reading before one exists.
+      orderId: NO_ORDER,
+      branchId: ctx.branchId,
+      billable: lines,
+      subtotal,
+      includeNearly: true,
+    });
+
+    const booking =
+      dto.orderType === 'DINE_IN'
+        ? await this.bookingCharge(ctx.branchId, dto.tableId)
+        : null;
+
+    const taxPercent = branch.serviceTaxPercent ?? 0;
+    const pricing = priceOrder({
+      subtotal,
+      applied,
+      maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
+      taxPercent,
+      deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+      bookingFee: booking?.bookingFee ?? 0,
+    });
+
+    return {
+      subtotal: pricing.subtotal.toFixed(2),
+      discountTotal: pricing.discountTotal.toFixed(2),
+      // Named, so the till can say what the money came off for instead of
+      // printing an anonymous "Скидка" the cashier cannot explain.
+      promotions: applied.map((a) => ({
+        promotionId: a.promotionId,
+        nameSnapshot: a.nameSnapshot,
+        discountAmount: a.discountAmount.toFixed(2),
+        // Held at its limit: the line prices no longer add up to this
+        // figure, so a screen showing both must stop striking them through.
+        capped: a.capped,
+      })),
+      serviceCharge: pricing.taxTotal.toFixed(2),
+      serviceChargePercent: taxPercent,
+      deliveryFee: pricing.deliveryFee.toFixed(2),
+      bookingFee: pricing.bookingFee.toFixed(2),
+      total: pricing.total.toFixed(2),
+      // What this basket is close to. A guest 36 short of "25 off from 200"
+      // has no way of knowing unless something says so.
+      nearly: nearly.map((n) => ({
+        promotionId: n.promotionId,
+        nameSnapshot: n.nameSnapshot,
+        typeSnapshot: n.typeSnapshot,
+        shortfallAmount: n.shortfallAmount?.toFixed(2) ?? null,
+        minOrderAmount: n.minOrderAmount?.toFixed(2) ?? null,
+        shortfallUnits: n.shortfallUnits,
+        rewardUnits: n.rewardUnits,
+        // What to add, when the offer names one dish rather than a category.
+        addDishId: n.addDishId,
+      })),
+      currency: 'TMT',
+    };
+  }
+
+  /// What one dish line costs, and the dish and extras behind it.
+  ///
+  /// Separate from writing the line so a basket can be priced without being
+  /// sent: `POST /orders/quote` runs exactly this, and a till showing one
+  /// price while the order is written at another is the thing worth going to
+  /// some trouble to prevent.
+  private async priceDishLine(branchId: string, dto: AddItemDto) {
     if (!dto.dishId) httpFail(400, 'dishId is required for a DISH item');
     const dish = await this.prisma.dish.findUnique({ where: { id: dto.dishId } });
     if (!dish || dish.branchId !== branchId || dish.deletedAt) {
@@ -1617,7 +1958,23 @@ export class OrdersService {
 
     const extras = await this.resolveDishExtras(dish!.id, dto.extraIds ?? []);
     const extrasTotal = sumMoney(extras.map((e) => e.priceDelta));
-    const unitPrice = round2(money(dish!.price).add(extrasTotal));
+    return {
+      dish: dish!,
+      extras,
+      unitPrice: round2(money(dish!.price).add(extrasTotal)),
+    };
+  }
+
+  private async addDishItem(
+    branchId: string,
+    orderId: string,
+    dto: AddItemDto,
+    quantity: number,
+    acceptedAt: Date | null,
+    roundNumber = 1,
+    sortOrder = 0,
+  ) {
+    const { dish, extras, unitPrice } = await this.priceDishLine(branchId, dto);
 
     await this.prisma.orderItem.create({
       data: {
@@ -1626,11 +1983,11 @@ export class OrdersService {
         sortOrder,
         lockedAt: acceptedAt,
         itemType: 'DISH',
-        dishId: dish!.id,
-        kitchenStationId: dish!.kitchenStationId,
-        ...nameSnapshots(dish!),
-        priceSnapshot: dish!.price,
-        imageIdSnapshot: dish!.imageId,
+        dishId: dish.id,
+        kitchenStationId: dish.kitchenStationId,
+        ...nameSnapshots(dish),
+        priceSnapshot: dish.price,
+        imageIdSnapshot: dish.imageId,
         quantity,
         unitPrice,
         totalPrice: round2(unitPrice.mul(quantity)),
@@ -1822,6 +2179,124 @@ export class OrdersService {
   /// (rewritten into the order_promotions ledger each time), tax, and total.
   /// The whole pass runs in one Serializable transaction so the global
   /// max_uses gate can't be raced past by two orders claiming the last use.
+  /// Which promotions this order earns, and off which line each one's money
+  /// came off.
+  ///
+  /// Shared by the recompute that prices an order and by the bill that splits
+  /// it: a part-bill has to know not only how much came off but what it came
+  /// off, and the only way for those two to agree is to ask the same engine
+  /// the same question.
+  private async evaluatePromotions(
+    client: PromotionReader,
+    args: {
+      orderId: string;
+      branchId: string;
+      billable: BillableLine[];
+      subtotal: Prisma.Decimal;
+      /// Also report the promotions this basket is close to. Only the quote
+      /// asks for it: an order that exists has been priced, and telling a
+      /// cashier what a closed bill nearly earned helps nobody.
+      includeNearly?: boolean;
+    },
+  ): Promise<{ applied: AppliedPromotion[]; nearly: UnmetPromotion[] }> {
+    const { orderId, branchId, billable, subtotal } = args;
+    if (billable.length === 0) return { applied: [], nearly: [] };
+
+    // Category membership for each line — promotions target dishes,
+    // combos, or the categories they belong to.
+    const dishIds = billable.filter((i) => i.dishId).map((i) => i.dishId!);
+    const comboIds = billable.filter((i) => i.comboId).map((i) => i.comboId!);
+    const [dishCats, comboCats] = await Promise.all([
+      dishIds.length
+        ? client.dishCategory.findMany({ where: { dishId: { in: dishIds } } })
+        : Promise.resolve([]),
+      comboIds.length
+        ? client.comboCategory.findMany({ where: { comboId: { in: comboIds } } })
+        : Promise.resolve([]),
+    ]);
+    const dishCatMap = new Map<string, Set<string>>();
+    for (const dc of dishCats) {
+      (dishCatMap.get(dc.dishId) ?? dishCatMap.set(dc.dishId, new Set()).get(dc.dishId)!).add(
+        dc.categoryId,
+      );
+    }
+    const comboCatMap = new Map<string, Set<string>>();
+    for (const cc of comboCats) {
+      (
+        comboCatMap.get(cc.comboId) ?? comboCatMap.set(cc.comboId, new Set()).get(cc.comboId)!
+      ).add(cc.categoryId);
+    }
+
+    const lines: PromoLine[] = billable.map((i) => ({
+      itemId: i.id,
+      itemType: i.itemType,
+      dishId: i.dishId,
+      comboId: i.comboId,
+      categoryIds:
+        (i.itemType === 'DISH'
+          ? dishCatMap.get(i.dishId ?? '')
+          : comboCatMap.get(i.comboId ?? '')) ?? new Set<string>(),
+      unitPrice: i.unitPrice,
+      quantity: i.quantity,
+    }));
+
+    const promotions = await client.promotion.findMany({
+      where: { branchId, isActive: true },
+      include: { targets: true },
+    });
+    const enginePromotions: EnginePromotion[] = promotions.map((p) => ({
+      id: p.id,
+      nameEn: p.nameEn,
+      type: p.type,
+      scope: p.scope,
+      percent: p.percent,
+      amount: p.amount,
+      maxDiscountAmount: p.maxDiscountAmount,
+      maxRewardSets: p.maxRewardSets,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      daysOfWeek: p.daysOfWeek,
+      timeFromMinutes: p.timeFromMinutes,
+      timeToMinutes: p.timeToMinutes,
+      minOrderAmount: p.minOrderAmount,
+      maxUses: p.maxUses,
+      priority: p.priority,
+      isExclusive: p.isExclusive,
+      targets: p.targets.map((t) => ({
+        role: t.role,
+        dishId: t.dishId,
+        categoryId: t.categoryId,
+        comboId: t.comboId,
+        quantity: t.quantity,
+        discountPercent: t.discountPercent,
+      })),
+    }));
+
+    // Uses already recorded on OTHER orders — the global max_uses gate.
+    const usageRows = await client.orderPromotion.groupBy({
+      by: ['promotionId'],
+      where: { orderId: { not: orderId }, promotionId: { not: null } },
+      _count: { _all: true },
+    });
+    const usageByPromotion = new Map<string, number>();
+    for (const u of usageRows) {
+      if (u.promotionId) usageByPromotion.set(u.promotionId, u._count._all);
+    }
+
+    const input = {
+      now: new Date(),
+      subtotal,
+      lines,
+      promotions: enginePromotions,
+      usageByPromotion,
+    };
+
+    return {
+      applied: computeAppliedPromotions(input),
+      nearly: args.includeNearly ? unmetPromotions(input) : [],
+    };
+  }
+
   private async recomputeTotals(orderId: string) {
     await this.prisma.$transaction(
       async (tx) => {
@@ -1838,93 +2313,11 @@ export class OrdersService {
         const billable = order.items.filter(isBillable);
         const subtotal = round2(sumMoney(billable.map((i) => i.totalPrice)));
 
-        // Category membership for each line — promotions target dishes,
-        // combos, or the categories they belong to.
-        const dishIds = billable.filter((i) => i.dishId).map((i) => i.dishId!);
-        const comboIds = billable.filter((i) => i.comboId).map((i) => i.comboId!);
-        const [dishCats, comboCats] = await Promise.all([
-          dishIds.length
-            ? tx.dishCategory.findMany({ where: { dishId: { in: dishIds } } })
-            : Promise.resolve([]),
-          comboIds.length
-            ? tx.comboCategory.findMany({ where: { comboId: { in: comboIds } } })
-            : Promise.resolve([]),
-        ]);
-        const dishCatMap = new Map<string, Set<string>>();
-        for (const dc of dishCats) {
-          (dishCatMap.get(dc.dishId) ?? dishCatMap.set(dc.dishId, new Set()).get(dc.dishId)!).add(
-            dc.categoryId,
-          );
-        }
-        const comboCatMap = new Map<string, Set<string>>();
-        for (const cc of comboCats) {
-          (
-            comboCatMap.get(cc.comboId) ?? comboCatMap.set(cc.comboId, new Set()).get(cc.comboId)!
-          ).add(cc.categoryId);
-        }
-
-        const lines: PromoLine[] = billable.map((i) => ({
-          itemId: i.id,
-          itemType: i.itemType,
-          dishId: i.dishId,
-          comboId: i.comboId,
-          categoryIds:
-            (i.itemType === 'DISH'
-              ? dishCatMap.get(i.dishId ?? '')
-              : comboCatMap.get(i.comboId ?? '')) ?? new Set<string>(),
-          unitPrice: i.unitPrice,
-          quantity: i.quantity,
-        }));
-
-        const promotions = await tx.promotion.findMany({
-          where: { branchId: order.branchId, isActive: true },
-          include: { targets: true },
-        });
-        const enginePromotions: EnginePromotion[] = promotions.map((p) => ({
-          id: p.id,
-          nameEn: p.nameEn,
-          type: p.type,
-          scope: p.scope,
-          percent: p.percent,
-          amount: p.amount,
-          maxDiscountAmount: p.maxDiscountAmount,
-          maxRewardSets: p.maxRewardSets,
-          startsAt: p.startsAt,
-          endsAt: p.endsAt,
-          daysOfWeek: p.daysOfWeek,
-          timeFromMinutes: p.timeFromMinutes,
-          timeToMinutes: p.timeToMinutes,
-          minOrderAmount: p.minOrderAmount,
-          maxUses: p.maxUses,
-          priority: p.priority,
-          isExclusive: p.isExclusive,
-          targets: p.targets.map((t) => ({
-            role: t.role,
-            dishId: t.dishId,
-            categoryId: t.categoryId,
-            comboId: t.comboId,
-            quantity: t.quantity,
-            discountPercent: t.discountPercent,
-          })),
-        }));
-
-        // Uses already recorded on OTHER orders — the global max_uses gate.
-        const usageRows = await tx.orderPromotion.groupBy({
-          by: ['promotionId'],
-          where: { orderId: { not: orderId }, promotionId: { not: null } },
-          _count: { _all: true },
-        });
-        const usageByPromotion = new Map<string, number>();
-        for (const u of usageRows) {
-          if (u.promotionId) usageByPromotion.set(u.promotionId, u._count._all);
-        }
-
-        const applied = computeAppliedPromotions({
-          now: new Date(),
+        const { applied } = await this.evaluatePromotions(tx, {
+          orderId,
+          branchId: order.branchId,
+          billable,
           subtotal,
-          lines,
-          promotions: enginePromotions,
-          usageByPromotion,
         });
 
         // Rewrite the ledger for this order to match the fresh evaluation.
@@ -1941,23 +2334,21 @@ export class OrdersService {
           });
         }
 
-        let discountTotal = round2(sumMoney(applied.map((a) => a.discountAmount)));
-        // Cap the total discount: never below zero, and never past the
-        // branch's max-discount-per-order guardrail (stops stacked promos
-        // gutting a bill).
-        const maxPct = branch.maxOrderDiscountPercent ?? 100;
-        const discountCap = round2(subtotal.mul(maxPct).div(100));
-        if (discountTotal.gt(discountCap)) discountTotal = discountCap;
-        if (discountTotal.gt(subtotal)) discountTotal = subtotal;
-
         const taxPercent = order.taxPercent ?? branch.serviceTaxPercent ?? 0;
         const serviceChargeApplied = taxPercent > 0 ? taxPercent : null;
-        const taxable = subtotal.sub(discountTotal);
-        const taxTotal = round2(taxable.mul(taxPercent).div(100));
-        // Delivery is charged on top and is not discountable — a promotion
-        // takes money off the food, not off the courier.
-        const deliveryFee = order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
-        const total = round2(subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee));
+        // The same arithmetic the till is answered with when it prices a
+        // basket that has not been sent (`POST /orders/quote`). One function,
+        // so the figure a cashier reads out cannot drift from the one the
+        // guest is charged.
+        const { discountTotal, taxTotal, total } = priceOrder({
+          subtotal,
+          applied,
+          maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
+          taxPercent,
+          deliveryFee:
+            order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO,
+          bookingFee: order.bookingFee,
+        });
 
         // A bill already printed is void the moment the total moves — a guest
         // who orders a dessert after asking for the bill must not be charged

@@ -17,6 +17,8 @@ import { CurrentContext } from '../../common/decorators/current-context.decorato
 import type { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { QuoteOrderDto } from './dto/quote-order.dto';
+import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
@@ -96,6 +98,17 @@ export class OrdersController {
     return this.ordersService.getOrder(ctx, id);
   }
 
+  /// Deliberately above POST / so the two read as one pair: price the basket,
+  /// then send it. Both take the same items.
+  @Post('quote')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Price a basket without creating anything — subtotal, promotions, total',
+  })
+  quote(@CurrentContext() ctx: RequestContext, @Body() dto: QuoteOrderDto) {
+    return this.ordersService.quote(ctx, dto);
+  }
+
   @Post()
   @RequirePermission('orders.create')
   @ApiOperation({ summary: 'Open a new OPEN order — requires an open shift' })
@@ -137,6 +150,17 @@ export class OrdersController {
     @Param('itemId') itemId: string,
   ) {
     return this.ordersService.removeItem(ctx, id, itemId);
+  }
+
+  @Patch(':id/booking-fee')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: "Change or remove what this order is charged for its table" })
+  setBookingFee(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetBookingFeeDto,
+  ) {
+    return this.ordersService.setBookingFee(ctx, id, dto);
   }
 
   @Patch(':id/table')

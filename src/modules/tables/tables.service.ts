@@ -344,6 +344,38 @@ export class TablesService {
   /// Returns the hold rather than throwing, because seating anyway is allowed —
   /// the waiter can see the guests and the room, and the till is told after the
   /// fact rather than standing in the way.
+  /// The booking this table is sitting on right now, seated guests included.
+  ///
+  /// Wider than [bookingHold], which answers "is this table spoken for" and
+  /// so counts only bookings nobody has been seated under yet. The guest who
+  /// booked is seated through the bookings panel, which marks the reservation
+  /// SEATED — and that is exactly the guest a table fee is for, so the status
+  /// belongs here and not there.
+  async bookingCovering(
+    tableId: string,
+  ): Promise<{ id: string; reservedFor: Date; durationMinutes: number } | null> {
+    const now = Date.now();
+    const candidates = await this.prisma.reservation.findMany({
+      where: {
+        tableId,
+        status: { in: ['PENDING', 'CONFIRMED', 'SEATED'] },
+        reservedFor: {
+          gte: new Date(now - 10 * 60 * 60_000),
+          lte: new Date(now + HOLD_MINUTES * 60_000),
+        },
+      },
+      orderBy: { reservedFor: 'asc' },
+      select: { id: true, reservedFor: true, durationMinutes: true },
+    });
+
+    for (const r of candidates) {
+      const from = r.reservedFor.getTime() - HOLD_MINUTES * 60_000;
+      const to = r.reservedFor.getTime() + r.durationMinutes * 60_000;
+      if (now >= from && now <= to) return r;
+    }
+    return null;
+  }
+
   async bookingHold(tableId: string): Promise<BookingHold | null> {
     const now = Date.now();
     const table = await this.prisma.diningTable.findUnique({
@@ -552,6 +584,37 @@ export class TablesService {
     const response = { ...call, assignedWaiterIds };
     this.realtime.notifyWaiters(assignedWaiterIds, { type: 'TABLE_CALL_CREATED', call: response });
     return response;
+  }
+
+  /// The guest takes the call back.
+  ///
+  /// Only a call nobody has picked up yet: once a waiter has acknowledged it
+  /// they are already walking over, and a tablet quietly deleting the reason
+  /// would send them to a table that has forgotten asking. Then the honest
+  /// answer is "someone is on the way", not an error.
+  ///
+  /// A withdrawn call is deleted rather than marked: it is a request for
+  /// someone's attention, and a request taken back before anyone saw it did
+  /// not happen. Nothing reports on table calls, and the row would only ever
+  /// be noise in a count of how often guests needed help.
+  async cancelTableCall(tableId: string) {
+    const call = await this.prisma.tableCall.findFirst({
+      where: { tableId, status: { in: ['PENDING', 'ACKNOWLEDGED'] } },
+      include: { table: { include: { waiterAssignments: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!call) return { cancelled: false, reason: 'NONE' as const };
+    if (call.status === 'ACKNOWLEDGED') {
+      return { cancelled: false, reason: 'ON_THE_WAY' as const };
+    }
+
+    await this.prisma.tableCall.delete({ where: { id: call.id } });
+    const assignedWaiterIds = call.table.waiterAssignments.map((a) => a.waiterId);
+    this.realtime.notifyWaiters(assignedWaiterIds, {
+      type: 'TABLE_CALL_CANCELLED',
+      call: { id: call.id, tableId, assignedWaiterIds },
+    });
+    return { cancelled: true, reason: null };
   }
 
   async resolveTableCall(ctx: RequestContext, id: string) {
