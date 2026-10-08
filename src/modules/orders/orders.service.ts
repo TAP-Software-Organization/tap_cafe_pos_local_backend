@@ -1915,6 +1915,9 @@ export class OrdersService {
         promotionId: a.promotionId,
         nameSnapshot: a.nameSnapshot,
         discountAmount: a.discountAmount.toFixed(2),
+        // Held at its limit: the line prices no longer add up to this
+        // figure, so a screen showing both must stop striking them through.
+        capped: a.capped,
       })),
       serviceCharge: pricing.taxTotal.toFixed(2),
       serviceChargePercent: taxPercent,
@@ -1931,6 +1934,8 @@ export class OrdersService {
         minOrderAmount: n.minOrderAmount?.toFixed(2) ?? null,
         shortfallUnits: n.shortfallUnits,
         rewardUnits: n.rewardUnits,
+        // What to add, when the offer names one dish rather than a category.
+        addDishId: n.addDishId,
       })),
       currency: 'TMT',
     };

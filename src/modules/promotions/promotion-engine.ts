@@ -77,6 +77,14 @@ export interface AppliedPromotion {
   typeSnapshot: PromoType;
   discountAmount: Prisma.Decimal;
 
+  /// Whether this promotion gave all it was allowed to and was held there.
+  ///
+  /// It changes what a bill can honestly say: a capped promotion is no
+  /// longer "20% off these dishes", it is "20% off, up to 30" — and the
+  /// per-line prices stop adding up to the figure at the bottom, so a screen
+  /// showing both has to stop striking the line prices through.
+  capped: boolean;
+
   /// The lines this promotion's money came off, and how much from each.
   ///
   /// Empty for an order-scope promotion: it is taken off the order as a
@@ -156,18 +164,21 @@ function runPipeline(
     p: EnginePromotion,
     amount: Prisma.Decimal,
     byLine: PromotionLineShare[] = [],
+    capped = false,
   ) => {
     if (amount.lte(0)) return;
     const existing = ledger.get(p.id);
     if (existing) {
       existing.discountAmount = round2(existing.discountAmount.add(amount));
       existing.byLine = mergeShares(existing.byLine, byLine);
+      existing.capped = existing.capped || capped;
     } else {
       ledger.set(p.id, {
         promotionId: p.id,
         nameSnapshot: p.nameEn,
         typeSnapshot: p.type,
         discountAmount: round2(amount),
+        capped,
         byLine: mergeShares([], byLine),
       });
     }
@@ -197,6 +208,7 @@ function applyRegularItemPromos(
     p: EnginePromotion,
     amount: Prisma.Decimal,
     byLine?: PromotionLineShare[],
+    capped?: boolean,
   ) => void,
 ): void {
   const regulars = promos.filter(
@@ -228,15 +240,18 @@ function applyRegularItemPromos(
     const owned = lines.filter((l) => l.regularPromoId === promo.id);
     if (owned.length === 0) continue;
     let total = round2(owned.reduce<Prisma.Decimal>((s, l) => s.add(l.regularDiscount), ZERO));
+    let capped = false;
     if (promo.maxDiscountAmount && total.gt(promo.maxDiscountAmount)) {
       const factor = promo.maxDiscountAmount.div(total);
       for (const l of owned) l.regularDiscount = round2(l.regularDiscount.mul(factor));
       total = promo.maxDiscountAmount;
+      capped = true;
     }
     addToLedger(
       promo,
       total,
       owned.map((l) => ({ itemId: l.base.itemId, amount: l.regularDiscount })),
+      capped,
     );
   }
 }
@@ -263,6 +278,7 @@ function applyBuyXGetYPromos(
     p: EnginePromotion,
     amount: Prisma.Decimal,
     byLine?: PromotionLineShare[],
+    capped?: boolean,
   ) => void,
 ): void {
   const bxgy = promos
@@ -356,7 +372,12 @@ function applyBuyXGetYPromos(
       sets += 1;
     }
 
-    addToLedger(promo, round2(promoDiscount), rewarded);
+    addToLedger(
+      promo,
+      round2(promoDiscount),
+      rewarded,
+      promo.maxRewardSets != null && sets >= promo.maxRewardSets,
+    );
   }
 }
 
@@ -365,7 +386,12 @@ function applyBuyXGetYPromos(
 function applyOrderPromos(
   promos: EnginePromotion[],
   remainingSubtotal: Prisma.Decimal,
-  addToLedger: (p: EnginePromotion, amount: Prisma.Decimal) => void,
+  addToLedger: (
+    p: EnginePromotion,
+    amount: Prisma.Decimal,
+    byLine?: PromotionLineShare[],
+    capped?: boolean,
+  ) => void,
 ): void {
   const orderPromos = promos
     .filter((p) => p.scope === 'ORDER')
@@ -449,6 +475,14 @@ export interface UnmetPromotion {
   /// many that reward is. Null when quantity is not what is missing.
   shortfallUnits: number | null;
   rewardUnits: number | null;
+
+  /// The dish to add, when the offer names one. A screen can then offer to
+  /// add it rather than leaving the guest to find it: "add one more" is only
+  /// useful advice if you know one more of what.
+  ///
+  /// Null when the offer names a category instead — then the choice is the
+  /// guest's, and a button would be making it for them.
+  addDishId: string | null;
 }
 
 /// Promotions within reach of this basket.
@@ -490,7 +524,9 @@ export function unmetPromotions(input: EngineInput): UnmetPromotion[] {
         continue;
       }
       const units = buyUnitsShort(p, lines);
-      if (units) out.push(unmet(p, null, units.missing, units.reward));
+      if (units) {
+        out.push(unmet(p, null, units.missing, units.reward, units.addDishId));
+      }
       continue;
     }
 
@@ -510,6 +546,7 @@ function unmet(
   shortfallAmount: Prisma.Decimal | null,
   shortfallUnits: number | null,
   rewardUnits: number | null,
+  addDishId: string | null = null,
 ): UnmetPromotion {
   return {
     promotionId: p.id,
@@ -519,6 +556,7 @@ function unmet(
     minOrderAmount: p.minOrderAmount,
     shortfallUnits,
     rewardUnits,
+    addDishId,
   };
 }
 
@@ -533,7 +571,7 @@ function unmet(
 function buyUnitsShort(
   promo: EnginePromotion,
   lines: PromoLine[],
-): { missing: number; reward: number } | null {
+): { missing: number; reward: number; addDishId: string | null } | null {
   const buyTargets = promo.targets.filter((t) => t.role === 'BUY');
   const getTargets = promo.targets.filter((t) => t.role === 'GET');
   if (buyTargets.length === 0 || getTargets.length === 0) return null;
@@ -551,7 +589,7 @@ function buyUnitsShort(
 
   let sets = Number.POSITIVE_INFINITY;
   let started = false;
-  const perTarget: { need: number; units: number }[] = [];
+  const perTarget: { need: number; units: number; target: PromoTarget }[] = [];
 
   for (const bt of buyTargets) {
     const shared = getTargets
@@ -560,7 +598,7 @@ function buyUnitsShort(
     const need = Math.max(1, bt.quantity) + shared;
     const units = unitsFor(bt);
     if (units > 0) started = true;
-    perTarget.push({ need, units });
+    perTarget.push({ need, units, target: bt });
     sets = Math.min(sets, Math.floor(units / need));
   }
 
@@ -575,8 +613,13 @@ function buyUnitsShort(
   if (promo.maxRewardSets != null && sets >= promo.maxRewardSets) return null;
 
   let missing = 0;
-  for (const { need, units } of perTarget) {
-    missing = Math.max(missing, need * (sets + 1) - units);
+  let addDishId: string | null = null;
+  for (const { need, units, target } of perTarget) {
+    const short = need * (sets + 1) - units;
+    if (short > missing) {
+      missing = short;
+      addDishId = target.dishId;
+    }
   }
 
   // The buying is done and the reward itself is what is absent: "add a cake,
@@ -585,13 +628,16 @@ function buyUnitsShort(
     for (const gt of getTargets) {
       if (buyTargets.some((bt) => sharesPool(bt, gt))) continue;
       const short = Math.max(1, gt.quantity) * (sets + 1) - unitsFor(gt);
-      missing = Math.max(missing, short);
+      if (short > missing) {
+        missing = short;
+        addDishId = gt.dishId;
+      }
     }
   }
   if (missing <= 0) return null;
 
   const reward = getTargets.reduce((sum, gt) => sum + Math.max(1, gt.quantity), 0);
-  return { missing, reward };
+  return { missing, reward, addDishId };
 }
 
 function promoMatchesLine(promo: EnginePromotion, line: PromoLine): boolean {

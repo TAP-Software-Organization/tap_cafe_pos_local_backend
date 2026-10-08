@@ -390,3 +390,104 @@ describe('buy two get one, by the numbers', () => {
     expect(chargedFor(6)).toEqual({ discount: '56.00', paid: '112.00' });
   });
 });
+
+/// A promotion held at its limit. It stops being "20% off these dishes" and
+/// becomes "20% off, up to 30" — and the per-line figures stop adding up to
+/// the one at the bottom, which is what a screen has to be told.
+describe('a promotion that gave all it was allowed to', () => {
+  const capped = promo({
+    nameEn: 'Breakfast -20%',
+    percent: D('20'),
+    maxDiscountAmount: D('30'),
+    targets: [
+      {
+        role: 'APPLIES',
+        dishId: null,
+        categoryId: BREAKFAST,
+        comboId: null,
+        quantity: 1,
+        discountPercent: null,
+      },
+    ],
+  });
+
+  const run = (lines: PromoLine[]) =>
+    computeAppliedPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: lines.reduce(
+        (sum, l) => sum.add(l.unitPrice.mul(l.quantity)),
+        new Prisma.Decimal(0),
+      ),
+      lines,
+      promotions: [capped],
+      usageByPromotion: new Map(),
+    });
+
+  it('says so, and gives exactly the cap', () => {
+    // 20% of 167 is 33.40, and the cap is 30.
+    const applied = run([
+      line('a', '45', [BREAKFAST], 3),
+      line('b', '32', [BREAKFAST]),
+    ]);
+
+    expect(applied[0].discountAmount.toFixed(2)).toBe('30.00');
+    expect(applied[0].capped).toBe(true);
+  });
+
+  it('says nothing of the sort when it did not reach the cap', () => {
+    const applied = run([line('a', '45', [BREAKFAST])]);
+
+    expect(applied[0].discountAmount.toFixed(2)).toBe('9.00');
+    expect(applied[0].capped).toBe(false);
+  });
+});
+
+/// "Add one more" is only useful advice if you know one more of what.
+describe('what to add for the reward', () => {
+  it('names the dish when the offer names one', () => {
+    const smoothies = promo({
+      id: 'bxgy',
+      type: 'BUY_X_GET_Y',
+      percent: null,
+      targets: [
+        { role: 'BUY', dishId: 'dish-a', categoryId: null, comboId: null, quantity: 2, discountPercent: null },
+        { role: 'GET', dishId: 'dish-a', categoryId: null, comboId: null, quantity: 1, discountPercent: D('100') },
+      ],
+    });
+
+    const near = unmetPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: D('56'),
+      lines: [line('a', '28', [], 2)],
+      promotions: [smoothies],
+      usageByPromotion: new Map(),
+    });
+
+    expect(near[0].addDishId).toBe('dish-a');
+  });
+
+  it('names nothing when the offer is on a whole category', () => {
+    // Then the choice is the guest's, and a button would be making it for
+    // them.
+    const anyTwo = promo({
+      id: 'cat-bxgy',
+      type: 'BUY_X_GET_Y',
+      percent: null,
+      targets: [
+        { role: 'BUY', dishId: null, categoryId: DRINKS, comboId: null, quantity: 2, discountPercent: null },
+        { role: 'GET', dishId: null, categoryId: DRINKS, comboId: null, quantity: 1, discountPercent: D('100') },
+      ],
+    });
+
+    const near = unmetPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: D('56'),
+      lines: [line('a', '28', [DRINKS], 2)],
+      promotions: [anyTwo],
+      usageByPromotion: new Map(),
+    });
+
+    expect(near[0].shortfallUnits).toBe(1);
+    expect(near[0].addDishId).toBeNull();
+  });
+});

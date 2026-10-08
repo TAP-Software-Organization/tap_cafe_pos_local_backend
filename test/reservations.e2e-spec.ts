@@ -140,6 +140,29 @@ describe('reservations', () => {
   });
 
   it('counts what is expected today and what is unanswered', async () => {
+    // Noon, so "in three hours" and "in four hours" are both still today.
+    //
+    // They were not, after eight in the evening: the server counts today by
+    // the calendar day, so the later of the two slid into tomorrow and this
+    // went red every night and green every morning. Only Date is faked —
+    // real timers still run, or supertest and Prisma would hang.
+    jest.useFakeTimers({
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'setTimeout',
+        'setInterval',
+        'clearTimeout',
+        'clearInterval',
+        'performance',
+      ],
+      now: new Date(new Date().setHours(12, 0, 0, 0)),
+    });
+    // Minted under the same clock: a token issued at the real hour reads as
+    // issued in the future once the clock has been wound back, and the
+    // server refuses it.
+    token = fixture.tokenFor(world.cashierCtx);
+
     await book();
     await arriveFromRemote();
     // Next week: still unanswered, but not today's problem.
@@ -155,6 +178,7 @@ describe('reservations', () => {
     });
 
     expect(await counts()).toEqual({ today: 2, pending: 2 });
+    jest.useRealTimers();
   });
 
   it('gives a booking a table and confirms it', async () => {

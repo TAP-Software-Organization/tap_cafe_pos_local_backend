@@ -9,6 +9,7 @@ const promo = (amount: string, id = 'p1'): AppliedPromotion => ({
   nameSnapshot: id,
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
+  capped: false,
   byLine: [],
 });
 

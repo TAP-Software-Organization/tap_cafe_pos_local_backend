@@ -14,6 +14,7 @@ const drinkPromo = (amount = '2'): AppliedPromotion => ({
   nameSnapshot: 'Drinks -20%',
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
+  capped: false,
   byLine: [{ itemId: DRINK, amount: D(amount) }],
 });
 
@@ -22,6 +23,7 @@ const orderWidePromo = (amount = '6'): AppliedPromotion => ({
   nameSnapshot: 'Order -10%',
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
+  capped: false,
   byLine: [],
 });
 
