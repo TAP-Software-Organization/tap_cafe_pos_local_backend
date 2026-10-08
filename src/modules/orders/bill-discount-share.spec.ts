@@ -12,6 +12,8 @@ const BURGER = 'line-burger';
 const drinkPromo = (amount = '2'): AppliedPromotion => ({
   promotionId: 'p1',
   nameSnapshot: 'Drinks -20%',
+  nameRuSnapshot: null,
+  nameTmSnapshot: null,
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
   capped: false,
@@ -21,6 +23,8 @@ const drinkPromo = (amount = '2'): AppliedPromotion => ({
 const orderWidePromo = (amount = '6'): AppliedPromotion => ({
   promotionId: 'p2',
   nameSnapshot: 'Order -10%',
+  nameRuSnapshot: null,
+  nameTmSnapshot: null,
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
   capped: false,

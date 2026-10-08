@@ -1266,6 +1266,79 @@ describe('who is on the bill', () => {
     expect(lines.some((l) => l.includes('Discount'))).toBe(false);
   });
 
+  it('names the promotion in the language the bill prints in', () => {
+    // The ledger keeps all three names the promotion had. A Russian bill used
+    // to print the English one — "10% breakfast" on a receipt a guest reads
+    // in Russian.
+    const promotions = [
+      {
+        nameSnapshot: '10% breakfast',
+        nameRuSnapshot: '10% завтрак',
+        nameTmSnapshot: '10% ertirlik',
+        discountAmount: '8.40',
+      },
+    ];
+
+    const ru = visibleLines(receipt({ lang: 'ru', discountTotal: '8.40', promotions }));
+    expect(ru.some((l) => l.includes('10% завтрак') && l.includes('-8.40'))).toBe(true);
+    expect(ru.some((l) => l.includes('10% breakfast'))).toBe(false);
+
+    const tm = visibleLines(receipt({ lang: 'tm', discountTotal: '8.40', promotions }));
+    expect(tm.some((l) => l.includes('10% ertirlik'))).toBe(true);
+
+    const en = visibleLines(receipt({ lang: 'en', discountTotal: '8.40', promotions }));
+    expect(en.some((l) => l.includes('10% breakfast'))).toBe(true);
+  });
+
+  it('falls back to English when that language was never filled in', () => {
+    // A cafe that only ever named its promotions in English must still get a
+    // named line on a Russian bill — a blank one would be worse than the
+    // wrong language.
+    const lines = visibleLines(
+      receipt({
+        lang: 'ru',
+        discountTotal: '8.40',
+        promotions: [
+          {
+            nameSnapshot: '10% breakfast',
+            nameRuSnapshot: null,
+            nameTmSnapshot: null,
+            discountAmount: '8.40',
+          },
+        ],
+      }),
+    );
+
+    expect(lines.some((l) => l.includes('10% breakfast') && l.includes('-8.40'))).toBe(true);
+  });
+
+  it('falls back when the language was filled in with blanks', () => {
+    const lines = visibleLines(
+      receipt({
+        lang: 'ru',
+        discountTotal: '8.40',
+        promotions: [
+          { nameSnapshot: '10% breakfast', nameRuSnapshot: '   ', discountAmount: '8.40' },
+        ],
+      }),
+    );
+
+    expect(lines.some((l) => l.includes('10% breakfast'))).toBe(true);
+  });
+
+  it('a row written before the languages existed still prints its name', () => {
+    // No such columns when it was written, so the payload has neither key.
+    const lines = visibleLines(
+      receipt({
+        lang: 'ru',
+        discountTotal: '8.40',
+        promotions: [{ nameSnapshot: '10% breakfast', discountAmount: '8.40' }],
+      }),
+    );
+
+    expect(lines.some((l) => l.includes('10% breakfast'))).toBe(true);
+  });
+
   it('still says Discount for money no promotion explains', () => {
     // A cashier took five off by hand on top of the promotion. Both lines, so
     // the figures on the paper add up to the total on the paper.

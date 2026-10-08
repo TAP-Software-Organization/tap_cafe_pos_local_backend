@@ -1213,6 +1213,10 @@ model OrderPromotion {
   orderId        String        @map("order_id") @db.Uuid
   promotionId    String?       @map("promotion_id") @db.Uuid
   nameSnapshot   String        @map("name_snapshot") @db.VarChar(50)
+  /// The same name in the branch's other languages, when the promotion had
+  /// them. Null means it did not, and the bill falls back to the English one.
+  nameRuSnapshot String?       @map("name_ru_snapshot") @db.VarChar(50)
+  nameTmSnapshot String?       @map("name_tm_snapshot") @db.VarChar(50)
   typeSnapshot   PromotionType @map("type_snapshot")
   discountAmount Decimal       @map("discount_amount") @db.Decimal(10, 2)
   appliedAt      DateTime      @default(now()) @map("applied_at") @db.Timestamptz(6)

@@ -14,6 +14,12 @@ export interface AppliedPromotion {
   /// The name as it was when it applied, not as it reads today — a promotion
   /// renamed next week must not rewrite a receipt printed this week.
   nameSnapshot: string;
+  /// The same name in the other languages, when the promotion had them. This
+  /// rule never reads them — whoever is about to show the line picks one and
+  /// puts it in `nameSnapshot` — but they travel with the promotion so that
+  /// the picking can happen at the last moment, where the language is known.
+  nameRuSnapshot?: string | null;
+  nameTmSnapshot?: string | null;
   discountAmount: string;
 }
 

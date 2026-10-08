@@ -47,6 +47,10 @@ export interface PromoTarget {
 export interface EnginePromotion {
   id: string;
   nameEn: string;
+  /// The branch's other languages, when this promotion has them. Carried
+  /// through so the bill can be printed in the language it is read in.
+  nameRu?: string | null;
+  nameTm?: string | null;
   type: PromoType;
   scope: PromoScope;
   percent: Prisma.Decimal | null;
@@ -73,7 +77,13 @@ export interface PromotionLineShare {
 
 export interface AppliedPromotion {
   promotionId: string;
+  /// The name as it was when it applied — English, which every promotion has.
   nameSnapshot: string;
+  /// The same, in the languages this promotion had at that moment. Null when
+  /// it had none, and then the bill prints the English one rather than a
+  /// blank line.
+  nameRuSnapshot: string | null;
+  nameTmSnapshot: string | null;
   typeSnapshot: PromoType;
   discountAmount: Prisma.Decimal;
 
@@ -176,6 +186,8 @@ function runPipeline(
       ledger.set(p.id, {
         promotionId: p.id,
         nameSnapshot: p.nameEn,
+        nameRuSnapshot: p.nameRu ?? null,
+        nameTmSnapshot: p.nameTm ?? null,
         typeSnapshot: p.type,
         discountAmount: round2(amount),
         capped,
@@ -464,6 +476,8 @@ function mergeShares(
 export interface UnmetPromotion {
   promotionId: string;
   nameSnapshot: string;
+  nameRuSnapshot: string | null;
+  nameTmSnapshot: string | null;
   typeSnapshot: PromoType;
 
   /// Money still needed before it applies at all, and the figure it is
@@ -551,6 +565,8 @@ function unmet(
   return {
     promotionId: p.id,
     nameSnapshot: p.nameEn,
+    nameRuSnapshot: p.nameRu ?? null,
+    nameTmSnapshot: p.nameTm ?? null,
     typeSnapshot: p.type,
     shortfallAmount,
     minOrderAmount: p.minOrderAmount,
