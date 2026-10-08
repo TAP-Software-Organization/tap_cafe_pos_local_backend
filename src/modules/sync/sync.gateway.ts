@@ -14,6 +14,7 @@ import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 import { fromWire, toWire } from './sync.types';
 import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import { detached } from '../../common/detached';
 
 /**
  * The server half of socket sync — runs on the remote, accepts one socket per
@@ -47,7 +48,7 @@ export class SyncGateway implements OnModuleInit, OnGatewayConnection, OnGateway
     // itself only says that something happened.
     await this.notify.start(this.cfg.databaseUrl).catch(() => false);
     this.notify.on((node) => {
-      if (node === this.cfg.selfNode) void this.fanOut();
+      if (node === this.cfg.selfNode) detached(this.log, 'fan-out', this.fanOut());
     });
     this.log.log('sync gateway ready on /sync');
   }

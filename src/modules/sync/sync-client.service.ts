@@ -13,6 +13,7 @@ import { fromWire, toWire } from './sync.types';
 import type { OutboxEntry } from './sync.types';
 import type { PullResponse, WireEntry } from './sync.types';
 import { randomUUID } from 'crypto';
+import { detached } from '../../common/detached';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -110,12 +111,14 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.transport.onChanges((res) => this.enqueueApply(res));
     this.transport.onReconnect(() => {
       this.kick();
-      void this.catchUp();
+      detached(this.log, 'reconnect catch-up', this.catchUp());
       // A row that would not land may be landable now: the peer it needed may
       // be reachable again, which is often why it failed in the first place.
-      void this.engine.retryParked();
-      void this.images.reconcile(); // repair any downloads missed while offline
-      void this.images.reconcileUpstream(); // and any uploads missed while offline
+      detached(this.log, 'reconnect parked retry', this.engine.retryParked());
+      // repair any downloads missed while offline
+      detached(this.log, 'reconnect image reconcile', this.images.reconcile());
+      // and any uploads missed while offline
+      detached(this.log, 'reconnect image upload reconcile', this.images.reconcileUpstream());
     });
 
     // The engine stays transport-agnostic; this is the one thing it cannot do
@@ -128,13 +131,13 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode}, branch=${this.cfg.branchId})`,
     );
 
-    void this.pushLoop();
-    void this.pullLoop();
+    detached(this.log, 'push loop', this.pushLoop());
+    detached(this.log, 'pull loop', this.pullLoop());
 
     // Catch up any image files this branch is missing, so photos render offline,
     // and push up any locally-authored photo the remote is still missing.
-    void this.images.reconcile();
-    void this.images.reconcileUpstream();
+    detached(this.log, 'image reconcile', this.images.reconcile());
+    detached(this.log, 'image upload reconcile', this.images.reconcileUpstream());
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
@@ -299,7 +302,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const acked = ackedEntries.map((e) => e.id);
     await this.engine.markSynced(acked);
     // Upload the files for any image rows we just pushed (fire-and-forget).
-    void this.images.uploadForEntries(ackedEntries);
+    detached(this.log, 'image upload for pushed rows', this.images.uploadForEntries(ackedEntries));
     await this.engine.patchState({
       lastPushedId: acked.length ? acked[acked.length - 1] : undefined,
       lastPushAt: new Date(),
@@ -358,7 +361,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const entries = res.entries.map(fromWire);
     const applied = await this.engine.apply(entries);
     // Pull down any image files these rows reference (fire-and-forget).
-    void this.images.onEntries(entries);
+    detached(this.log, 'image fetch for applied rows', this.images.onEntries(entries));
     // The cursor always advances now. Nothing in a batch can hold it back:
     // what apply could not land is parked and retried on its own, so holding
     // position would re-deliver rows already dealt with and stall the ones
