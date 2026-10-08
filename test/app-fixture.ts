@@ -89,6 +89,12 @@ export class AppFixture {
         await this.prisma.$executeRawUnsafe(
           `TRUNCATE TABLE ${this.tables.join(', ')} RESTART IDENTITY CASCADE`,
         );
+        // Seeded by the migration that created the table, and nothing in the
+        // app ever deletes it — only TRUNCATE does, which is this fixture's
+        // own doing. Put it back, or sync reads a database no box ever has.
+        await this.prisma.$executeRawUnsafe(
+          `INSERT INTO sync_state (id) VALUES ('singleton') ON CONFLICT (id) DO NOTHING`,
+        );
         return;
       } catch (err: any) {
         const deadlock = /40P01|deadlock/i.test(String(err?.message ?? err));

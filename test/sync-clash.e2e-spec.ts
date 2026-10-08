@@ -189,3 +189,146 @@ describe('an order that clashes on its number', () => {
     expect((await orderBy(incoming.payload!['id'] as string)).orderNumber).toBe(12);
   });
 });
+
+/// An order the server put on a table this box already has a live bill on.
+///
+/// The box allows one open order per table and the server does not, so the
+/// server can send a second at any time. Both cannot sit on the table here;
+/// refusing the row loses somebody's bill.
+describe('an order that clashes on its table', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let engine: SyncEngineService;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    engine = fixture.app.get(SyncEngineService);
+  });
+
+  const ourBill = (status: 'OPEN' | 'CLOSED' = 'OPEN') =>
+    fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        shiftId: world.shiftId,
+        tableId: world.assignedTableId,
+        orderNumber: 1,
+        orderType: 'DINE_IN',
+        orderStatus: status,
+        createdBy: world.cashierCtx.userId,
+      },
+    });
+
+  const fromServer = (
+    over: Record<string, unknown> = {},
+    orderNumber = 2,
+  ): OutboxEntry => {
+    const id = randomUUID();
+    return {
+      id: 1n,
+      tableName: 'orders',
+      rowPk: JSON.stringify({ id }),
+      op: 'INSERT',
+      payload: {
+        id,
+        tenant_id: world.tenantId,
+        branch_id: world.branchId,
+        shift_id: world.shiftId,
+        table_id: world.assignedTableId,
+        order_number: orderNumber,
+        order_type: 'DINE_IN',
+        order_status: 'OPEN',
+        subtotal: '0',
+        discount_total: '0',
+        tax_total: '0',
+        delivery_fee: '0',
+        booking_fee: '0',
+        total: '0',
+        amount_paid: '0',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        ...over,
+      },
+      rowVersion: 1,
+      origin: 'remote',
+      occurredAt: new Date(),
+    };
+  };
+
+  const orderBy = (id: string) =>
+    fixture.prisma.order.findUniqueOrThrow({ where: { id } });
+
+  it('applies the order without a table rather than refusing it', async () => {
+    await ourBill();
+    const incoming = fromServer();
+
+    const result = await engine.apply([incoming]);
+
+    expect(result.error).toBeUndefined();
+    const landed = await orderBy(incoming.payload!['id'] as string);
+    // The money and the dishes are right; only the table is missing, and a
+    // human can put it back once one of the two bills is closed.
+    expect(landed.tableId).toBeNull();
+    expect(landed.orderStatus).toBe('OPEN');
+  });
+
+  it('leaves the bill that was already on the table alone', async () => {
+    const mine = await ourBill();
+
+    await engine.apply([fromServer()]);
+
+    expect((await orderBy(mine.id)).tableId).toBe(world.assignedTableId);
+  });
+
+  it('never stops the queue behind it', async () => {
+    await ourBill();
+    const clash = fromServer();
+    const after = { ...fromServer({}, 3), id: 2n };
+
+    const result = await engine.apply([clash, after]);
+
+    expect(result.error).toBeUndefined();
+    expect(result.applied).toBe(2);
+    expect(result.throughId).toBe(2n);
+  });
+
+  it('says which table it was, so staff can put it back', async () => {
+    await ourBill();
+
+    await engine.apply([fromServer()]);
+
+    const [conflict] = await fixture.prisma.syncConflict.findMany();
+    expect(conflict.note).toContain('detached');
+    expect(conflict.note).toContain(world.assignedTableId);
+  });
+
+  it('keeps the table when the bill here is already closed', async () => {
+    // Then there is no clash at all: the rule only counts live bills.
+    await ourBill('CLOSED');
+    const incoming = fromServer();
+
+    await engine.apply([incoming]);
+
+    expect((await orderBy(incoming.payload!['id'] as string)).tableId).toBe(
+      world.assignedTableId,
+    );
+    expect(await fixture.prisma.syncConflict.findMany()).toHaveLength(0);
+  });
+
+  it('lets a second unanswered order sit on the table', async () => {
+    // PENDING is excluded from the rule on purpose: several guests can scan
+    // one table's QR before staff touch any of them.
+    await ourBill();
+    const incoming = fromServer({ order_status: 'PENDING' });
+
+    await engine.apply([incoming]);
+
+    expect((await orderBy(incoming.payload!['id'] as string)).tableId).toBe(
+      world.assignedTableId,
+    );
+  });
+});
