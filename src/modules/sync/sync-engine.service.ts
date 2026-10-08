@@ -147,6 +147,33 @@ export class SyncEngineService {
         // moving; the link re-heals if the parent later arrives. A NOT NULL
         // reference still blocks: that is a real ordering/integrity problem
         // worth surfacing rather than papering over.
+        // A number the server handed out that this box has already used.
+        // Renumbering costs the order its number and nothing else; jamming
+        // costs the cafe every row behind it.
+        const renumbered = await this.applyRenumberedOrder(e, peerNode, err).catch(
+          () => false,
+        );
+        if (renumbered) {
+          applied++;
+          conflicts++;
+          landed.push(e);
+          throughId = e.id;
+          continue;
+        }
+
+        // An order the server put on a table this box already has a live
+        // bill on. The box cannot hold two; it can hold the order.
+        const detached = await this.applyOrderWithoutTable(e, peerNode, err).catch(
+          () => false,
+        );
+        if (detached) {
+          applied++;
+          conflicts++;
+          landed.push(e);
+          throughId = e.id;
+          continue;
+        }
+
         const salvaged = await this.applyWithNulledFk(e, peerNode, err).catch(() => false);
         if (salvaged) {
           applied++;
@@ -162,6 +189,187 @@ export class SyncEngineService {
     }
     this.announce(landed);
     return { applied, conflicts, throughId };
+  }
+
+  /**
+   * Recover from an order arriving with a number this shift has already given
+   * out (23505 on `orders_shift_order_number`).
+   *
+   * The number is the box's own idea, not the server's: the server has no
+   * per-shift counter and no such rule, so it is free to send two orders that
+   * cannot both be numbered 5 here. Before this, apply stopped on the first
+   * one and the cafe's entire feed stopped behind it — orders, payments,
+   * menu, everything — until someone cleaned the server by hand. That is what
+   * happened at Mado.
+   *
+   * So the incoming order takes the next free number in that shift instead.
+   * It loses a number it was only ever given by accident; refusing it would
+   * lose the order, and jamming loses the cafe.
+   *
+   * The new number is then written a second time as a *local* change, which
+   * is the only way it reaches the server: the first write carries the peer's
+   * origin, and the capture trigger deliberately does not re-emit what the
+   * peer just sent. Without it the two sides would disagree about the number
+   * forever, and the server would keep sending the old one.
+   */
+  /// Two orders that cannot both hold one number in one shift.
+  ///
+  /// Postgres names the index; Prisma's raw error often reports only the
+  /// columns ("Key (shift_id, order_number)=(…) already exists"). Both forms
+  /// mean the same clash, and matching one of them only would make this
+  /// depend on which layer happened to report it.
+  private static isNumberClash(message: string): boolean {
+    return (
+      /orders_shift_order_number/.test(message) ||
+      /\(shift_id,\s*order_number\)/.test(message)
+    );
+  }
+
+  /// Two live bills that cannot both sit on one table.
+  private static isTableClash(message: string): boolean {
+    return /orders_one_active_per_table/.test(message) || /\(table_id\)=/.test(message);
+  }
+
+  private async applyRenumberedOrder(
+    e: OutboxEntry,
+    peerNode: string,
+    err: any,
+  ): Promise<boolean> {
+    if (e.tableName !== 'orders' || e.op === 'DELETE' || !e.payload) return false;
+    // Postgres names the index; Prisma's raw error often reports only the
+    // columns ("Key (shift_id, order_number)=(…) already exists"). Both forms
+    // mean the same clash, and matching one of them only would make this
+    // depend on which layer happened to report it.
+    const message: string = err?.meta?.message ?? err?.message ?? '';
+    if (!SyncEngineService.isNumberClash(message)) return false;
+
+    const payload = e.payload as Record<string, unknown>;
+    const shiftId = payload['shift_id'];
+    const orderId = payload['id'];
+    const was = payload['order_number'];
+    if (typeof shiftId !== 'string' || typeof orderId !== 'string') return false;
+
+    const next = await this.nextOrderNumberForShift(shiftId);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        `INSERT INTO sync_conflicts
+           (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::timestamptz, $6::timestamptz, $7)`,
+        e.tableName,
+        e.rowPk,
+        e.origin,
+        e.op,
+        JSON.stringify(e.payload),
+        e.occurredAt.toISOString(),
+        `renumbered: order_number ${String(was)} was taken in this shift, used ${next}`,
+      );
+
+      await this.write(tx, { ...e, payload: { ...payload, order_number: next } }, peerNode);
+
+      // The shift's counter has to move too, or the next order opened at the
+      // till takes the number this one just claimed and lands right back here.
+      await tx.$executeRawUnsafe(
+        `UPDATE shifts SET last_order_number = GREATEST(last_order_number, $2)
+          WHERE id = $1::uuid`,
+        shiftId,
+        next,
+      );
+
+      // Written again as ours, so the capture trigger queues it for the
+      // server. Same value, on purpose: the point is the outbox entry, not
+      // the column.
+      //
+      // The settings `write()` left behind are transaction-local and still in
+      // force here, so without clearing them this second write would look
+      // like the peer's too — and be dropped on the floor exactly like the
+      // first. Empty, not unset: the capture function reads `nullif(…, '')`
+      // and falls back to this node.
+      await tx.$executeRawUnsafe(`SELECT set_config('sync.origin', '', true)`);
+      await tx.$executeRawUnsafe(`SELECT set_config('sync.updated_at', '', true)`);
+      await tx.$executeRawUnsafe(
+        `UPDATE orders SET order_number = $2 WHERE id = $1::uuid`,
+        orderId,
+        next,
+      );
+    });
+
+    this.log.warn(
+      `apply: order ${orderId} arrived as #${String(was)}, already used in shift ${shiftId}; renumbered to #${next}`,
+    );
+    return true;
+  }
+
+  /// The first number free in a shift, respecting both what has been handed
+  /// out and the counter — they can disagree after a clash, and taking only
+  /// one of them hands out a number that is already on an order.
+  private async nextOrderNumberForShift(
+    shiftId: string,
+    db: Tx | PrismaService = this.prisma,
+  ): Promise<number> {
+    const [row] = await db.$queryRawUnsafe<{ next: number }[]>(
+      // Cast once, explicitly: the payload carries ids as text and these
+      // columns are uuid, which Postgres will not compare for you.
+      `SELECT GREATEST(
+                COALESCE((SELECT MAX(order_number) FROM orders WHERE shift_id = $1::uuid), 0),
+                COALESCE((SELECT last_order_number FROM shifts WHERE id = $1::uuid), 0)
+              ) + 1 AS next`,
+      shiftId,
+    );
+    return Number(row?.next ?? 1);
+  }
+
+  /**
+   * Recover from an order arriving for a table that already has a live bill
+   * on it (23505 on `orders_one_active_per_table`).
+   *
+   * The box allows one open order per table and the server does not, so the
+   * server can send a second one at any time. There is no way to hold both
+   * here — the index is what the till's whole floor model rests on — and
+   * refusing the row loses somebody's bill. So the order lands without a
+   * table: the money is right, the dishes are right, and a human can put it
+   * back on a table once one of the two bills is closed.
+   *
+   * Deliberately not pushed back to the server. It is not wrong over there —
+   * a server with no such rule can hold both — and sending `table_id = NULL`
+   * would delete a fact the cafe's own admin shows. The two sides disagree
+   * about this one column until staff close a bill, at which point the next
+   * update of that order applies with its table and they agree again.
+   */
+  private async applyOrderWithoutTable(
+    e: OutboxEntry,
+    peerNode: string,
+    err: any,
+  ): Promise<boolean> {
+    if (e.tableName !== 'orders' || e.op === 'DELETE' || !e.payload) return false;
+    const message: string = err?.meta?.message ?? err?.message ?? '';
+    if (!SyncEngineService.isTableClash(message)) return false;
+
+    const payload = e.payload as Record<string, unknown>;
+    const tableId = payload['table_id'];
+    const orderId = payload['id'];
+    if (typeof tableId !== 'string' || typeof orderId !== 'string') return false;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        `INSERT INTO sync_conflicts
+           (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::timestamptz, $6::timestamptz, $7)`,
+        e.tableName,
+        e.rowPk,
+        e.origin,
+        e.op,
+        JSON.stringify(e.payload),
+        e.occurredAt.toISOString(),
+        `detached: table ${tableId} already has a live bill here, order applied without a table`,
+      );
+      await this.write(tx, { ...e, payload: { ...payload, table_id: null } }, peerNode);
+    });
+
+    this.log.warn(
+      `apply: order ${orderId} arrived for table ${tableId}, which already has a live bill; applied without a table`,
+    );
+    return true;
   }
 
   /**
@@ -420,6 +628,7 @@ export class SyncEngineService {
    */
   async applySnapshot(snap: { cursor: string; tables: { name: string; rows: unknown[] }[] }): Promise<number> {
     let total = 0;
+    let salvaged = 0;
     await this.prisma.$transaction(
       async (tx) => {
         await tx.$executeRawUnsafe(`SET LOCAL session_replication_role = replica`);
@@ -428,10 +637,7 @@ export class SyncEngineService {
           const rows = t.rows ?? [];
           if (rows.length === 0) continue;
           const json = JSON.stringify(rows);
-          await tx.$executeRawUnsafe(
-            `INSERT INTO "${t.name}" SELECT * FROM jsonb_populate_recordset(NULL::"${t.name}", $1::jsonb)`,
-            json,
-          );
+          salvaged += await this.insertSnapshotRows(tx, t.name, rows);
           await tx.$executeRawUnsafe(
             `INSERT INTO sync_row_state(table_name, row_pk, row_version, updated_at, origin)
                SELECT $2, sync_pick(elem, sync_pk_cols($2)), 1, now(), 'remote'
@@ -442,6 +648,17 @@ export class SyncEngineService {
           );
           total += rows.length;
         }
+        // A renumbered order can sit above its shift's counter, and then the
+        // first order rung up after provisioning takes a number that is
+        // already on a bill. Only when something was actually renumbered: the
+        // clean path should not pay for the broken one.
+        if (salvaged > 0) {
+          await tx.$executeRawUnsafe(
+            `UPDATE shifts s SET last_order_number = GREATEST(s.last_order_number, m.mx)
+               FROM (SELECT shift_id, MAX(order_number) AS mx FROM orders GROUP BY shift_id) m
+              WHERE m.shift_id = s.id`,
+          );
+        }
         await tx.$executeRawUnsafe(
           `UPDATE sync_state SET last_pulled_cursor = $1::bigint, last_pushed_id = 0,
                  last_error = NULL, updated_at = now() WHERE id = 'singleton'`,
@@ -450,8 +667,128 @@ export class SyncEngineService {
       },
       { timeout: 180_000 },
     );
-    this.log.warn(`sync: applied snapshot — ${total} rows across ${snap.tables.length} tables, cursor=${snap.cursor}`);
+    this.log.warn(
+      `sync: applied snapshot — ${total} rows across ${snap.tables.length} tables, cursor=${snap.cursor}` +
+        (salvaged > 0 ? `, ${salvaged} order(s) salvaged (see sync_conflicts)` : ''),
+    );
     return total;
+  }
+
+  /**
+   * Load one table of a snapshot, surviving rows the box's own rules reject.
+   *
+   * `session_replication_role = replica` turns off foreign keys and the
+   * capture trigger, but **not unique indexes** — those are enforced no matter
+   * what the role says. The server has neither a per-shift order counter nor a
+   * one-live-bill-per-table rule, so its own data can hold two orders this box
+   * cannot both accept. One such pair used to take down the entire
+   * provisioning transaction: the box could not be set up at all, which is
+   * worse than the jam this started with.
+   *
+   * So the bulk insert is tried first and kept for the normal case — one
+   * statement for the whole table, which is why provisioning is fast. If it
+   * trips a unique index, the table is loaded row by row instead and each
+   * clashing order is salvaged exactly as a live one would be: a taken number
+   * becomes the next free one, a taken table becomes no table. Each salvage
+   * leaves a `sync_conflicts` row.
+   *
+   * Nothing is pushed back. The whole snapshot path marks its rows as the
+   * peer's and resets the push cursor; the server is not wrong over there, and
+   * a box being provisioned has no business rewriting it. The conflict rows
+   * are the record, and the next ordinary update of that order settles the two
+   * sides.
+   *
+   * Returns how many rows had to be salvaged.
+   */
+  private async insertSnapshotRows(tx: Tx, name: string, rows: unknown[]): Promise<number> {
+    const insert = `INSERT INTO "${name}" SELECT * FROM jsonb_populate_recordset(NULL::"${name}", $1::jsonb)`;
+
+    // A statement that fails poisons the transaction, and this one is holding
+    // the whole snapshot. The savepoint is what lets the batch carry on.
+    await tx.$executeRawUnsafe(`SAVEPOINT snap_table`);
+    try {
+      await tx.$executeRawUnsafe(insert, JSON.stringify(rows));
+      await tx.$executeRawUnsafe(`RELEASE SAVEPOINT snap_table`);
+      return 0;
+    } catch (err: any) {
+      await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT snap_table`);
+      // Only orders have a salvage. A duplicate anywhere else is someone
+      // else's bug and guessing at it would lose real rows quietly, so
+      // provisioning stops and says which table it was.
+      if (name !== 'orders') throw err;
+      this.log.warn(
+        `snapshot: ${name} would not load in one piece (${err?.message}); loading row by row`,
+      );
+    }
+
+    let salvaged = 0;
+    for (const row of rows as Record<string, unknown>[]) {
+      let candidate = row;
+      // Two tries is all it can need — a row has at most one taken number and
+      // one taken table — and the third is there to fail loudly rather than
+      // spin if that ever stops being true.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await tx.$executeRawUnsafe(`SAVEPOINT snap_row`);
+        try {
+          await tx.$executeRawUnsafe(insert, JSON.stringify([candidate]));
+          await tx.$executeRawUnsafe(`RELEASE SAVEPOINT snap_row`);
+          break;
+        } catch (err: any) {
+          await tx.$executeRawUnsafe(`ROLLBACK TO SAVEPOINT snap_row`);
+          const message: string = err?.meta?.message ?? err?.message ?? '';
+          const shiftId = candidate['shift_id'];
+
+          if (SyncEngineService.isNumberClash(message) && typeof shiftId === 'string') {
+            const was = candidate['order_number'];
+            const next = await this.nextOrderNumberForShift(shiftId, tx);
+            await this.noteSnapshotConflict(
+              tx,
+              name,
+              candidate,
+              `renumbered: order_number ${String(was)} was taken in this shift, used ${next}`,
+            );
+            candidate = { ...candidate, order_number: next };
+            salvaged++;
+            continue;
+          }
+
+          if (SyncEngineService.isTableClash(message)) {
+            const tableId = candidate['table_id'];
+            await this.noteSnapshotConflict(
+              tx,
+              name,
+              candidate,
+              `detached: table ${String(tableId)} already has a live bill here, order applied without a table`,
+            );
+            candidate = { ...candidate, table_id: null };
+            salvaged++;
+            continue;
+          }
+
+          throw err;
+        }
+      }
+    }
+    return salvaged;
+  }
+
+  /// The conflict row for a salvaged snapshot order. The primary key is built
+  /// by the same SQL that builds it for sync_row_state, so these row_pks match
+  /// the ones the live path writes and can be joined against them.
+  private async noteSnapshotConflict(
+    tx: Tx,
+    name: string,
+    row: Record<string, unknown>,
+    note: string,
+  ): Promise<void> {
+    await tx.$executeRawUnsafe(
+      `INSERT INTO sync_conflicts
+         (table_name, row_pk, losing_origin, losing_op, losing_payload, losing_updated_at, winning_updated_at, note)
+       SELECT $1, sync_pick($2::jsonb, sync_pk_cols($1)), 'remote', 'INSERT', $2::jsonb, now(), now(), $3`,
+      name,
+      JSON.stringify(row),
+      note,
+    );
   }
 
   async getStatus(): Promise<SyncStatus> {
