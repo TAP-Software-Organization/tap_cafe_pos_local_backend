@@ -1307,9 +1307,11 @@ export class OrdersService {
       // applied. On a split bill the ledger covers the whole order while the
       // discount does not, and bill-discounts.ts falls back to one plain line
       // rather than printing names that overstate what this guest got.
+      // Whole rows, deliberately: the paper needs every name the promotion
+      // had, and a column list here is a second place to forget one. There is
+      // nothing on this row a bill may not see.
       this.prisma.orderPromotion.findMany({
         where: { orderId: order.id },
-        select: { nameSnapshot: true, discountAmount: true },
         orderBy: { appliedAt: 'asc' },
       }),
     ]);
@@ -1362,8 +1364,12 @@ export class OrdersService {
       bookingFee: selection.bookingFee.toFixed(2),
       subtotal: selection.subtotal.toFixed(2),
       discountTotal: selection.discountTotal.toFixed(2),
+      // Spread, for the same reason: the row carries all three names and the
+      // printer chooses between them, so naming the fields here would only
+      // create a list that can fall behind the row. Money is the one thing
+      // that has to change shape — the paper wants it as text.
       promotions: promotions.map((p) => ({
-        nameSnapshot: p.nameSnapshot,
+        ...p,
         discountAmount: p.discountAmount.toFixed(2),
       })),
       serviceCharge: selection.serviceCharge.toFixed(2),
@@ -1914,6 +1920,10 @@ export class OrdersService {
       promotions: applied.map((a) => ({
         promotionId: a.promotionId,
         nameSnapshot: a.nameSnapshot,
+        // All three, because the reader picks: this answer goes to a till, a
+        // guest tablet and a printer, and they are not all in one language.
+        nameRuSnapshot: a.nameRuSnapshot,
+        nameTmSnapshot: a.nameTmSnapshot,
         discountAmount: a.discountAmount.toFixed(2),
         // Held at its limit: the line prices no longer add up to this
         // figure, so a screen showing both must stop striking them through.
@@ -1929,6 +1939,8 @@ export class OrdersService {
       nearly: nearly.map((n) => ({
         promotionId: n.promotionId,
         nameSnapshot: n.nameSnapshot,
+        nameRuSnapshot: n.nameRuSnapshot,
+        nameTmSnapshot: n.nameTmSnapshot,
         typeSnapshot: n.typeSnapshot,
         shortfallAmount: n.shortfallAmount?.toFixed(2) ?? null,
         minOrderAmount: n.minOrderAmount?.toFixed(2) ?? null,
@@ -2247,6 +2259,8 @@ export class OrdersService {
     const enginePromotions: EnginePromotion[] = promotions.map((p) => ({
       id: p.id,
       nameEn: p.nameEn,
+      nameRu: p.nameRu,
+      nameTm: p.nameTm,
       type: p.type,
       scope: p.scope,
       percent: p.percent,
@@ -2328,6 +2342,8 @@ export class OrdersService {
               orderId,
               promotionId: a.promotionId,
               nameSnapshot: a.nameSnapshot,
+              nameRuSnapshot: a.nameRuSnapshot,
+              nameTmSnapshot: a.nameTmSnapshot,
               typeSnapshot: a.typeSnapshot,
               discountAmount: a.discountAmount,
             })),

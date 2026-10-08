@@ -1179,7 +1179,13 @@ export function composeReceipt(params: ReceiptParams): {
   const summary: [string, string][] = [[word('subtotal', lang), params.subtotal]];
   for (const line of discountLines({
     discountTotal: params.discountTotal,
-    promotions: params.promotions ?? [],
+    // The ledger holds every language the promotion had; the roll prints one.
+    // Chosen here rather than inside the rule, because this is the only place
+    // that knows which language this printer is set to.
+    promotions: (params.promotions ?? []).map((p) => ({
+      ...p,
+      nameSnapshot: named(p, lang),
+    })),
     plainLabel: word('discount', lang),
   })) {
     summary.push([line.label, `-${line.amount}`]);

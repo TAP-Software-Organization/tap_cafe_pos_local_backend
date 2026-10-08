@@ -84,6 +84,69 @@ describe('a promotion on a whole category', () => {
   const ledger = (id: string) =>
     fixture.prisma.orderPromotion.findMany({ where: { orderId: id } });
 
+  /// The bill prints the name the promotion had when it applied. It used to
+  /// keep one name of the three, always English, so a Russian receipt said
+  /// "Drinks -20%" to a guest reading Russian.
+  describe('the name the bill will print', () => {
+    it('keeps every language the promotion had', async () => {
+      await fixture.prisma.promotion.update({
+        where: { id: (await categoryPromotion()).id },
+        data: { nameTm: 'Içgiler -20%' },
+      });
+
+      const orderId = await openOrder([{ dishId: world.dishId, quantity: 1 }]);
+
+      const [row] = await ledger(orderId);
+      expect(row.nameSnapshot).toBe('Drinks -20%');
+      expect(row.nameRuSnapshot).toBe('Напитки -20%');
+      expect(row.nameTmSnapshot).toBe('Içgiler -20%');
+    });
+
+    it('leaves a language the promotion never had empty', async () => {
+      // The fixture's promotion has no Turkmen name. Null, not '', because
+      // null is what the bill reads as "print the English one".
+      await categoryPromotion();
+
+      const orderId = await openOrder([{ dishId: world.dishId, quantity: 1 }]);
+
+      const [row] = await ledger(orderId);
+      expect(row.nameRuSnapshot).toBe('Напитки -20%');
+      expect(row.nameTmSnapshot).toBeNull();
+    });
+
+    it('holds the name it had, not the one it has now', async () => {
+      // The whole reason for a snapshot: renaming a promotion must not
+      // rewrite a bill that has already been figured.
+      const promo = await categoryPromotion();
+      const orderId = await openOrder([{ dishId: world.dishId, quantity: 1 }]);
+
+      await fixture.prisma.promotion.update({
+        where: { id: promo.id },
+        data: { nameRu: 'Напитки -30%' },
+      });
+
+      const [row] = await ledger(orderId);
+      expect(row.nameRuSnapshot).toBe('Напитки -20%');
+    });
+
+    it('hands all three to whoever asked for the bill', async () => {
+      // The console picks its own language, so it needs them on the wire.
+      await categoryPromotion();
+      const orderId = await openOrder([{ dishId: world.dishId, quantity: 1 }]);
+
+      const bill = await request(fixture.app.getHttpServer())
+        .post(`/orders/${orderId}/bill`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+
+      expect(bill.body.orderPromotions[0]).toMatchObject({
+        nameSnapshot: 'Drinks -20%',
+        nameRuSnapshot: 'Напитки -20%',
+        nameTmSnapshot: null,
+      });
+    });
+  });
+
   it('takes 20% off a drink ordered on its own', async () => {
     await categoryPromotion();
 

@@ -71,6 +71,54 @@ const apply = (lines: PromoLine[], promotions: EnginePromotion[]) => {
 const amounts = (lines: PromoLine[], promotions: EnginePromotion[]) =>
   apply(lines, promotions).map((a) => [a.nameSnapshot, a.discountAmount.toFixed(2)]);
 
+/// The name is snapshotted so that renaming a promotion next week does not
+/// rewrite a bill printed this week. It used to snapshot one name of the
+/// three, always the English one, which is why a Russian receipt said
+/// "10% breakfast".
+describe('the name a promotion leaves on the bill', () => {
+  it('snapshots every language the promotion had', () => {
+    const [applied] = apply(
+      [line('a', '100', [BREAKFAST])],
+      [promo({ nameRu: '10% завтрак', nameTm: '10% ertirlik' })],
+    );
+
+    expect(applied.nameSnapshot).toBe('10% breakfast');
+    expect(applied.nameRuSnapshot).toBe('10% завтрак');
+    expect(applied.nameTmSnapshot).toBe('10% ertirlik');
+  });
+
+  it('records the ones it does not have as missing, not as empty', () => {
+    // Null is what the bill reads as "fall back to English". An empty string
+    // would print a blank line where the promotion's name belongs.
+    const [applied] = apply([line('a', '100', [BREAKFAST])], [promo()]);
+
+    expect(applied.nameRuSnapshot).toBeNull();
+    expect(applied.nameTmSnapshot).toBeNull();
+  });
+
+  it('carries the languages onto an offer the basket has not earned yet', () => {
+    // The guest tablet names these too — "36 more and you save 25" — so the
+    // same three names have to reach it.
+    const [unmet] = unmetPromotions({
+      now: new Date('2026-10-07T12:00:00'),
+      subtotal: D('100'),
+      lines: [line('a', '100', [BREAKFAST])],
+      promotions: [
+        promo({
+          scope: 'ORDER',
+          minOrderAmount: D('200'),
+          nameRu: '10% завтрак',
+          nameTm: '10% ertirlik',
+        }),
+      ],
+      usageByPromotion: new Map(),
+    });
+
+    expect(unmet.nameRuSnapshot).toBe('10% завтрак');
+    expect(unmet.nameTmSnapshot).toBe('10% ertirlik');
+  });
+});
+
 describe('a promotion on a category', () => {
   it('takes money off a dish in that category', () => {
     expect(amounts([line('a', '100', [BREAKFAST])], [promo()])).toEqual([

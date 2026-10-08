@@ -7,6 +7,8 @@ const D = (n: string | number) => new Prisma.Decimal(n);
 const promo = (amount: string, id = 'p1'): AppliedPromotion => ({
   promotionId: id,
   nameSnapshot: id,
+  nameRuSnapshot: null,
+  nameTmSnapshot: null,
   typeSnapshot: 'PERCENT_OFF',
   discountAmount: D(amount),
   capped: false,
