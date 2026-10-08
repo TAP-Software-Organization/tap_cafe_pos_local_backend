@@ -1272,6 +1272,30 @@ model SyncRowState {
 }
 
 /// Audit of every LWW collision — the losing version is never dropped silently.
+/// An entry apply refused, set aside so the queue behind it keeps moving.
+/// Retried after every later batch and on every reconnect. Local only —
+/// never synced.
+model SyncParked {
+  id           BigInt   @id @default(autoincrement())
+  entryId      BigInt   @unique @map("entry_id")
+  tableName    String   @map("table_name")
+  rowPk        String   @map("row_pk")
+  op           String
+  payload      Json?
+  rowVersion   Int      @default(1) @map("row_version")
+  origin       String
+  occurredAt   DateTime @map("occurred_at") @db.Timestamptz(6)
+  errorCode    String?  @map("error_code")
+  errorMessage String?  @map("error_message")
+  attempts     Int      @default(1)
+  firstSeenAt  DateTime @default(now()) @map("first_seen_at") @db.Timestamptz(6)
+  lastSeenAt   DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+
+  @@index([entryId])
+  @@index([tableName, rowPk])
+  @@map("sync_parked")
+}
+
 model SyncConflict {
   id               BigInt    @id @default(autoincrement())
   tableName        String    @map("table_name")

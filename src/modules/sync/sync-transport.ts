@@ -41,4 +41,12 @@ export interface SyncTransport {
 
   /** Fires when the link comes back, so the client can drain a backlog. */
   onReconnect(handler: () => void): void;
+
+  /**
+   * One row by primary key, for a child whose parent this box was never sent.
+   *
+   * Optional: a peer that does not serve it yet simply has none, and the child
+   * parks instead — which is what happened before this existed.
+   */
+  fetchRow?(table: string, id: string, branchId?: string): Promise<WireEntry | null>;
 }

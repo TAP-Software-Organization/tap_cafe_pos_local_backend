@@ -47,6 +47,15 @@ export class HttpSyncTransport implements SyncTransport {
     );
   }
 
+  async fetchRow(table: string, id: string, branchId?: string): Promise<WireEntry | null> {
+    const branch = branchId ? `&branch=${encodeURIComponent(branchId)}` : '';
+    const res = await this.http<{ entry: WireEntry | null }>(
+      'GET',
+      `/sync/rows?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}${branch}`,
+    );
+    return res?.entry ?? null;
+  }
+
   /** HTTP is strictly request/response — the peer never initiates. */
   onChanges(): void {}
   onReconnect(): void {}

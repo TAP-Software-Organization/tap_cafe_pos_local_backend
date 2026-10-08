@@ -10,6 +10,7 @@ import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
+import type { OutboxEntry } from './sync.types';
 import type { PullResponse, WireEntry } from './sync.types';
 import { randomUUID } from 'crypto';
 
@@ -110,9 +111,17 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.transport.onReconnect(() => {
       this.kick();
       void this.catchUp();
+      // A row that would not land may be landable now: the peer it needed may
+      // be reachable again, which is often why it failed in the first place.
+      void this.engine.retryParked();
       void this.images.reconcile(); // repair any downloads missed while offline
       void this.images.reconcileUpstream(); // and any uploads missed while offline
     });
+
+    // The engine stays transport-agnostic; this is the one thing it cannot do
+    // on its own. Against a peer with no such endpoint the fetch fails and the
+    // row parks, which is exactly what would have happened anyway.
+    this.engine.setRowFetcher((table, id) => this.fetchRow(table, id));
 
     await this.transport.start();
     this.log.log(
@@ -212,6 +221,22 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const previous = this.cfg.selfNode;
     this.cfg.selfNode = nodeId;
     await this.engine.adoptNodeIdentity(nodeId, previous);
+  }
+
+  /// Ask the peer for one row by its primary key, so a child whose parent this
+  /// box was never sent can be made to land instead of parking forever.
+  private async fetchRow(table: string, id: string): Promise<OutboxEntry | null> {
+    const transport = this.transport;
+    if (!transport?.fetchRow) return null;
+    try {
+      const wire = await transport.fetchRow(table, id, this.cfg.branchId);
+      return wire ? fromWire(wire) : null;
+    } catch (e: any) {
+      // A peer that does not serve this yet is the normal case until the other
+      // half of R3 ships. Say so, and let the row park as before.
+      this.log.warn(`fetch ${table} ${id}: ${e?.message ?? e}`);
+      return null;
+    }
   }
 
   private configPath(): string {
@@ -334,19 +359,20 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const applied = await this.engine.apply(entries);
     // Pull down any image files these rows reference (fire-and-forget).
     void this.images.onEntries(entries);
-    // On a partial failure, only advance as far as actually landed, so the
-    // rest is re-delivered rather than skipped. But never *rewind*: a batch
-    // that fails on its very first entry reports throughId 0 (nothing landed),
-    // and moving the cursor to 0 would rewind to the start of history and
-    // re-pull everything — hours of already-applied rows. Hold position and
-    // retry the same page instead.
-    const stalled = applied.error && applied.throughId === 0n;
-    const next = applied.error ? applied.throughId : BigInt(res.nextCursor);
+    // The cursor always advances now. Nothing in a batch can hold it back:
+    // what apply could not land is parked and retried on its own, so holding
+    // position would re-deliver rows already dealt with and stall the ones
+    // behind them — which is the jam this card is about.
     await this.engine.patchState({
       lastPullAt: new Date(),
-      ...(stalled ? {} : { lastPulledCursor: next }),
+      lastPulledCursor: BigInt(res.nextCursor),
     });
     if (applied.conflicts) this.log.warn(`pull: ${applied.conflicts} conflict(s) logged`);
+    if (applied.parked) {
+      this.log.warn(
+        `pull: ${applied.parked} entr${applied.parked === 1 ? 'y' : 'ies'} set aside; the rest of the queue carried on`,
+      );
+    }
   }
 
   /**
