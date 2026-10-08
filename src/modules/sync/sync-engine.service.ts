@@ -10,6 +10,14 @@ import type { ApplyResult, OutboxEntry, SyncStatus } from './sync.types';
 
 type Tx = Prisma.TransactionClient;
 
+/// Postgres' own five-character error code, which Prisma carries in `meta`
+/// for a raw query and spells into the message otherwise.
+function sqlState(err: any): string {
+  const fromMeta = err?.meta?.code;
+  if (typeof fromMeta === 'string') return fromMeta;
+  return /Code: `(\d{5})`/.exec(String(err?.message ?? ''))?.[1] ?? '';
+}
+
 /**
  * Transport-agnostic core of the sync engine. Reads/writes the outbox and
  * applies peer changes with last-write-wins + conflict logging. Both the
@@ -131,6 +139,10 @@ export class SyncEngineService {
     let parked = 0;
     let throughId = 0n;
     const landed: OutboxEntry[] = [];
+    /// Set aside during this very batch. Retrying them at the end of it would
+    /// be asking the same question a second apart, and would make `attempts`
+    /// count rounds of the loop rather than real chances to land.
+    const justParked = new Set<bigint>();
     for (const e of entries) {
       const res = await this.applyWithRecovery(e, peerNode);
       if (res === 'applied') {
@@ -144,19 +156,219 @@ export class SyncEngineService {
         conflicts++;
       } else if (res === 'parked') {
         parked++;
+        justParked.add(e.id);
       }
-      // Always. An entry that could not land is parked, not retried in place:
-      // the cursor moving on is the whole point, because everything behind it
-      // is somebody's order.
+      // The cursor moves on whatever happened: an entry that could not land is
+      // parked, not retried in place, because everything behind it in the
+      // queue is somebody's order.
       throughId = e.id;
-      await this.unpark(e.id).catch(() => undefined);
+      // A later delivery of the same change is the commonest way a parked
+      // entry comes good — but only when this one actually landed. Unparking
+      // after parking would throw away what was just set aside.
+      if (res !== 'parked') await this.unpark(e.id).catch(() => undefined);
     }
     this.announce(landed);
-    // Something that failed earlier may be applicable now — the row it was
+    // Something set aside earlier may be applicable now — the row it was
     // waiting for could be in the batch that just landed.
-    if (await this.hasParked()) await this.retryParked(peerNode).catch(() => undefined);
+    if (await this.hasParked()) {
+      await this.retryParked(peerNode, justParked).catch(() => undefined);
+    }
     return { applied, conflicts, parked, throughId };
   }
+
+  /**
+   * Set aside an entry this box cannot land, and keep the queue moving.
+   *
+   * Apply used to stop here and retry the same row forever, so one bad row
+   * froze a cafe's whole feed — orders, payments, menu — for days. Three times
+   * in three months, three different causes: 42703 in September, 23505 on
+   * 7 October, 23503 on 8 October. The queue is strictly ordered, so anything
+   * behind the stuck row waits with it, and all of it is somebody's order.
+   *
+   * Nothing is discarded: the whole entry is kept with the error that refused
+   * it, and retried after every later batch and on every reconnect. The cost
+   * is that this row is out of order with respect to the ones after it, which
+   * is the right way round — last-write-wins settles the order when it does
+   * land, and a late row beats a stopped cafe.
+   */
+  private async park(e: OutboxEntry, err: any): Promise<void> {
+    const code = sqlState(err);
+    const message: string = err?.meta?.message ?? err?.message ?? String(err);
+    await this.prisma.$executeRawUnsafe(
+      `INSERT INTO sync_parked
+         (entry_id, table_name, row_pk, op, payload, row_version, origin, occurred_at,
+          error_code, error_message)
+       VALUES ($1::bigint, $2, $3, $4, $5::jsonb, $6, $7, $8::timestamptz, $9, $10)
+       ON CONFLICT (entry_id) DO UPDATE
+         SET attempts = sync_parked.attempts + 1,
+             last_seen_at = now(),
+             error_code = EXCLUDED.error_code,
+             error_message = EXCLUDED.error_message`,
+      e.id.toString(),
+      e.tableName,
+      e.rowPk,
+      e.op,
+      e.payload ? JSON.stringify(e.payload) : null,
+      e.rowVersion,
+      e.origin,
+      e.occurredAt.toISOString(),
+      code || null,
+      message,
+    );
+    this.log.warn(
+      `apply: parked entry ${e.id} (${e.tableName}${code ? ', ' + code : ''}): ${message}`,
+    );
+  }
+
+  /// An entry that has landed is no longer parked. Called for every entry,
+  /// because a later delivery of the same change is the commonest way a parked
+  /// one comes good.
+  private async unpark(entryId: bigint): Promise<void> {
+    await this.prisma.$executeRawUnsafe(
+      `DELETE FROM sync_parked WHERE entry_id = $1::bigint`,
+      entryId.toString(),
+    );
+  }
+
+  /// Cheap enough to ask after every batch; usually false.
+  private async hasParked(): Promise<boolean> {
+    const [row] = await this.prisma.$queryRawUnsafe<{ n: number }[]>(
+      `SELECT count(*)::int AS n FROM sync_parked`,
+    );
+    return (row?.n ?? 0) > 0;
+  }
+
+  /** How many entries are set aside waiting to be retried. */
+  async parkedCount(): Promise<number> {
+    const [row] = await this.prisma.$queryRawUnsafe<{ n: number }[]>(
+      `SELECT count(*)::int AS n FROM sync_parked`,
+    );
+    return row?.n ?? 0;
+  }
+
+  /**
+   * Try everything set aside, oldest first.
+   *
+   * Oldest first because that is the order they were written in: a parent
+   * parked before its child gets its turn first, and the child then finds what
+   * it needs. Anything still refused simply stays parked with one more attempt
+   * against it — this must never throw, because it runs after a batch that has
+   * already succeeded.
+   */
+  async retryParked(peerNode = this.cfg.peerNode, skip = new Set<bigint>()): Promise<number> {
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT entry_id, table_name, row_pk, op, payload, row_version, origin, occurred_at
+         FROM sync_parked ORDER BY entry_id ASC LIMIT 200`,
+    );
+    let landed = 0;
+    const freed: OutboxEntry[] = [];
+    for (const row of rows) {
+      if (skip.has(BigInt(row.entry_id))) continue;
+      const entry: OutboxEntry = {
+        id: BigInt(row.entry_id),
+        tableName: row.table_name,
+        rowPk: row.row_pk,
+        op: row.op,
+        payload: row.payload,
+        rowVersion: row.row_version,
+        origin: row.origin,
+        occurredAt: new Date(row.occurred_at),
+      };
+      const res = await this.applyWithRecovery(entry, peerNode);
+      if (res === 'parked') continue;
+      await this.unpark(entry.id);
+      landed++;
+      if (res === 'applied' || res === 'salvaged') freed.push(entry);
+    }
+    if (landed) {
+      this.log.log(`apply: ${landed} parked entr${landed === 1 ? 'y' : 'ies'} landed on retry`);
+      this.announce(freed);
+    }
+    return landed;
+  }
+
+  /**
+   * A row whose parent this box has never been sent (23503).
+   *
+   * This is the 8 October jam: the server made a delivery for an order another
+   * box of the same branch had written, and this box had never received the
+   * order — because the server only ever served it rows it had authored
+   * itself. The child cannot land, and nulling the reference is not available
+   * when the column is NOT NULL, as `deliveries.order_id` is.
+   *
+   * So ask the peer for the parent outright, apply it, then the child. Not an
+   * error at all once the row can be fetched.
+   *
+   * Depth-limited on purpose: a parent can be missing a parent of its own, and
+   * one level of that is worth following, while a chain is a sign the peer is
+   * serving something stranger than a gap.
+   */
+  private async applyAfterFetchingParent(
+    e: OutboxEntry,
+    peerNode: string,
+    err: any,
+    depth = 0,
+  ): Promise<boolean> {
+    if (!this.fetchRow || e.op === 'DELETE' || !e.payload || depth > 1) return false;
+    const message: string = err?.meta?.message ?? err?.message ?? '';
+    const m = /foreign key constraint "([^"]+)"/i.exec(message);
+    if (!m) return false;
+
+    const [ref] = await this.prisma.$queryRawUnsafe<
+      { child: string; parent: string }[]
+    >(
+      `SELECT a.attname AS child, confrelid::regclass::text AS parent
+         FROM pg_constraint c
+         JOIN unnest(c.conkey) WITH ORDINALITY k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+        WHERE c.conname = $1 AND c.contype = 'f' AND c.conrelid = $2::regclass
+        ORDER BY k.ord
+        LIMIT 1`,
+      m[1],
+      e.tableName,
+    );
+    if (!ref) return false;
+
+    const parentId = (e.payload as Record<string, unknown>)[ref.child];
+    if (typeof parentId !== 'string') return false;
+
+    const parent = await this.fetchRow(ref.parent, parentId);
+    if (!parent) return false;
+
+    // The parent may be missing a parent of its own; let it take the same
+    // route, once.
+    try {
+      await this.applyOne(parent, peerNode);
+    } catch (parentErr: any) {
+      const rescued = await this.applyAfterFetchingParent(
+        parent,
+        peerNode,
+        parentErr,
+        depth + 1,
+      ).catch(() => false);
+      if (!rescued) return false;
+    }
+
+    await this.applyOne(e, peerNode);
+    this.log.warn(
+      `apply: entry ${e.id} (${e.tableName}) needed ${ref.parent} ${parentId}, which this box had never been sent; fetched both`,
+    );
+    return true;
+  }
+
+  /**
+   * How to ask the peer for a row this box is missing.
+   *
+   * Set by the client, which owns the transport; the engine stays
+   * transport-agnostic, which is the whole point of the split. Absent in tests
+   * and against a peer with no such endpoint — and then a missing parent
+   * simply parks, which is the behaviour this replaces anyway.
+   */
+  setRowFetcher(fetch: (table: string, id: string) => Promise<OutboxEntry | null>): void {
+    this.fetchRow = fetch;
+  }
+
+  private fetchRow?: (table: string, id: string) => Promise<OutboxEntry | null>;
 
   /// One entry, with every recovery this box knows, and parking as the floor.
   ///
@@ -517,7 +729,22 @@ export class SyncEngineService {
     if (landed.length === 0) return;
     for (const handler of this.appliedHandlers) {
       try {
-        handler(landed);
+        // Handlers are declared as returning void and are asynchronous in
+        // practice — they fan out to websockets and read the order back. The
+        // try/catch only ever covered a synchronous throw; the promise they
+        // actually return was dropped, rejection and all, and an unhandled
+        // rejection ends the process. A box that dies is the most complete way
+        // for apply to stop, which is the one thing this must not do.
+        const running = handler(landed) as unknown;
+        if (
+          typeof running === 'object' &&
+          running !== null &&
+          typeof (running as PromiseLike<unknown>).then === 'function'
+        ) {
+          (running as PromiseLike<unknown>).then(undefined, (err: any) => {
+            this.log.warn(`applied handler failed: ${err?.message ?? err}`);
+          });
+        }
       } catch (err: any) {
         this.log.warn(`applied handler threw: ${err?.message ?? err}`);
       }
@@ -816,6 +1043,7 @@ export class SyncEngineService {
   async getStatus(): Promise<SyncStatus> {
     const [state] = await this.prisma.$queryRawUnsafe<any[]>(`SELECT * FROM sync_state WHERE id = 'singleton'`);
     const pending = await this.pendingCount();
+    const parked = await this.parkedCount();
     const [{ n: conflicts }] = await this.prisma.$queryRawUnsafe<any[]>(
       `SELECT count(*)::int AS n FROM sync_conflicts`,
     );
@@ -826,6 +1054,7 @@ export class SyncEngineService {
       enabled: this.cfg.enabled,
       online: state?.online ?? false,
       pendingOutbox: pending,
+      parked,
       lastPulledCursor: String(state?.last_pulled_cursor ?? 0),
       lastPushedId: String(state?.last_pushed_id ?? 0),
       lastOnlineAt: state?.last_online_at ?? null,

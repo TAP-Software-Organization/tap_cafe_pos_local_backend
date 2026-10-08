@@ -47,6 +47,8 @@ export interface PullResponse {
 export interface ApplyResult {
   applied: number;
   conflicts: number;
+  /** Entries this box could not land and has set aside to try again. */
+  parked: number;
   /** Highest entry id successfully processed (advance the cursor to here). */
   throughId: bigint;
   error?: string;
@@ -59,6 +61,8 @@ export interface SyncStatus {
   enabled: boolean;
   online: boolean;
   pendingOutbox: number;
+  /** Entries apply could not land and has set aside to retry. */
+  parked: number;
   lastPulledCursor: string;
   lastPushedId: string;
   lastOnlineAt: Date | null;

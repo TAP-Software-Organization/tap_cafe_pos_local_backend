@@ -101,6 +101,28 @@ export class SocketSyncTransport implements SyncTransport {
     this.reconnectHandler = handler;
   }
 
+  /**
+   * One row by primary key, over plain HTTP rather than the socket.
+   *
+   * Deliberately the same `GET /sync/rows` the HTTP transport uses: that is
+   * the endpoint the server half is building, and inventing a second way to
+   * ask the same question is how two sides drift apart. It is also a rare,
+   * one-off question — not worth a socket event and its own ack handling.
+   */
+  async fetchRow(table: string, id: string, branchId?: string): Promise<WireEntry | null> {
+    const branch = branchId ? `&branch=${encodeURIComponent(branchId)}` : '';
+    const url =
+      `${this.cfg.remoteUrl}/sync/rows` +
+      `?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}${branch}`;
+    const resp = await fetch(url, {
+      headers: { authorization: `Bearer ${this.cfg.branchToken}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+    const body = (await resp.json()) as { entry?: WireEntry | null };
+    return body?.entry ?? null;
+  }
+
   /** Emit with an ack, surfacing a peer-side error as a rejection. */
   private request<T>(event: string, payload: unknown): Promise<T> {
     const socket = this.socket;
