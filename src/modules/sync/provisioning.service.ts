@@ -52,6 +52,17 @@ export class ProvisioningService {
     }
 
     const body: any = await res.json().catch(() => ({}));
+    // The server answered and refused. Not the same as not reaching it: a box
+    // that cannot see the server is already not syncing and will be fine when
+    // the link returns, whereas this box has been told, by the server, that
+    // the binding it is asking for is not its own. It stops speaking for the
+    // branch it still holds until that is settled — which is the half of the
+    // 8 October incident that happened on this side.
+    if (!res.ok) {
+      await this.client.suspendAfterRefusedBinding(
+        body?.message ? `${res.status}: ${body.message}` : `HTTP ${res.status}`,
+      );
+    }
     if (res.status === 401) throw new UnauthorizedException(body?.message ?? 'Invalid username or password');
     if (!res.ok) throw new BadGatewayException(body?.message ?? `Provisioning failed (${res.status})`);
 
@@ -150,6 +161,10 @@ export class ProvisioningService {
       provisioned: !!provisioned?.branchId,
       branchId: provisioned?.branchId ?? this.cfg.branchId ?? null,
       branchName: provisioned?.branchName ?? null,
+      // Set when the server refused a binding and this box stopped syncing
+      // until it is bound again. The app shows it rather than leaving someone
+      // to wonder why a till that looks provisioned is not talking to anyone.
+      suspended: provisioned?.suspended ?? null,
       sync,
     };
   }

@@ -1,4 +1,5 @@
 import { PrismaClient, RoleScope } from '@prisma/client';
+import { unbindThisBox } from '../src/modules/sync/unbind-on-seed';
 import * as bcrypt from 'bcrypt';
 
 const prisma = new PrismaClient();
@@ -989,6 +990,8 @@ async function main() {
 }
 
 main()
+  // A seeded box must not go on speaking for the cafe it used to be bound to.
+  .then(() => unbindThisBox())
   .catch((e) => {
     // eslint-disable-next-line no-console
     console.error(e);
