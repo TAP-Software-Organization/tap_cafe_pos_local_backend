@@ -21,6 +21,12 @@ describe('SyncClientService provisioning file', () => {
     adoptNodeIdentity: async (nodeId: string, previous: string) => {
       adopted.push({ nodeId, previous });
     },
+    // Enough for a client that is allowed to start to get as far as dialling.
+    getCursor: async () => 0n,
+    pendingBatch: async () => [],
+    patchState: async () => undefined,
+    retryParked: async () => 0,
+    setRowFetcher: () => undefined,
   } as any;
   const notify = { start: async () => true, on: () => undefined } as any;
   const images = {} as any;
@@ -136,6 +142,110 @@ describe('SyncClientService provisioning file', () => {
 
       expect(cfg.selfNode).toBe('remote');
       expect(adopted).toEqual([]);
+    });
+  });
+
+  /// A box whose binding the server refused must stop speaking for the branch
+  /// it still holds.
+  ///
+  /// On 8 October one in exactly this state — refused binding, database
+  /// re-seeded under it — pushed demo rows over a real cafe's tenant and
+  /// branch. The token is kept: a refusal is often a mistyped password, and
+  /// the way back must not be thrown away with it.
+  describe('a box told it is not the box it thinks it is', () => {
+    it('stops syncing, and says why', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+
+      await client.suspendAfterRefusedBinding('400: not your branch');
+
+      expect(client.suspendedReason()).toBe('400: not your branch');
+    });
+
+    it('keeps the branch and the token, so a retry can still work', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+
+      await client.suspendAfterRefusedBinding('401: wrong password');
+
+      const onDisk = JSON.parse(readFileSync(path, 'utf8'));
+      expect(onDisk.branchId).toBe('11111111-1111-4111-8111-111111111111');
+      expect(onDisk.branchToken).toBe('from-file');
+    });
+
+    it('stays stopped across a restart', async () => {
+      // A suspension a restart undoes is not a suspension: the box would come
+      // back up and carry on pushing, which is the whole failure.
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      await new SyncClientService(engine, notify, images, cfgFor('client'))
+        .suspendAfterRefusedBinding('400: not your branch');
+
+      const afterRestart = new SyncClientService(engine, notify, images, cfgFor('client'));
+      await afterRestart.onModuleInit();
+
+      expect(afterRestart.suspendedReason()).toBe('400: not your branch');
+    });
+
+    /// `start()` says what it decided, which is the only way to watch this
+    /// without letting it run: a client that really dials keeps loops going
+    /// against an unreachable peer and the suite never finishes.
+    const whatStartDoes = () =>
+      new SyncClientService(engine, notify, images, {
+        ...cfgFor('client'),
+        // Syncing on, but with nowhere to dial: the suspension must be what
+        // stops it, and the next gate is what proves it would otherwise go on.
+        enabled: true,
+      } as SyncConfig).start();
+
+    it('refuses to start syncing at all', async () => {
+      // The flag is not the point; this is. A suspended box that still dialled
+      // out would go on pushing as the branch it used to be, which is the
+      // whole failure.
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      await new SyncClientService(engine, notify, images, cfgFor('client'))
+        .suspendAfterRefusedBinding('400: not your branch');
+
+      await expect(whatStartDoes()).resolves.toBe('suspended');
+    });
+
+    it('is the reason it stopped, and not some other one', async () => {
+      // Without a suspension the same client gets as far as the next gate.
+      // Asserting that distinguishes the suspension from a box that was never
+      // going to start anyway — which is what the test above would otherwise
+      // be measuring.
+      process.env.SYNC_CONFIG_PATH = configWith('11111111-1111-4111-8111-111111111111', 'f');
+
+      await expect(whatStartDoes()).resolves.toBe('unconfigured');
+    });
+
+    it('is lifted by a binding that works', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+      await client.suspendAfterRefusedBinding('401: wrong password');
+
+      client.applyProvisionedConfig({
+        branchId: '22222222-2222-4222-8222-222222222222',
+        branchToken: 'new-one',
+        branchName: 'Soltan Berkarar',
+      });
+
+      expect(client.suspendedReason()).toBeNull();
+      expect(JSON.parse(readFileSync(path, 'utf8')).suspended).toBeUndefined();
+    });
+
+    it('is not something a box with no binding can be', async () => {
+      // Nothing on disk to suspend, and nothing it could wrongly push.
+      process.env.SYNC_CONFIG_PATH = join(tmpdir(), 'sync-config.no-such-box.json');
+      const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+
+      await client.suspendAfterRefusedBinding('400: nope');
+
+      expect(client.suspendedReason()).toBeNull();
     });
   });
 

@@ -87,14 +87,26 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
    * after {@link stop} — provisioning switches branch mid-process by resetting
    * the database, pointing the config at the new branch, and calling this.
    */
-  async start() {
+  async start(): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
     if (this.cfg.role !== 'client' || !this.cfg.enabled) {
       this.log.log(`sync client disabled (role=${this.cfg.role}, enabled=${this.cfg.enabled})`);
-      return;
+      return 'disabled';
+    }
+    // Here rather than at the one call site in onModuleInit: restart() comes
+    // through this too, and a gate that only covers the first way in is not a
+    // gate. A successful binding clears the flag before restarting, so the
+    // box resumes the moment it is properly bound.
+    const suspended = this.suspendedReason();
+    if (suspended) {
+      this.log.error(
+        `sync client not started — this box was told to stop until it is bound again (${suspended}). ` +
+          'Provision it to resume.',
+      );
+      return 'suspended';
     }
     if (!this.cfg.remoteUrl || !this.cfg.branchToken) {
       this.log.warn('sync client not started: REMOTE_SYNC_URL / BRANCH_SYNC_TOKEN not set');
-      return;
+      return 'unconfigured';
     }
     this.stopped = false;
 
@@ -138,6 +150,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // and push up any locally-authored photo the remote is still missing.
     detached(this.log, 'image reconcile', this.images.reconcile());
     detached(this.log, 'image upload reconcile', this.images.reconcileUpstream());
+    return 'started';
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
@@ -156,6 +169,46 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     await this.start();
   }
 
+  /**
+   * The server was asked to bind this box to a branch and said no. Stop
+   * syncing until it says yes.
+   *
+   * Someone standing at this till is telling it that it is not the box it
+   * thinks it is. Until that is settled it must not go on speaking for the
+   * branch it used to hold: on 8 October a box in exactly this state — a
+   * refused binding, and a database that had been re-seeded under it — pushed
+   * demo rows over a real cafe's tenant and branch on the server.
+   *
+   * The token is kept, not deleted. It is the only way back to that branch if
+   * the refusal was a mistyped password, and the operator standing there will
+   * simply try again. The till itself keeps working; only the conversation
+   * with the server is paused.
+   *
+   * Written down, because a suspension that a restart undoes is not a
+   * suspension — the box would come back up pushing.
+   */
+  async suspendAfterRefusedBinding(reason: string): Promise<void> {
+    const persisted = this.readProvisioned();
+    if (persisted) {
+      fs.writeFileSync(
+        this.configPath(),
+        JSON.stringify({ ...persisted, suspended: reason }, null, 2),
+        'utf8',
+      );
+    }
+    this.log.error(
+      `sync: binding was refused (${reason}) — this box has stopped syncing until it is bound again. ` +
+        'Its branch and token are still on disk; provisioning successfully clears this.',
+    );
+    await this.stop();
+  }
+
+  /// Why this box is not syncing, when it has been told to stop until bound.
+  suspendedReason(): string | null {
+    const v = this.readProvisioned()?.suspended;
+    return typeof v === 'string' && v.length > 0 ? v : null;
+  }
+
   /** Persist a branch + token from provisioning and point the live config at
    *  it. Callers reset the database and call {@link restart} afterwards. */
   applyProvisionedConfig(c: {
@@ -170,6 +223,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Carried over rather than regenerated, so re-binding does not make the
     // server treat it as a new box and re-send everything it already has.
     const nodeId = this.readProvisioned()?.nodeId ?? this.cfg.selfNode;
+    // Written from `c`, not merged over what was there: a successful binding
+    // is what lifts a suspension, and carrying the old fields forward would
+    // carry that too.
     fs.writeFileSync(this.configPath(), JSON.stringify({ ...c, nodeId }, null, 2), 'utf8');
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
@@ -181,7 +237,12 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   /** The persisted provisioning record (branch id/name), or null if the box
    *  has never been provisioned through the app. */
-  readProvisioned(): { branchId?: string; branchName?: string; nodeId?: string } | null {
+  readProvisioned(): {
+    branchId?: string;
+    branchName?: string;
+    nodeId?: string;
+    suspended?: string;
+  } | null {
     try {
       return JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
     } catch {
