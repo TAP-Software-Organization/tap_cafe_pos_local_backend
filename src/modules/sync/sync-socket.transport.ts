@@ -134,7 +134,16 @@ export class SocketSyncTransport implements SyncTransport {
       `${this.cfg.remoteUrl}/sync/rows` +
       `?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}${branch}`;
     const resp = await fetch(url, {
-      headers: { authorization: `Bearer ${this.cfg.branchToken}` },
+      headers: {
+        authorization: `Bearer ${this.cfg.branchToken}`,
+        // This one request goes out over HTTP rather than the socket, so it
+        // misses the handshake that would otherwise say both of these. The
+        // schema matters as much as the name: without it the peer sends
+        // columns this box has not migrated to yet, and the row it was asked
+        // for arrives in a form that cannot be applied.
+        'x-sync-node': this.cfg.selfNode,
+        ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
+      },
       signal: AbortSignal.timeout(10_000),
     });
     if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
