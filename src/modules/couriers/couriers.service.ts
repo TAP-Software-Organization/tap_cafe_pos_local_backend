@@ -140,12 +140,29 @@ export class CouriersService {
   async assign(ctx: RequestContext, orderId: string, courierId: string) {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, branchId: ctx.branchId },
-      select: { id: true, branchId: true, tableId: true, orderType: true, orderStatus: true },
+      select: {
+        id: true,
+        branchId: true,
+        tableId: true,
+        orderType: true,
+        orderStatus: true,
+        sentAt: true,
+      },
     });
     if (!order) throw new NotFoundException('Order not found');
     if (order.orderType !== 'DELIVERY') throw new BadRequestException('Not a delivery order');
     if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') {
       throw new BadRequestException('Order is already closed');
+    }
+    // A courier was being handed orders nobody had accepted yet — the guest's
+    // request, sitting at PENDING — and told to come and collect them. Read
+    // off sentAt rather than a list of statuses: whatever the order does
+    // afterwards, the kitchen having it is the thing that makes a delivery
+    // real, and all three ways an order reaches the kitchen stamp it.
+    if (!order.sentAt) {
+      throw new BadRequestException(
+        'This order has not gone to the kitchen yet — there is nothing to collect',
+      );
     }
 
     const courier = await this.prisma.courier.findFirst({
