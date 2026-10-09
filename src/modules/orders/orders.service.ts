@@ -1487,16 +1487,27 @@ export class OrdersService {
     // Saying it twice is what two people with two devices do. The second one
     // is not an error, and the first time stands — that is when the guest
     // actually got their food.
-    if (order.orderStatus === 'SERVED') return order;
+    if (order.servedAt || order.orderStatus === 'SERVED') return order;
 
     if (order.orderType === 'DELIVERY') {
       httpFail(400, 'A delivery is handed over by the courier, not here');
     }
-    this.requireStatus(order, HANDOVER_STATUSES, 'This order is not out for serving');
+    // Takeaway gets paid at the counter while the food is still cooking, and
+    // paying closes the order — so by the time the bag goes over the counter
+    // the status is already CLOSED. The handover is still worth recording, but
+    // only in servedAt: there is one status field, and a bill that is paid is
+    // the more important thing for it to say.
+    const alreadyPaidFor = order.orderStatus === 'CLOSED';
+    if (!alreadyPaidFor) {
+      this.requireStatus(order, HANDOVER_STATUSES, 'This order is not out for serving');
+    }
 
     const served = await this.prisma.order.update({
       where: { id: order.id },
-      data: { orderStatus: 'SERVED', servedAt: new Date() },
+      data: {
+        servedAt: new Date(),
+        ...(alreadyPaidFor ? {} : { orderStatus: 'SERVED' as const }),
+      },
       include: ORDER_INCLUDE,
     });
     await this.notifyOrderChanged(served, 'ORDER_UPDATED', served);

@@ -104,6 +104,48 @@ describe('marking an order handed over', () => {
     await markServed(orderId).expect(201);
   });
 
+  /// Takeaway at the counter: the money comes first, the bag later.
+  const payInFull = async (orderId: string) => {
+    await request(server())
+      .post(`/orders/${orderId}/bill`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+    const { total } = await reload(orderId);
+    await request(server())
+      .post(`/orders/${orderId}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'CASH', amount: Number(total) })
+      .expect(201);
+  };
+
+  it('records the handover of a takeaway already paid for', async () => {
+    // The usual counter sequence, and the one that made a plain status check
+    // useless: paying closes the order while the food is still being packed,
+    // so the bag always goes over the counter after CLOSED.
+    const orderId = await openOrder('TAKEAWAY');
+    await payInFull(orderId);
+    expect((await reload(orderId)).orderStatus).toBe('CLOSED');
+
+    await markServed(orderId).expect(201);
+
+    const handed = await reload(orderId);
+    expect(handed.servedAt).toBeInstanceOf(Date);
+    // Still CLOSED: the bill is paid, and that is the more important thing for
+    // the one status field to say.
+    expect(handed.orderStatus).toBe('CLOSED');
+  });
+
+  it('keeps the handover time on a paid order pressed twice', async () => {
+    const orderId = await openOrder('TAKEAWAY');
+    await payInFull(orderId);
+    await markServed(orderId).expect(201);
+    const first = (await reload(orderId)).servedAt;
+
+    await markServed(orderId).expect(201);
+
+    expect((await reload(orderId)).servedAt).toEqual(first);
+  });
+
   it('refuses an order nobody has accepted yet', async () => {
     const orderId = await openOrder();
     await fixture.prisma.order.update({
