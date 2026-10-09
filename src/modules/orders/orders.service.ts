@@ -18,6 +18,7 @@ import {
   UnmetPromotion,
   unmetPromotions,
 } from '../promotions/promotion-engine';
+import { discountByLine, offersByLine } from '../promotions/line-discounts';
 import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
@@ -1300,6 +1301,7 @@ export class OrdersService {
       subtotal: money(order.subtotal),
     });
     const selection = this.selectBillLines(order, dto.lines, applied);
+    const lineOffers = offersByLine(applied);
 
     // The two names the bill carries. One query for both: at a counter the
     // waiter and the cashier are often the same person, and the set collapses.
@@ -1364,6 +1366,16 @@ export class OrdersService {
         quantity,
         unitPrice: i.unitPrice.toFixed(2),
         totalPrice: round2(money(i.unitPrice).mul(quantity)).toFixed(2),
+        // What each offer took off this dish, by its own name. Scaled to the
+        // part of the line on this paper: a table splitting a bill takes the
+        // discount of the dishes it is paying for, not a share of the order's
+        // by weight of money.
+        discounts: (lineOffers.get(i.id) ?? [])
+          .map((off) => ({
+            label: named(off.promotion, lang),
+            amount: round2(off.amount.mul(quantity).div(i.quantity)).toFixed(2),
+          }))
+          .filter((off) => Number(off.amount) > 0),
         details: [
           ...i.extras.map((e) => `+ ${named(e, lang)}`),
           ...i.comboSlots.flatMap((slot) =>
@@ -2397,6 +2409,27 @@ export class OrdersService {
           billable,
           subtotal,
         });
+
+        // What each line came down to, stored with the line. The engine shares
+        // an item-scope offer out over the dishes it came off, and that
+        // attribution used to die with the evaluation — leaving the card and
+        // the paper able to print only the gross price of a dish an offer had
+        // already made cheaper.
+        //
+        // Only lines whose figure actually moved are written: every update to
+        // a synced table puts a row in the outbox, and a reprice that touched
+        // every line of every order would push the same numbers across the
+        // wire all day.
+        const lineDiscounts = discountByLine(applied);
+        for (const item of order.items) {
+          const next = lineDiscounts.get(item.id) ?? ZERO;
+          if (!money(item.discountAmount).equals(next)) {
+            await tx.orderItem.update({
+              where: { id: item.id },
+              data: { discountAmount: next },
+            });
+          }
+        }
 
         // Rewrite the ledger for this order to match the fresh evaluation.
         await tx.orderPromotion.deleteMany({ where: { orderId } });

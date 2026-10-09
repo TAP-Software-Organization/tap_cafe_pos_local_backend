@@ -1360,3 +1360,84 @@ describe('who is on the bill', () => {
   });
 
 });
+
+/// A guest reading a receipt saw the kebab at its gross price and, somewhere
+/// below, a lump marked "Discount". Nothing on the paper said which dish the
+/// money had come off.
+describe('what an offer took off a dish', () => {
+  const linesOf = (overrides: Partial<Parameters<typeof buildReceipt>[0]>) =>
+    visibleLines(receipt(overrides));
+
+  it('prints under the dish, with the money in its column', () => {
+    const text = linesOf({
+      items: [
+        {
+          name: 'Lemonade',
+          quantity: 2,
+          unitPrice: '22.00',
+          totalPrice: '44.00',
+          details: [],
+          discounts: [{ label: 'Drinks -20%', amount: '8.80' }],
+        },
+      ],
+      subtotal: '44.00',
+      discountTotal: '8.80',
+      total: '39.60',
+    });
+
+    const offer = text.find((l) => l.includes('Drinks -20%'));
+    expect(offer).toBeDefined();
+    expect(offer).toContain('-8.80');
+    // Under the dish it came off, not somewhere else on the roll.
+    expect(text.indexOf(offer!)).toBeGreaterThan(
+      text.findIndex((l) => l.includes('Lemonade')),
+    );
+  });
+
+  it('leaves the dish price gross, so the column still adds up', () => {
+    const text = linesOf({
+      items: [
+        {
+          name: 'Lemonade',
+          quantity: 2,
+          unitPrice: '22.00',
+          totalPrice: '44.00',
+          details: [],
+          discounts: [{ label: 'Drinks -20%', amount: '8.80' }],
+        },
+      ],
+      subtotal: '44.00',
+      discountTotal: '8.80',
+      total: '39.60',
+    });
+
+    expect(text.some((l) => l.includes('Lemonade') && l.includes('44.00'))).toBe(true);
+  });
+
+  it('gives two offers on one dish a line each', () => {
+    const text = linesOf({
+      items: [
+        {
+          name: 'Lemonade',
+          quantity: 2,
+          unitPrice: '22.00',
+          totalPrice: '44.00',
+          details: [],
+          discounts: [
+            { label: 'Drinks -20%', amount: '8.80' },
+            { label: 'Happy hour', amount: '2.00' },
+          ],
+        },
+      ],
+    });
+
+    expect(text.filter((l) => l.includes('-8.80')).length).toBe(1);
+    expect(text.filter((l) => l.includes('-2.00')).length).toBe(1);
+  });
+
+  it('prints nothing extra for a dish no offer reached', () => {
+    const text = linesOf({});
+
+    expect(text.some((l) => l.trim().startsWith('-'))).toBe(false);
+  });
+});
