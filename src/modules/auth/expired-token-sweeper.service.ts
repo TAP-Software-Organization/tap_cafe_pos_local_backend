@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { detached } from '../../common/detached';
 
 /// Throws away refresh tokens that have outlived their day.
 ///
@@ -25,8 +26,11 @@ export class ExpiredTokenSweeper implements OnModuleInit, OnModuleDestroy {
     // Once at boot as well: a till is restarted far more often than it is left
     // running for a day, and a box that is power-cycled nightly would
     // otherwise never reach the first tick.
-    void this.sweep();
-    this.timer = setInterval(() => void this.sweep(), this.everyMs);
+    detached(this.logger, 'token sweep', this.sweep());
+    this.timer = setInterval(
+      () => detached(this.logger, 'token sweep', this.sweep()),
+      this.everyMs,
+    );
     // Never the reason the process stays alive.
     this.timer.unref?.();
   }

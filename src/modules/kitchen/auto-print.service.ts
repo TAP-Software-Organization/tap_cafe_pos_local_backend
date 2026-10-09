@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { KitchenService } from './kitchen.service';
+import { detached } from '../../common/detached';
 
 /// How long the order has to sit still before its ticket goes out.
 ///
@@ -53,7 +54,7 @@ export class AutoPrintService implements OnModuleInit {
 
   onModuleInit(): void {
     setInterval(() => {
-      void this.sweep();
+      detached(this.logger, 'auto-print sweep', this.sweep());
     }, SWEEP_INTERVAL_MS).unref();
   }
 
@@ -69,7 +70,10 @@ export class AutoPrintService implements OnModuleInit {
 
     const timer = setTimeout(() => {
       this.pending.delete(orderId);
-      void this.flush(orderId);
+      // Printing can fail for reasons nobody is waiting on — a till whose
+      // printer IP points at nothing will refuse the connection — and an
+      // unowned rejection ends the process.
+      detached(this.logger, `auto-print order ${orderId}`, this.flush(orderId));
     }, delayMs);
     timer.unref();
     this.pending.set(orderId, timer);
@@ -140,7 +144,7 @@ export class AutoPrintService implements OnModuleInit {
       // state, and this is a continuation of the same failed run.
       const timer = setTimeout(() => {
         this.pending.delete(orderId);
-        void this.flush(orderId);
+        detached(this.logger, `auto-print retry ${orderId}`, this.flush(orderId));
       }, delay);
       timer.unref();
       this.pending.set(orderId, timer);
