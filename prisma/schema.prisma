@@ -55,6 +55,14 @@ enum OrderStatus {
   SENT_TO_KITCHEN
   COOKING
   READY
+  /// The food has left the pass: a waiter handed a dine-in order over, or a
+  /// cashier handed a takeaway across the counter. Before the bill is paid —
+  /// that is what makes it its own step rather than part of CLOSED.
+  ///
+  /// Nothing on this box writes it yet. The server holds the value back from
+  /// boxes that have not run this migration, so writing it before every box
+  /// of a branch has it would fail their apply with 22P02 (card #89).
+  SERVED
   OUT_FOR_DELIVERY
   DELIVERED
   CLOSED
@@ -897,6 +905,11 @@ model Order {
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   sentAt          DateTime? @map("sent_at") @db.Timestamptz(6)
   readyAt         DateTime? @map("ready_at") @db.Timestamptz(6)
+  /// When the food left the pass — a waiter handed a dine-in order over, or a
+  /// cashier handed a takeaway across the counter. Before payment: the gap
+  /// between this and readyAt is what tells a cafe its food is going cold on
+  /// the pass.
+  servedAt        DateTime? @map("served_at") @db.Timestamptz(6)
   /// When the guest asked for the bill. Set by POST /orders/:id/bill, which
   /// also prints the receipt. Null means nobody has asked yet.
   billRequestedAt DateTime? @map("bill_requested_at") @db.Timestamptz(6)

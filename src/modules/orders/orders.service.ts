@@ -70,6 +70,23 @@ const SERVEABLE_STATUSES = [
   'READY',
   'OUT_FOR_DELIVERY',
 ];
+/// From which states the *whole order* can be handed to the guest.
+///
+/// Named at arm's length from SERVEABLE_STATUSES above on purpose: that one
+/// is about a single line being carried to the table, this one about the
+/// order being over the counter and done with. Two constants a letter apart
+/// would be read as a typo by the next person, and one of them would quietly
+/// get "fixed".
+///
+/// Deliberately not just READY. The box only reaches READY when the kitchen
+/// screen says every dish is done, and a cafe that does not use the screen
+/// would never get there — leaving its staff unable to record something they
+/// have plainly just done. PENDING is excluded because nobody has accepted
+/// the order yet, and the closed states because it is over. OUT_FOR_DELIVERY
+/// is absent for the same reason a delivery is refused outright: a courier
+/// hands that one over, not anybody here.
+const HANDOVER_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+
 const CANCELLABLE_STATUSES = [
   'PENDING',
   'OPEN',
@@ -1448,6 +1465,53 @@ export class OrdersService {
     });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
+  }
+
+  /**
+   * The food has left the pass: a waiter handed a dine-in order to the table,
+   * or a cashier handed a takeaway across the counter.
+   *
+   * Until now the only thing that happened after READY was payment, so a
+   * ready ticket sat on the pass until somebody took the money and the
+   * kitchen's pickup column never emptied on purpose. Handing food over and
+   * being paid for it are different events, minutes or an hour apart, and a
+   * kitchen needs the first one.
+   *
+   * Nothing clears the pickup column by hand: it lists orders that are still
+   * SENT_TO_KITCHEN, COOKING or READY, so this transition takes the ticket
+   * off it by being what it is.
+   */
+  async markServed(ctx: RequestContext, orderId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+
+    // Saying it twice is what two people with two devices do. The second one
+    // is not an error, and the first time stands — that is when the guest
+    // actually got their food.
+    if (order.servedAt || order.orderStatus === 'SERVED') return order;
+
+    if (order.orderType === 'DELIVERY') {
+      httpFail(400, 'A delivery is handed over by the courier, not here');
+    }
+    // Takeaway gets paid at the counter while the food is still cooking, and
+    // paying closes the order — so by the time the bag goes over the counter
+    // the status is already CLOSED. The handover is still worth recording, but
+    // only in servedAt: there is one status field, and a bill that is paid is
+    // the more important thing for it to say.
+    const alreadyPaidFor = order.orderStatus === 'CLOSED';
+    if (!alreadyPaidFor) {
+      this.requireStatus(order, HANDOVER_STATUSES, 'This order is not out for serving');
+    }
+
+    const served = await this.prisma.order.update({
+      where: { id: order.id },
+      data: {
+        servedAt: new Date(),
+        ...(alreadyPaidFor ? {} : { orderStatus: 'SERVED' as const }),
+      },
+      include: ORDER_INCLUDE,
+    });
+    await this.notifyOrderChanged(served, 'ORDER_UPDATED', served);
+    return served;
   }
 
   async cancelOrder(ctx: RequestContext, orderId: string, dto: CancelOrderDto) {

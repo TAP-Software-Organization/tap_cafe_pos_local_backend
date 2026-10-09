@@ -253,6 +253,22 @@ export class OrdersController {
     return this.ordersService.acceptOrder(ctx, id);
   }
 
+  @Post(':id/served')
+  // The same right as taking and changing an order: this is the floor's own
+  // work, done by whoever is standing in front of the guest. A separate
+  // permission can be carved out later if a cafe ever wants a role that may
+  // take orders but not hand them over; none does today.
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary:
+      'Mark an order handed to the guest — a waiter serves a table, a cashier ' +
+      'hands over a takeaway. Clears it from the kitchen pickup column, and ' +
+      'does not wait for payment.',
+  })
+  markServed(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.ordersService.markServed(ctx, id);
+  }
+
   @Post(':id/accept-items')
   @RequirePermission('orders.create')
   @ApiOperation({
