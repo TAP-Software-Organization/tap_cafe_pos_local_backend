@@ -1,0 +1,12 @@
+-- Card #72 / A-01: one order-status vocabulary, codes unchanged, one value added.
+--
+-- SERVED sits between READY and CLOSED: the waiter marks a dine-in order served,
+-- the cashier marks a takeaway handed over, and the ticket leaves the pass
+-- before the bill is paid (A-06, card #73).
+--
+-- orders syncs both ways and a box without SERVED fails on the first row that
+-- carries it (22P02). So this migration has the SAME NAME on both backends, and
+-- the server holds the value back from boxes below it (HELD_ENUM_VALUES in
+-- box-schema.ts, card #89): such a box is served READY instead, and server code
+-- writes SERVED only once every live box of the branch has this migration.
+ALTER TYPE "OrderStatus" ADD VALUE IF NOT EXISTS 'SERVED' AFTER 'READY';
