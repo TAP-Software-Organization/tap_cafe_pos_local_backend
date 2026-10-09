@@ -8,6 +8,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Request } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../types/request-context';
+import { readBoxBinding } from '../box-binding';
 
 /**
  * Who is making this request — checked against the database, not taken on
@@ -48,9 +49,35 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired token');
     }
 
+    this.sameBinding(payload);
     await this.stillHolds(payload);
     (request as unknown as { context: RequestContext }).context = payload;
     return true;
+  }
+
+  /**
+   * Is this session from the binding this box is on now?
+   *
+   * Binding a box to a cafe replaces everything in it. A tablet left signed
+   * in from before must not carry on as whoever it used to be — on 8 October
+   * one did, straight into a different restaurant's console.
+   *
+   * The database check below catches most of that on its own, because the
+   * wipe takes the users with it. This catches what it cannot: a re-bind to
+   * the *same* cafe, where the snapshot brings the same people back under
+   * the same ids and a stale token would look perfectly valid.
+   *
+   * Lenient where there is nothing to compare: a box never bound through the
+   * app has no binding id, and neither do tokens minted before this existed.
+   * Those are let through rather than logging a whole cafe out at upgrade —
+   * the first bind after it settles the matter for good.
+   */
+  private sameBinding(ctx: RequestContext): void {
+    const current = readBoxBinding().bindingId;
+    if (!current || !ctx.bnd) return;
+    if (ctx.bnd !== current) {
+      throw new UnauthorizedException('This till has been bound to a branch again — sign in');
+    }
   }
 
   /**
