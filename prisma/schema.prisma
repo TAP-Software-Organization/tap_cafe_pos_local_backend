@@ -970,6 +970,10 @@ model OrderItem {
   quantity         Int               @default(1)
   unitPrice        Decimal           @map("unit_price") @db.Decimal(10, 2)
   totalPrice       Decimal           @map("total_price") @db.Decimal(10, 2)
+  /// What the offers on this order took off THIS line, already shared out by
+  /// the promotion engine. Item-scope only: an order-scope offer belongs to no
+  /// dish and stays in the order's discount_total.
+  discountAmount   Decimal           @default(0) @map("discount_amount") @db.Decimal(10, 2)
   note             String?           @db.VarChar(250)
   kitchenStatus    KitchenItemStatus @default(PENDING) @map("kitchen_status")
   /// When a cook took this line, and when they put it up.

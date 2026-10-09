@@ -539,6 +539,21 @@ function itemRows(
   );
 }
 
+/// What an offer took off the item above: indented like a detail, but with
+/// the money in the last column — the one a guest runs a finger down.
+function discountRows(label: string, amount: string): string[] {
+  const chunks = wrap(sanitize(label), COLS[0] - PAD - 2);
+  if (chunks.length === 0) chunks.push('');
+  return chunks.map((chunk, index, all) =>
+    framed([
+      cell(`  ${chunk}`, COLS[0], 'left'),
+      cell('', COLS[1], 'right'),
+      cell('', COLS[2], 'right'),
+      cell(index === all.length - 1 ? amount : '', COLS[3], 'right'),
+    ]),
+  );
+}
+
 /// A line under an item — an extra, or a combo slot — indented in the name
 /// column with the figure columns left empty.
 function detailRows(text: string): string[] {
@@ -1064,6 +1079,14 @@ export interface ReceiptParams {
     unitPrice: string;
     totalPrice: string;
     details: string[];
+    /// What the offers on this order took off THIS dish, under the name each
+    /// offer had when it applied. A guest who can see "-2.00" under the kebab
+    /// can tie the discount at the bottom of the paper to the food above it;
+    /// before, they were two unconnected figures on one receipt.
+    ///
+    /// The dish's own money column stays gross, so it still adds up to the
+    /// subtotal printed below it.
+    discounts?: { label: string; amount: string }[];
   }[];
   /// Set on a delivery order; printed under the header so the courier has it.
   deliveryAddress?: string | null;
@@ -1171,6 +1194,11 @@ export function composeReceipt(params: ReceiptParams): {
     }
     for (const detail of item.details) {
       for (const row of detailRows(detail)) sheet.add('items', dress(itemStyle, row));
+    }
+    for (const off of item.discounts ?? []) {
+      for (const row of discountRows(off.label, `-${off.amount}`)) {
+        sheet.add('items', dress(itemStyle, row));
+      }
     }
   });
 
