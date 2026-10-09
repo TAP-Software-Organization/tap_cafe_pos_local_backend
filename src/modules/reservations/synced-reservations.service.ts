@@ -3,6 +3,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { ReservationsService } from './reservations.service';
+import { detached } from '../../common/detached';
 
 /// Announces bookings that arrive by replication rather than through the API.
 ///
@@ -22,7 +23,13 @@ export class SyncedReservationsService implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
-    this.engine.onApplied((entries) => void this.announce(entries));
+    // Not `void`: the engine checks whether a handler handed back a promise
+    // so it can catch what goes wrong in it, and `void` hands back undefined —
+    // which left every failure in here unowned, and an unowned rejection ends
+    // the process.
+    this.engine.onApplied((entries) =>
+      detached(this.log, 'announce applied reservations', this.announce(entries)),
+    );
   }
 
   private async announce(entries: OutboxEntry[]): Promise<void> {
