@@ -8,6 +8,7 @@ import * as path from 'path';
 import dayjs from 'dayjs';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
+import { readBoxBinding } from '../../common/box-binding';
 
 export interface TokenPair {
   accessToken: string;
@@ -170,6 +171,9 @@ export class AuthService {
       tenantId: chosen.tenantId,
       branchId: effectiveBranchId,
       roleId: chosen.roleId,
+      // Stamped with the binding this session belongs to, so that binding
+      // the box to a cafe ends it.
+      ...(readBoxBinding().bindingId ? { bnd: readBoxBinding().bindingId! } : {}),
     };
 
     const accessToken = await this.jwtService.signAsync(payload);
@@ -183,14 +187,7 @@ export class AuthService {
   /// keeps it in sync-config.json (which overrides env); otherwise it comes
   /// from SYNC_BRANCH_ID. Same resolution the sync client uses.
   private localBranchId(): string | null {
-    try {
-      const p = process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
-      const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (c.branchId) return String(c.branchId);
-    } catch {
-      // no provisioned config — fall back to env
-    }
-    return process.env.SYNC_BRANCH_ID || null;
+    return readBoxBinding().branchId ?? process.env.SYNC_BRANCH_ID ?? null;
   }
 
   private async issueRefreshToken(userId: string): Promise<string> {

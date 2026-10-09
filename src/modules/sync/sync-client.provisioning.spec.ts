@@ -99,6 +99,33 @@ describe('SyncClientService provisioning file', () => {
       expect(second.selfNode).toBe(first.selfNode);
     });
 
+    it('gets a fresh binding id every time it is bound', async () => {
+      // This is what ends the sessions. Binding replaces everything in the
+      // box, and every token it has issued carries the binding it was issued
+      // under — carry the old id forward and a tablet left signed in goes on
+      // working against a cafe that is no longer there.
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+
+      client.applyProvisionedConfig({
+        branchId: '22222222-2222-4222-8222-222222222222',
+        branchToken: 'first',
+      });
+      const first = JSON.parse(readFileSync(path, 'utf8')).bindingId;
+
+      client.applyProvisionedConfig({
+        branchId: '22222222-2222-4222-8222-222222222222',
+        branchToken: 'second',
+      });
+      const second = JSON.parse(readFileSync(path, 'utf8')).bindingId;
+
+      expect(first).toMatch(/^[0-9a-f-]{36}$/);
+      // The same cafe twice: the people come back under the same ids and
+      // every other check passes, so this is the only thing that notices.
+      expect(second).not.toBe(first);
+    });
+
     it('keeps its name when the box is bound to another restaurant', async () => {
       // A till moved to another cafe is the same till. Regenerating here would
       // make the server treat it as a box it has never met and re-send the

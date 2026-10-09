@@ -7,4 +7,9 @@ export interface RequestContext {
   tenantId: string;
   branchId: string;
   roleId: string;
+  /// Which binding of this box the session belongs to. Absent on a box that
+  /// has never been bound through the app, and on tokens minted before this
+  /// existed — both are let through, because there is nothing to disagree
+  /// with. The first bind after that settles it for good.
+  bnd?: string;
 }

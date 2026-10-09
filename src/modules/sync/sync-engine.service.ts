@@ -885,6 +885,11 @@ export class SyncEngineService {
    * connection re-fetches a freshly provisioned branch from zero. Sync
    * bookkeeping is cleared too — TRUNCATE does not fire the row-capture
    * trigger, so nothing is queued back to the remote as deletes.
+   *
+   * Sessions go with it, and that is deliberate rather than incidental:
+   * refresh_tokens is one of the tables swept below, so nobody can renew a
+   * session into a cafe that is no longer here. The access tokens already
+   * issued are handled by the binding id, which changes on every bind.
    */
   async resetForProvision(): Promise<void> {
     const rows = await this.prisma.$queryRawUnsafe<{ tablename: string }[]>(
@@ -894,7 +899,13 @@ export class SyncEngineService {
     );
     const tables = rows.map((r) => `"${r.tablename}"`).join(', ');
     if (tables) await this.prisma.$executeRawUnsafe(`TRUNCATE ${tables} RESTART IDENTITY CASCADE`);
-    await this.prisma.$executeRawUnsafe(`TRUNCATE sync_outbox, sync_row_state, sync_conflicts RESTART IDENTITY`);
+    // sync_parked belongs here too: entries set aside for the branch that
+    // just went are meaningless against the one arriving, and retrying them
+    // would apply one cafe's rows to another. It is excluded from the sweep
+    // above by the `sync_%` filter, so it has to be named.
+    await this.prisma.$executeRawUnsafe(
+      `TRUNCATE sync_outbox, sync_row_state, sync_conflicts, sync_parked RESTART IDENTITY`,
+    );
     await this.prisma.$executeRawUnsafe(
       `UPDATE sync_state SET last_pulled_cursor = 0, last_pushed_id = 0, last_error = NULL, updated_at = now() WHERE id = 'singleton'`,
     );

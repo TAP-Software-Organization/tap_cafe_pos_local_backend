@@ -245,10 +245,19 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Carried over rather than regenerated, so re-binding does not make the
     // server treat it as a new box and re-send everything it already has.
     const nodeId = this.readProvisioned()?.nodeId ?? this.cfg.selfNode;
+    // A new binding, even to the same cafe. Every token this box issues
+    // carries it, so binding ends every session that was open: a tablet left
+    // signed in is told to sign in again rather than carrying on as whoever
+    // it used to be, against data that has just been replaced wholesale.
+    const bindingId = randomUUID();
     // Written from `c`, not merged over what was there: a successful binding
     // is what lifts a suspension, and carrying the old fields forward would
     // carry that too.
-    fs.writeFileSync(this.configPath(), JSON.stringify({ ...c, nodeId }, null, 2), 'utf8');
+    fs.writeFileSync(
+      this.configPath(),
+      JSON.stringify({ ...c, nodeId, bindingId }, null, 2),
+      'utf8',
+    );
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
     if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
