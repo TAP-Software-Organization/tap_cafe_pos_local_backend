@@ -70,6 +70,15 @@ const SERVEABLE_STATUSES = [
   'READY',
   'OUT_FOR_DELIVERY',
 ];
+/// What can still be handed to a guest.
+///
+/// Deliberately not just READY. The box only reaches READY when the kitchen
+/// screen says every dish is done, and a cafe that does not use the screen
+/// would never get there — leaving its staff unable to record something they
+/// have plainly just done. PENDING is excluded because nobody has accepted
+/// the order yet, and the closed states because it is over.
+const SERVABLE_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+
 const CANCELLABLE_STATUSES = [
   'PENDING',
   'OPEN',
@@ -1448,6 +1457,42 @@ export class OrdersService {
     });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
+  }
+
+  /**
+   * The food has left the pass: a waiter handed a dine-in order to the table,
+   * or a cashier handed a takeaway across the counter.
+   *
+   * Until now the only thing that happened after READY was payment, so a
+   * ready ticket sat on the pass until somebody took the money and the
+   * kitchen's pickup column never emptied on purpose. Handing food over and
+   * being paid for it are different events, minutes or an hour apart, and a
+   * kitchen needs the first one.
+   *
+   * Nothing clears the pickup column by hand: it lists orders that are still
+   * SENT_TO_KITCHEN, COOKING or READY, so this transition takes the ticket
+   * off it by being what it is.
+   */
+  async markServed(ctx: RequestContext, orderId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+
+    // Saying it twice is what two people with two devices do. The second one
+    // is not an error, and the first time stands — that is when the guest
+    // actually got their food.
+    if (order.orderStatus === 'SERVED') return order;
+
+    if (order.orderType === 'DELIVERY') {
+      httpFail(400, 'A delivery is handed over by the courier, not here');
+    }
+    this.requireStatus(order, SERVABLE_STATUSES, 'This order is not out for serving');
+
+    const served = await this.prisma.order.update({
+      where: { id: order.id },
+      data: { orderStatus: 'SERVED', servedAt: new Date() },
+      include: ORDER_INCLUDE,
+    });
+    await this.notifyOrderChanged(served, 'ORDER_UPDATED', served);
+    return served;
   }
 
   async cancelOrder(ctx: RequestContext, orderId: string, dto: CancelOrderDto) {

@@ -905,6 +905,11 @@ model Order {
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   sentAt          DateTime? @map("sent_at") @db.Timestamptz(6)
   readyAt         DateTime? @map("ready_at") @db.Timestamptz(6)
+  /// When the food left the pass — a waiter handed a dine-in order over, or a
+  /// cashier handed a takeaway across the counter. Before payment: the gap
+  /// between this and readyAt is what tells a cafe its food is going cold on
+  /// the pass.
+  servedAt        DateTime? @map("served_at") @db.Timestamptz(6)
   /// When the guest asked for the bill. Set by POST /orders/:id/bill, which
   /// also prints the receipt. Null means nobody has asked yet.
   billRequestedAt DateTime? @map("bill_requested_at") @db.Timestamptz(6)
