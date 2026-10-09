@@ -93,12 +93,15 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
     const order = await this.load(booking.orderId);
     if (!order || order.orderStatus !== 'PENDING') return;
 
+    // Deliberately no table. Saying yes to a booking for tonight used to put
+    // its order on the table there and then, so a table booked at ten in the
+    // morning read as taken for the rest of the day — and a booking moved to
+    // another table afterwards left the order sitting on the first one. The
+    // food becomes a table's when the guests sit down; until then it belongs
+    // to the booking, which knows its own table.
     const updated = await this.prisma.order.update({
       where: { id: order.id },
-      data: {
-        orderStatus: 'OPEN',
-        tableId: order.tableId ?? booking.tableId,
-      },
+      data: { orderStatus: 'OPEN' },
       include: PREORDER_INCLUDE,
     });
     await this.events.orderChanged(updated, 'ORDER_UPDATED', updated);
@@ -126,6 +129,29 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
     await this.events.orderChanged(cancelled, 'ORDER_UPDATED', cancelled);
     // A ticket may already be on the pass; the kitchen re-reads and drops it.
     this.events.kitchenQueueChanged(cancelled.branchId, cancelled.id);
+  }
+
+  /// The guests sat down, so the food is a table's now — the first moment it
+  /// is. Read off the booking at this instant, so a booking moved between
+  /// tables while it waited lands on the table it ended up with.
+  async takeTheTable(orderId: string | null, tableId: string): Promise<void> {
+    const order = await this.load(orderId);
+    if (!order) return;
+    // The food was called off but the guests came anyway: they get a table,
+    // the cancelled order does not — it is not waiting on anyone.
+    //
+    // Nothing here about the table already being this one, or about there
+    // being no table at all: seating happens once (the second press is
+    // refused as "that booking is not open") and it is refused outright
+    // without a table, so neither state can reach this.
+    if (order.orderStatus === 'CANCELLED' || order.orderStatus === 'CLOSED') return;
+
+    const seated = await this.prisma.order.update({
+      where: { id: order.id },
+      data: { tableId },
+      include: PREORDER_INCLUDE,
+    });
+    await this.events.orderChanged(seated, 'ORDER_UPDATED', seated);
   }
 
   /// The guests are here. Whatever the clock says, the kitchen starts now.

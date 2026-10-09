@@ -287,6 +287,9 @@ export class ReservationsService {
       data: { status: 'SEATED' },
       include: RESERVATION_INCLUDE,
     });
+    // The table first, then the kitchen: a ticket printed a moment later has
+    // somewhere to send the food.
+    await this.preorders.takeTheTable(booking.orderId, booking.tableId);
     await this.tables.markOccupied(booking.tableId);
     // They are at the table: the hour has come, whatever the booking said.
     await this.preorders.sendNow(booking);

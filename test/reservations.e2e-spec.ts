@@ -379,6 +379,111 @@ describe('reservations', () => {
     expect((await orderNow(order.id)).orderStatus).toBe('SENT_TO_KITCHEN');
   });
 
+  /// Saying yes to a booking used to put its order on the table there and
+  /// then, so a table booked at ten in the morning read as taken all day.
+  it('leaves the table alone when the booking is only confirmed', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('OPEN');
+    expect(after.tableId).toBeNull();
+    // The table itself is nobody's yet either.
+    const table = await fixture.prisma.diningTable.findUniqueOrThrow({
+      where: { id: world.assignedTableId },
+    });
+    expect(table.status).toBe('FREE');
+  });
+
+  it('puts the food on the table when the guests sit down', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    expect((await orderNow(order.id)).tableId).toBe(world.assignedTableId);
+  });
+
+  /// The table the booking ended up with, not the one it was given first.
+  /// Moving a booking never moved the order, so the food stayed laid at a
+  /// table the guests were not going to sit at.
+  it('follows the booking if it changed tables while it waited', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    await request(server())
+      .patch(`/reservations/${booking.id}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ tableId: world.otherTableId })
+      .expect(200);
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    expect((await orderNow(order.id)).tableId).toBe(world.otherTableId);
+  });
+
+  /// Inside the lead window the food goes to the pass before anyone sits
+  /// down. Sitting down still has to hand it a table — the kitchen screen
+  /// re-reads the order, and a waiter carrying it needs to know where to.
+  it('gives a table to food already on the pass', async () => {
+    const { booking, order } = await arriveWithPreorder(at(0.1));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+    expect((await orderNow(order.id)).orderStatus).toBe('SENT_TO_KITCHEN');
+    const sentAt = (await orderNow(order.id)).sentAt;
+
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.tableId).toBe(world.assignedTableId);
+    // Not sent a second time: the ticket on the pass is the same ticket.
+    expect(after.sentAt).toEqual(sentAt);
+  });
+
+  /// The food was called off but the guests came anyway. They get a table;
+  /// the cancelled order does not — it is not waiting on anyone.
+  it('keeps a cancelled order off the table', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+    await request(server())
+      .post(`/orders/${order.id}/cancel`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'Guest changed their mind' })
+      .expect(201);
+
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('CANCELLED');
+    expect(after.tableId).toBeNull();
+  });
+
   it('cancels the food with the booking', async () => {
     const { booking, order } = await arriveWithPreorder();
 
