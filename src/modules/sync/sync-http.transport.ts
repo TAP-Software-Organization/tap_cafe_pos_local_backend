@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
-import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import type { HealthReport, PullResponse, PushResponse, WireEntry } from './sync.types';
 
 /**
  * The original transport: POST to push, long-poll to pull.
@@ -54,6 +54,10 @@ export class HttpSyncTransport implements SyncTransport {
       `/sync/rows?table=${encodeURIComponent(table)}&id=${encodeURIComponent(id)}${branch}`,
     );
     return res?.entry ?? null;
+  }
+
+  async sendHealth(report: HealthReport): Promise<void> {
+    await this.http<{ ok?: boolean }>('POST', '/sync/health', report);
   }
 
   /** HTTP is strictly request/response — the peer never initiates. */

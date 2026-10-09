@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { io, type Socket } from 'socket.io-client';
 import type { SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
-import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import type { HealthReport, PullResponse, PushResponse, WireEntry } from './sync.types';
 import { detached } from '../../common/detached';
 
 /**
@@ -149,6 +149,13 @@ export class SocketSyncTransport implements SyncTransport {
     if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
     const body = (await resp.json()) as { entry?: WireEntry | null };
     return body?.entry ?? null;
+  }
+
+  async sendHealth(report: HealthReport): Promise<void> {
+    // Over the socket, unlike fetchRow: the peer is already holding this
+    // connection and knows which box it belongs to, so there is nothing an
+    // HTTP round trip would add.
+    await this.request<{ ok: boolean }>('sync:health', report);
   }
 
   /** Emit with an ack, surfacing a peer-side error as a rejection. */

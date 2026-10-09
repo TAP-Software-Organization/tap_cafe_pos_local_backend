@@ -13,6 +13,13 @@ import { fromWire, toWire } from './sync.types';
 import type { OutboxEntry } from './sync.types';
 import type { PullResponse, WireEntry } from './sync.types';
 import { randomUUID } from 'crypto';
+
+/// How often a healthy box says so. Two minutes is the other half of R7: the
+/// server calls a box stuck after fifteen, so the report has to be several
+/// times finer than the judgement made from it.
+const HEALTH_EVERY_MS = 2 * 60 * 1000;
+/// And no more often than this, however many errors arrive at once.
+const HEALTH_MIN_GAP_MS = 10 * 1000;
 import { detached } from '../../common/detached';
 
 /**
@@ -150,12 +157,27 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // and push up any locally-authored photo the remote is still missing.
     detached(this.log, 'image reconcile', this.images.reconcile());
     detached(this.log, 'image upload reconcile', this.images.reconcileUpstream());
+
+    // The heartbeat the server's health view is built on. unref'd: it is not a
+    // reason to keep the process alive.
+    clearInterval(this.healthTimer);
+    this.healthTimer = setInterval(() => {
+      this.lastHealthAt = Date.now();
+      detached(this.log, 'health report', this.reportHealth());
+    }, HEALTH_EVERY_MS);
+    this.healthTimer.unref();
+    // One straight away, so a box that has just come up is visible without a
+    // two-minute wait — which is exactly when someone is watching.
+    this.reportHealthSoon();
+
     return 'started';
   }
 
   /** Halt the loops and drop the transport. Leaves the DB LISTEN in place. */
   async stop() {
     this.stopped = true;
+    clearInterval(this.healthTimer);
+    this.healthTimer = undefined;
     this.pushWake?.();
     try {
       this.transport?.stop();
@@ -465,8 +487,46 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
         ...(online ? { lastOnlineAt: new Date() } : {}),
       })
       .catch(() => undefined);
-    if (!online && error) this.log.warn(error);
+    if (!online && error) {
+      this.log.warn(error);
+      // "On every error", per R7 — a box that only spoke every two minutes
+      // would hide the first two minutes of every outage, which is most of
+      // the short ones.
+      this.reportHealthSoon();
+    }
   }
+
+  /**
+   * Tell the server how this box is doing.
+   *
+   * Every two minutes, and again whenever something goes wrong. Nothing waits
+   * on it and nothing depends on the answer: a box whose report does not
+   * arrive is still a working till, and a peer that does not collect health
+   * yet simply has nowhere to put it.
+   *
+   * Rate-limited, because errors come in bursts — a flapping socket produces
+   * one every few seconds, and a report per flap tells the server nothing it
+   * did not already know from the first.
+   */
+  private reportHealthSoon(): void {
+    const now = Date.now();
+    if (now - this.lastHealthAt < HEALTH_MIN_GAP_MS) return;
+    this.lastHealthAt = now;
+    detached(this.log, 'health report', this.reportHealth());
+  }
+
+  private async reportHealth(): Promise<void> {
+    const send = this.transport?.sendHealth;
+    if (!send || !this.transport) return;
+    // No try of its own: every call comes through detached(), which logs a
+    // failure under this same name. A peer with no such endpoint yet, or one
+    // that is simply down, costs that log line and nothing else — this is the
+    // least important thing the box is doing.
+    await send.call(this.transport, await this.engine.healthReport());
+  }
+
+  private lastHealthAt = 0;
+  private healthTimer?: ReturnType<typeof setInterval>;
 
   private waitForWork(ms: number): Promise<void> {
     return new Promise((resolve) => {

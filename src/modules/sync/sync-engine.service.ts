@@ -6,9 +6,18 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { migrationWatermark } from './migration-watermark';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
-import type { ApplyResult, OutboxEntry, SyncStatus } from './sync.types';
+import type { ApplyResult, HealthReport, OutboxEntry, SyncStatus } from './sync.types';
 
 type Tx = Prisma.TransactionClient;
+
+/// What this build calls itself, for the health report.
+///
+/// npm sets this when the box is started the documented way. Read once, and
+/// null rather than a guess when it is absent — the field is optional, and a
+/// wrong version in a health view is worse than none.
+function appVersion(): string | null {
+  return process.env.npm_package_version ?? null;
+}
 
 /// What every box was called before boxes had names of their own.
 const LEGACY_NODE = 'local';
@@ -1124,6 +1133,42 @@ export class SyncEngineService {
     return `'${value.replace(/'/g, "''")}'`;
   }
 
+  /**
+   * What this box would tell the server about its own health.
+   *
+   * Every box that has been stuck so far was found by someone noticing in the
+   * cafe — the server could not see a box's apply errors at all. These are the
+   * figures it needs to tell a box that is quietly broken from one that is
+   * merely switched off: how far it has read, how much it is holding, how much
+   * it has had to set aside, what refused it last and when.
+   *
+   * Shape fixed by the other half of R7 (sync contract): every field optional,
+   * send what there is.
+   */
+  async healthReport(): Promise<HealthReport> {
+    const [state] = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT last_pulled_cursor, last_error, last_error_at FROM sync_state WHERE id = 'singleton'`,
+    );
+    const [oldest] = await this.prisma.$queryRawUnsafe<{ at: Date | null }[]>(
+      // The age of the backlog, not its size: a box holding three rows for two
+      // days is in worse trouble than one holding three hundred for a minute.
+      `SELECT min(occurred_at) AS at FROM sync_outbox
+        WHERE origin = ANY($1) AND synced_at IS NULL`,
+      this.ourNames(),
+    );
+    return {
+      node: this.cfg.selfNode,
+      cursor: String(state?.last_pulled_cursor ?? 0),
+      pendingOutbox: await this.pendingCount(),
+      oldestPendingAt: oldest?.at ? new Date(oldest.at).toISOString() : null,
+      parked: await this.parkedCount(),
+      lastError: state?.last_error ?? null,
+      lastErrorAt: state?.last_error_at ? new Date(state.last_error_at).toISOString() : null,
+      schema: this.cfg.schema ?? null,
+      appVersion: appVersion(),
+    };
+  }
+
   async getStatus(): Promise<SyncStatus> {
     const [state] = await this.prisma.$queryRawUnsafe<any[]>(`SELECT * FROM sync_state WHERE id = 'singleton'`);
     const pending = await this.pendingCount();
@@ -1157,6 +1202,13 @@ export class SyncEngineService {
   }
 
   async patchState(patch: Record<string, unknown>): Promise<void> {
+    // A reported error the server cannot date is one it has to treat as
+    // either always current or never current, and it picks neither well. The
+    // time rides along with the message rather than being a second thing
+    // every caller must remember.
+    if (patch['lastError'] !== undefined && patch['lastErrorAt'] === undefined) {
+      patch = { ...patch, lastErrorAt: patch['lastError'] ? new Date() : null };
+    }
     const keys = Object.keys(patch).filter((k) => patch[k] !== undefined);
     if (keys.length === 0) return;
     const sets = keys.map((k, i) => `"${this.col(k)}" = $${i + 1}`).join(', ');

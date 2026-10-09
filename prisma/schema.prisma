@@ -1324,6 +1324,10 @@ model SyncState {
   lastPullAt       DateTime? @map("last_pull_at") @db.Timestamptz(6)
   pendingOutbox    Int       @default(0) @map("pending_outbox")
   lastError        String?   @map("last_error")
+  /// When that error happened. The server's health view calls an error older
+  /// than fifteen minutes history rather than trouble, so the time is the
+  /// half that makes the message worth reading.
+  lastErrorAt      DateTime? @map("last_error_at") @db.Timestamptz(6)
   updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   @@map("sync_state")
