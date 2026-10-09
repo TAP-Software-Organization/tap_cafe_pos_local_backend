@@ -53,8 +53,15 @@ export class AppFixture {
   }
 
   async stop(): Promise<void> {
-    await this.prisma?.$disconnect();
+    // The app first, the database second. Closing the app runs every service's
+    // shutdown — the sync client stopping its loops, handlers finishing what
+    // they were in the middle of — and all of that still needs the connection
+    // it was using. Disconnecting first left those queries reaching for a
+    // client that was already gone, and a rejection with nobody waiting for it
+    // lands on whichever test happens to be running by then: a failure with no
+    // message, in a suite unrelated to the cause, somewhere different each run.
     await this.app?.close();
+    await this.prisma?.$disconnect();
   }
 
   /// A bearer token for an arbitrary context. Beats logging in through the API
