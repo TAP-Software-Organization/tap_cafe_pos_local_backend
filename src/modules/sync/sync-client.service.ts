@@ -357,9 +357,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   private async pushLoop() {
     while (!this.stopped) {
       try {
-        const drainedAll = await this.pushOnce();
+        const { drainedAll } = await this.pushOnce();
         if (!drainedAll) continue; // more pending → loop immediately
-        await this.patchOnline(true);
       } catch (err: any) {
         if (this.stopped) break;
         await this.patchOnline(false, `push: ${err?.message ?? err}`);
@@ -372,11 +371,19 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** Returns true when the outbox is now empty (nothing more to push). */
-  private async pushOnce(): Promise<boolean> {
+  /**
+   * Drain a batch upstream.
+   *
+   * Says both whether the queue is now empty and whether the peer was
+   * actually spoken to, because they are not the same thing and the
+   * difference is what "online" means. An idle box has nothing to send and
+   * reaches no one; reading that as a healthy connection is how a box with no
+   * link for an hour went on calling itself online.
+   */
+  private async pushOnce(): Promise<{ drainedAll: boolean; spoke: boolean }> {
     const batch = await this.engine.pendingBatch();
-    if (batch.length === 0) return true;
-    if (!this.transport) return true;
+    if (batch.length === 0) return { drainedAll: true, spoke: false };
+    if (!this.transport) return { drainedAll: true, spoke: false };
 
     const res = await this.transport.push(this.cfg.selfNode, batch.map(toWire));
     const ackId = BigInt(res.ackId);
@@ -391,7 +398,13 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       lastPushAt: new Date(),
       pendingOutbox: await this.engine.pendingCount(),
     });
-    return batch.length < this.cfg.batchSize; // full batch ⇒ probably more
+    // Marked here rather than in the loop, because this is where the round
+    // trip actually happened: the peer answered, so it is there. The loop
+    // used to decide this from "the queue is empty", which is true of every
+    // idle box whether or not anyone is listening.
+    await this.patchOnline(true);
+    // full batch ⇒ probably more
+    return { drainedAll: batch.length < this.cfg.batchSize, spoke: true };
   }
 
   // ---------------------------------------------------------------------
@@ -548,8 +561,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   /** Exposed for tests / manual endpoints. */
   async runOnce(): Promise<{ pushedEmpty: boolean }> {
-    const pushedEmpty = await this.pushOnce();
-    return { pushedEmpty };
+    const { drainedAll } = await this.pushOnce();
+    return { pushedEmpty: drainedAll };
   }
 }
 

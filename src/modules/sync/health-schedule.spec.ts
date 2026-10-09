@@ -8,6 +8,59 @@ import type { HealthReport } from './sync.types';
 /// so the report has to be several times finer than the judgement made from
 /// it. And errors arrive in bursts — a flapping socket makes one every few
 /// seconds — so "on every error" has to mean "promptly", not "every time".
+/// And whether "online" means anything.
+///
+/// A box with an empty outbox reaches nobody, and used to read that as a
+/// healthy connection: the push loop declared the peer present every few
+/// seconds and overwrote the pull loop's "not connected". A box that had not
+/// reached the server all day reported itself online, with no error — to
+/// anyone who asked, and now to the server's own health view, which exists to
+/// catch exactly that.
+describe('what counts as being online', () => {
+  const engineFor = (pending: unknown[]) =>
+    ({
+      pendingBatch: async () => pending,
+      pendingCount: async () => pending.length,
+      markSynced: async () => undefined,
+      patchState: async (p: Record<string, unknown>) => {
+        patched.push(p);
+      },
+      healthReport: async () => ({}) as never,
+    }) as never;
+
+  let patched: Record<string, unknown>[];
+  beforeEach(() => {
+    patched = [];
+  });
+
+  const clientWith = (engine: never, transport: unknown) => {
+    const c = new SyncClientService(
+      engine,
+      { start: async () => true, on: () => undefined } as never,
+      { uploadForEntries: async () => undefined } as never,
+      { role: 'client', enabled: true, selfNode: 'box-a', batchSize: 200 } as unknown as SyncConfig,
+    );
+    (c as unknown as { transport: unknown }).transport = transport;
+    return c as unknown as { runOnce(): Promise<unknown> };
+  };
+
+  const row = { id: 1n, tableName: 'orders', rowPk: '{"id":"a"}', op: 'INSERT', payload: {}, rowVersion: 1, origin: 'box-a', occurredAt: new Date() };
+
+  it('is not claimed by a box that never spoke to anyone', async () => {
+    // Nothing to push, so nothing was sent and nothing was learned.
+    await clientWith(engineFor([]), { push: async () => ({ ackId: '0' }) }).runOnce();
+
+    expect(patched.some((p) => p['online'] === true)).toBe(false);
+  });
+
+  it('is claimed once the peer has actually answered', async () => {
+    // So the test above is about the evidence and not about the harness.
+    await clientWith(engineFor([row]), { push: async () => ({ ackId: '1' }) }).runOnce();
+
+    expect(patched.some((p) => p['online'] === true)).toBe(true);
+  });
+});
+
 describe('how often a box reports its health', () => {
   const report = { node: 'box-a', parked: 0 } as unknown as HealthReport;
   let sent: HealthReport[];
