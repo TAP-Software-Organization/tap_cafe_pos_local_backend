@@ -1,4 +1,4 @@
-import type { PullResponse, PushResponse, WireEntry } from './sync.types';
+import type { HealthReport, PullResponse, PushResponse, WireEntry } from './sync.types';
 
 /**
  * How the client talks to its peer.
@@ -49,4 +49,13 @@ export interface SyncTransport {
    * parks instead — which is what happened before this existed.
    */
   fetchRow?(table: string, id: string, branchId?: string): Promise<WireEntry | null>;
+
+  /**
+   * Tell the peer how this box is doing (sync contract R7).
+   *
+   * Optional, like fetchRow: a peer that does not collect health yet simply
+   * has nowhere to put it, and the box carries on. Nothing depends on the
+   * answer — this is the box talking about itself, not asking for anything.
+   */
+  sendHealth?(report: HealthReport): Promise<void>;
 }

@@ -97,3 +97,20 @@ export function fromWire(w: WireEntry): OutboxEntry {
     occurredAt: new Date(w.occurredAt),
   };
 }
+
+/// What a box tells the server about its own health (sync contract R7).
+///
+/// Every field is optional on the wire: a box sends what it has, and an older
+/// box that sends nothing at all is itself a thing the server can see.
+export interface HealthReport {
+  node: string;
+  cursor: string;
+  pendingOutbox: number;
+  /// When the oldest unpushed row was written — the age of the backlog.
+  oldestPendingAt: string | null;
+  parked: number;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  schema: string | null;
+  appVersion: string | null;
+}
