@@ -71,6 +71,12 @@ export class HttpSyncTransport implements SyncTransport {
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${this.cfg.branchToken}`,
+          // Who is asking. The socket says this once, in its handshake; HTTP
+          // has no handshake to say it in, so every request carries it. A box
+          // the server cannot name is served only the server's own rows —
+          // never another box's — so leaving this off quietly costs a box on
+          // this transport everything its neighbours wrote.
+          'x-sync-node': this.cfg.selfNode,
           ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
