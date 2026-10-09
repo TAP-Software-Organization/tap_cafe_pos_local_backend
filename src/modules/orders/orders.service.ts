@@ -70,14 +70,22 @@ const SERVEABLE_STATUSES = [
   'READY',
   'OUT_FOR_DELIVERY',
 ];
-/// What can still be handed to a guest.
+/// From which states the *whole order* can be handed to the guest.
+///
+/// Named at arm's length from SERVEABLE_STATUSES above on purpose: that one
+/// is about a single line being carried to the table, this one about the
+/// order being over the counter and done with. Two constants a letter apart
+/// would be read as a typo by the next person, and one of them would quietly
+/// get "fixed".
 ///
 /// Deliberately not just READY. The box only reaches READY when the kitchen
 /// screen says every dish is done, and a cafe that does not use the screen
 /// would never get there — leaving its staff unable to record something they
 /// have plainly just done. PENDING is excluded because nobody has accepted
-/// the order yet, and the closed states because it is over.
-const SERVABLE_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+/// the order yet, and the closed states because it is over. OUT_FOR_DELIVERY
+/// is absent for the same reason a delivery is refused outright: a courier
+/// hands that one over, not anybody here.
+const HANDOVER_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
 
 const CANCELLABLE_STATUSES = [
   'PENDING',
@@ -1484,7 +1492,7 @@ export class OrdersService {
     if (order.orderType === 'DELIVERY') {
       httpFail(400, 'A delivery is handed over by the courier, not here');
     }
-    this.requireStatus(order, SERVABLE_STATUSES, 'This order is not out for serving');
+    this.requireStatus(order, HANDOVER_STATUSES, 'This order is not out for serving');
 
     const served = await this.prisma.order.update({
       where: { id: order.id },
