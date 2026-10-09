@@ -68,6 +68,17 @@ describe('assigning a courier', () => {
   const assign = (orderId: string, courierId: string) =>
     auth(request(server()).post('/couriers/assign')).send({ orderId, courierId });
 
+  /// A delivery the kitchen has: the state a run can actually be given out in.
+  /// Placing the order is not enough — until it has been sent, there is
+  /// nothing for a courier to come and collect.
+  const deliveryOnTheGo = async () => {
+    const order = (await placeDelivery().expect(201)).body;
+    await auth(
+      request(server()).post(`/orders/${order.id}/send-to-kitchen`),
+    ).expect(201);
+    return order as { id: string };
+  };
+
   describe('the roster', () => {
     const create = (body: Record<string, unknown> = {}) =>
       auth(request(server()).post('/couriers')).send({
@@ -120,7 +131,7 @@ describe('assigning a courier', () => {
 
     it('lets one go without losing the runs they carried', async () => {
       const courier = (await create().expect(201)).body;
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
       await assign(order.id, courier.id).expect(201);
 
       await auth(request(server()).delete(`/couriers/${courier.id}`)).expect(200);
@@ -204,7 +215,7 @@ describe('assigning a courier', () => {
   describe('naming a courier', () => {
     it('waits for the courier to say yes', async () => {
       const courier = await makeCourier();
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
 
       const res = await assign(order.id, courier.id).expect(201);
 
@@ -216,6 +227,34 @@ describe('assigning a courier', () => {
         where: { id: order.id },
       });
       expect(stored.orderStatus).not.toBe('OUT_FOR_DELIVERY');
+    });
+
+    /// A courier was being sent for food nobody had started. Worse at PENDING:
+    /// that is the guest's request, which the cafe has not even accepted.
+    it('refuses a run the kitchen has not been told about', async () => {
+      const courier = await makeCourier();
+      const order = (await placeDelivery().expect(201)).body;
+
+      const res = await assign(order.id, courier.id).expect(400);
+      expect(res.body.message).toContain('kitchen');
+    });
+
+    it('refuses a run on an order nobody has accepted yet', async () => {
+      const courier = await makeCourier();
+      const order = (await placeDelivery().expect(201)).body;
+      await fixture.prisma.order.update({
+        where: { id: order.id },
+        data: { orderStatus: 'PENDING' },
+      });
+
+      await assign(order.id, courier.id).expect(400);
+    });
+
+    it('gives out the run once the kitchen has it', async () => {
+      const courier = await makeCourier();
+      const order = await deliveryOnTheGo();
+
+      await assign(order.id, courier.id).expect(201);
     });
 
     it('refuses an order that is not going anywhere', async () => {
@@ -238,14 +277,14 @@ describe('assigning a courier', () => {
         data: { tenantId: world.tenantId, name: 'Other', address: 'x' },
       });
       const courier = await makeCourier({ branchId: otherBranch.id });
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
 
       await assign(order.id, courier.id).expect(404);
     });
 
     it('refuses a courier who no longer rides', async () => {
       const courier = await makeCourier({ isActive: false });
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
 
       await assign(order.id, courier.id).expect(404);
     });
@@ -255,7 +294,7 @@ describe('assigning a courier', () => {
     it('hands a rejected run to somebody else and clears the last attempt', async () => {
       const first = await makeCourier({ phone: '+99365000001', username: 'First' });
       const second = await makeCourier({ phone: '+99365000002', username: 'Second' });
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
 
       await assign(order.id, first.id).expect(201);
       // As if the courier had turned it down on their phone and it synced back.
@@ -273,7 +312,7 @@ describe('assigning a courier', () => {
 
     it('detaching frees the order for the next courier', async () => {
       const courier = await makeCourier();
-      const order = (await placeDelivery().expect(201)).body;
+      const order = await deliveryOnTheGo();
       await assign(order.id, courier.id).expect(201);
 
       await auth(
