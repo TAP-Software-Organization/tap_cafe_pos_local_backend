@@ -259,6 +259,19 @@ export class KitchenService {
   /// never will.
   private static readonly PASS_WINDOW_MS = 12 * 60 * 60 * 1000;
 
+  /// Whether this branch has more than one room to tell apart.
+  ///
+  /// A cook reading "Table 1" cannot tell the terrace from the main hall, and
+  /// table names are not unique across halls — two rooms may each have a 1.
+  /// A cafe with one room, though, would get its only hall's name stamped on
+  /// every ticket, so the hall is carried only where it decides something.
+  private async hasSeveralHalls(branchId: string): Promise<boolean> {
+    const halls = await this.prisma.hall.count({
+      where: { branchId, isActive: true },
+    });
+    return halls > 1;
+  }
+
   /// Which orders belong on the kitchen's pass.
   ///
   /// The kitchen follows the dishes, not the bill. A takeaway is paid for at
@@ -309,6 +322,7 @@ export class KitchenService {
   /// which has no station of its own — lands on the screens that make its
   /// parts, exactly as it lands on the printers that print them.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
+    const severalHalls = await this.hasSeveralHalls(ctx.branchId);
     const orders = await this.prisma.order.findMany({
       where: this.onThePass(ctx.branchId),
       include: {
@@ -334,7 +348,7 @@ export class KitchenService {
           },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         },
-        table: { select: { name: true } },
+        table: { select: { name: true, hall: { select: { name: true } } } },
       },
       // Oldest first: a kitchen queue is a queue.
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
@@ -346,6 +360,10 @@ export class KitchenService {
       orderType: string;
       orderStatus: string;
       tableName: string | null;
+      /// The room the table is in, when the branch has more than one. Null in
+      /// a one-room cafe, where it would be on every ticket and tell nobody
+      /// anything.
+      hallName: string | null;
       note: string | null;
       sentAt: Date | null;
       createdAt: Date;
@@ -379,6 +397,7 @@ export class KitchenService {
         orderType: order.orderType,
         orderStatus: order.orderStatus,
         tableName: order.table?.name ?? null,
+        hallName: severalHalls ? (order.table?.hall.name ?? null) : null,
         note: order.note,
         sentAt: order.sentAt,
         createdAt: order.createdAt,
@@ -635,8 +654,18 @@ export class KitchenService {
     }
 
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(station.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     const result = await sendTicket(
       station.printerIp,
@@ -645,7 +674,7 @@ export class KitchenService {
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
-        tableLabel: table?.name,
+        tableLabel: where,
         itemName: named(item, this.langOf(station)),
         quantity: item.quantity,
         reason,
@@ -689,8 +718,18 @@ export class KitchenService {
     }
 
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(station.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     const result = await sendTicket(
       station.printerIp,
@@ -699,7 +738,7 @@ export class KitchenService {
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
-        tableLabel: table?.name,
+        tableLabel: where,
         itemName: named(after, this.langOf(station)),
         wasQuantity: before.quantity,
         nowQuantity: after.quantity,
@@ -777,8 +816,18 @@ async printTicketsFor(
       where: { id: { in: [...byStation.keys()] } },
     });
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     for (const station of stations) {
       const stationJobs = byStation.get(station.id) ?? [];
@@ -818,7 +867,7 @@ async printTicketsFor(
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,
-        tableLabel: table?.name,
+        tableLabel: where,
         orderType: order.orderType,
         orderNote: order.note,
         items: stationJobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
@@ -1007,8 +1056,18 @@ async printTicketsFor(
 
     const stations = await this.prisma.kitchenStation.findMany({ where: { id: { in: stationIds } } });
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     for (const station of stations) {
       const items = order.items.filter((i) => stationOf(i) === station.id);
@@ -1017,7 +1076,7 @@ async printTicketsFor(
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,
-        tableLabel: table?.name,
+        tableLabel: where,
         orderType: order.orderType,
         items: items.map((i) => ({
           name: named(i, lang),
