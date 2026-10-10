@@ -662,6 +662,10 @@ export class OrdersService {
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
     this.autoPrint.schedule(order.id);
+    // A dish added to an order the kitchen had already finished takes it
+    // out of READY — the floor was being told the food was up while a new
+    // dish sat unmade.
+    await this.kitchen.syncOrderStatusFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -707,6 +711,10 @@ export class OrdersService {
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
     this.autoPrint.schedule(order.id);
+    // A dish added to an order the kitchen had already finished takes it
+    // out of READY — the floor was being told the food was up while a new
+    // dish sat unmade.
+    await this.kitchen.syncOrderStatusFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1615,6 +1623,10 @@ export class OrdersService {
     const updated = await this.findOwned(orderId, ctx.branchId);
     // Now, and only now, the kitchen may have them.
     this.autoPrint.schedule(orderId);
+    // A dish added to an order the kitchen had already finished takes it
+    // out of READY — the floor was being told the food was up while a new
+    // dish sat unmade.
+    await this.kitchen.syncOrderStatusFromItems(orderId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }

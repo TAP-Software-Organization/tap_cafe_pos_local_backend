@@ -564,7 +564,7 @@ export class KitchenService {
   /// Rolls each item's kitchenStatus up into the parent order's orderStatus
   /// — first item to start cooking flips the order to COOKING; once every
   /// non-cancelled item is READY, the order flips to READY.
-  private async syncOrderStatusFromItems(orderId: string) {
+  async syncOrderStatusFromItems(orderId: string) {
     const order = await this.prisma.order.findUniqueOrThrow({
       where: { id: orderId },
       include: { items: true },
@@ -578,35 +578,45 @@ export class KitchenService {
       return;
     }
 
-    const active = order.items.filter((i) => i.kitchenStatus !== 'CANCELLED');
+    // Only the lines the kitchen has actually been handed. A dish a guest
+    // added to an open order is not the kitchen's until a waiter accepts it,
+    // so it must neither hold the order back from READY nor drag it out of it.
+    const active = order.items.filter(
+      (i) => i.kitchenStatus !== 'CANCELLED' && i.lockedAt !== null,
+    );
     if (active.length === 0) return;
 
     const allReady = active.every((i) => i.kitchenStatus === 'READY');
     const anyCooking = active.some((i) => i.kitchenStatus === 'COOKING' || i.kitchenStatus === 'READY');
 
-    if (allReady && order.readyAt === null) {
-      // readyAt either way: when the food was ready is the number the pass is
-      // judged on, and a bill being settled early must not cost the kitchen
-      // its own clock.
+    if (allReady) {
+      // Stamped when the order *becomes* ready, which can happen twice: a
+      // dish added to a ready order takes it out of ready, and finishing that
+      // dish puts it back. The guest waited until the last one was up, so the
+      // later time is the true one.
+      if (order.orderStatus !== 'READY' || order.readyAt === null) {
+        await this.prisma.order.update({
+          where: { id: orderId },
+          data: {
+            readyAt: new Date(),
+            ...(paidWhileCooking ? {} : { orderStatus: 'READY' as const }),
+          },
+        });
+      }
+      return;
+    }
+
+    if (paidWhileCooking) return;
+
+    // Something on this order is not done. That includes a dish added after
+    // the order was already READY: the order used to stay ready with an
+    // unmade dish on it, which told the floor the food was up when it was not.
+    const next = anyCooking ? 'COOKING' : 'SENT_TO_KITCHEN';
+    if (order.orderStatus !== next) {
       await this.prisma.order.update({
         where: { id: orderId },
-        data: {
-          readyAt: new Date(),
-          ...(paidWhileCooking ? {} : { orderStatus: 'READY' as const }),
-        },
+        data: { orderStatus: next },
       });
-    } else if (allReady && !paidWhileCooking && order.orderStatus !== 'READY') {
-      await this.prisma.order.update({
-        where: { id: orderId },
-        data: { orderStatus: 'READY' },
-      });
-    } else if (
-      !allReady &&
-      anyCooking &&
-      !paidWhileCooking &&
-      order.orderStatus === 'SENT_TO_KITCHEN'
-    ) {
-      await this.prisma.order.update({ where: { id: orderId }, data: { orderStatus: 'COOKING' } });
     }
   }
 
