@@ -484,6 +484,47 @@ describe('reservations', () => {
     expect(after.tableId).toBeNull();
   });
 
+  /// The box said the kitchen had been told — SENT_TO_KITCHEN, sentAt
+  /// stamped — and the pass showed nothing. A line nobody has agreed to is
+  /// left out of the queue, and a preorder arrives from the remote with none
+  /// of its lines agreed to.
+  it('puts the food on the pass, not just in the database', async () => {
+    const { booking, order } = await arriveWithPreorder(at(0.1));
+
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('SENT_TO_KITCHEN');
+
+    const queue = await request(server())
+      .get('/kitchen/queue')
+      .set('Authorization', `Bearer ${fixture.tokenFor(world.kitchenCtx)}`)
+      .expect(200);
+    expect(queue.body).toHaveLength(1);
+    expect((queue.body as { items: unknown[] }[])[0].items).toHaveLength(1);
+  });
+
+  it('accepting the booking is what accepts its food', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    const before = await fixture.prisma.orderItem.findFirstOrThrow({
+      where: { orderId: order.id },
+    });
+    expect(before.lockedAt).toBeNull();
+
+    await request(server())
+      .post(`/reservations/${booking.id}/confirm`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+
+    const line = await fixture.prisma.orderItem.findFirstOrThrow({
+      where: { orderId: order.id },
+    });
+    expect(line.lockedAt).toBeInstanceOf(Date);
+  });
+
   it('cancels the food with the booking', async () => {
     const { booking, order } = await arriveWithPreorder();
 

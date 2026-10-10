@@ -99,10 +99,21 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
     // another table afterwards left the order sitting on the first one. The
     // food becomes a table's when the guests sit down; until then it belongs
     // to the booking, which knows its own table.
-    const updated = await this.prisma.order.update({
-      where: { id: order.id },
-      data: { orderStatus: 'OPEN' },
-      include: PREORDER_INCLUDE,
+    // Locking the lines is what accepting the booking means for the kitchen.
+    // Without it the order went to SENT_TO_KITCHEN with sentAt stamped — the
+    // box believed it had told the kitchen — while the pass showed nothing at
+    // all, because an unlocked line is one nobody has agreed to yet and the
+    // queue leaves those out. Measured: ticket count 0 on a confirmed booking.
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.orderItem.updateMany({
+        where: { orderId: order.id, lockedAt: null },
+        data: { lockedAt: new Date() },
+      });
+      return tx.order.update({
+        where: { id: order.id },
+        data: { orderStatus: 'OPEN' },
+        include: PREORDER_INCLUDE,
+      });
     });
     await this.events.orderChanged(updated, 'ORDER_UPDATED', updated);
 
