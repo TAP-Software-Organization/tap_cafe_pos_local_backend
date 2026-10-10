@@ -73,7 +73,16 @@ export class OrderEventsService {
   /// which is why staff edits are sent as ORDER_UPDATED: the cashier's list
   /// stays current without an alert for work a waiter is already doing.
   async orderChanged(
-    order: { branchId: string; tableId: string | null },
+    order: {
+      branchId: string;
+      tableId: string | null;
+      /// Whose order it is. A waiter hears about the order they are serving
+      /// even when the table is not in their section — and a takeaway has no
+      /// table to be assigned to at all, so without this they heard nothing
+      /// about their own order and had to pull the list down by hand.
+      servedBy?: string | null;
+      createdBy?: string | null;
+    },
     type: OrderEventType,
     payload: unknown,
   ): Promise<void> {
@@ -107,7 +116,16 @@ export class OrderEventsService {
       })
     ).map((r) => r.userId);
 
-    const recipientIds = [...new Set([...assignedWaiterIds, ...deskStaffIds])];
+    const recipientIds = [
+      ...new Set([
+        ...assignedWaiterIds,
+        ...deskStaffIds,
+        // The person actually working this order, whoever that is.
+        ...[order.servedBy, order.createdBy].filter(
+          (id): id is string => typeof id === 'string',
+        ),
+      ]),
+    ];
     if (recipientIds.length === 0) return;
     // The counts ride along. The console showed them by fetching a hundred
     // orders of each table-less kind after every event, to end up with two

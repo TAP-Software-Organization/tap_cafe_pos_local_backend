@@ -128,4 +128,58 @@ describe('the guests reading their own order', () => {
   it('refuses a table that does not exist', async () => {
     await read('00000000-0000-4000-8000-0000000000ff').expect(404);
   });
+
+  /// The guest's own order, read the way it happened: a table orders three
+  /// times over an evening, and each trip to the kitchen is a round.
+  describe('rounds and pictures', () => {
+    it('says which round each dish belongs to', async () => {
+      const orderId = await openOrder();
+      // The first trip to the kitchen closes round one; whatever the guest
+      // asks for afterwards is a round of its own.
+      await request(server())
+        .post(`/orders/${orderId}/send-to-kitchen`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+      await request(server())
+        .post(`/orders/${orderId}/items`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ itemType: 'DISH', dishId: world.altDishId, quantity: 1 })
+        .expect(201);
+
+      const res = await read().expect(200);
+      const items = res.body.order.items as {
+        name: string;
+        roundNumber: number;
+      }[];
+
+      expect(items.map((i) => [i.name, i.roundNumber])).toEqual([
+        ['Latte', 1],
+        ['Espresso', 2],
+      ]);
+    });
+
+    it('carries the picture the dish had when it was ordered', async () => {
+      const image = await fixture.prisma.image.create({
+        data: { folderName: 'dishes', ext: 'jpg' },
+      });
+      await fixture.prisma.dish.update({
+        where: { id: world.dishId },
+        data: { imageId: image.id },
+      });
+
+      await openOrder();
+
+      const res = await read().expect(200);
+      const [item] = res.body.order.items as { imageUrl: string | null }[];
+      expect(item.imageUrl).toBe(`/images/dishes/${image.id}.jpg`);
+    });
+
+    it('says so plainly when a dish has no picture', async () => {
+      await openOrder();
+
+      const res = await read().expect(200);
+      const [item] = res.body.order.items as { imageUrl: string | null }[];
+      expect(item.imageUrl).toBeNull();
+    });
+  });
 });

@@ -252,12 +252,57 @@ export class KitchenService {
   // Live KDS view
   // ---------------------------------------------------------------------
 
+  /// A bill closed longer ago than this is yesterday's service, whatever it
+  /// says about being handed over. Without the bound, a box that has been
+  /// running since before `served_at` existed would put every paid order it
+  /// ever took back on the pass: those rows have no handover recorded and
+  /// never will.
+  private static readonly PASS_WINDOW_MS = 12 * 60 * 60 * 1000;
+
+  /// Whether this branch has more than one room to tell apart.
+  ///
+  /// A cook reading "Table 1" cannot tell the terrace from the main hall, and
+  /// table names are not unique across halls — two rooms may each have a 1.
+  /// A cafe with one room, though, would get its only hall's name stamped on
+  /// every ticket, so the hall is carried only where it decides something.
+  private async hasSeveralHalls(branchId: string): Promise<boolean> {
+    const halls = await this.prisma.hall.count({
+      where: { branchId, isActive: true },
+    });
+    return halls > 1;
+  }
+
+  /// Which orders belong on the kitchen's pass.
+  ///
+  /// The kitchen follows the dishes, not the bill. A takeaway is paid for at
+  /// the counter while it is still being cooked — that closes the order — and
+  /// keying the pass on orderStatus made the ticket vanish mid-service, with
+  /// the food still in the pan. What takes a ticket off the pass is the
+  /// handover (`servedAt`, card #73), not the money.
+  private onThePass(branchId: string) {
+    return {
+      branchId,
+      // Nothing the kitchen was never told about.
+      sentAt: { not: null },
+      // Handed over, so finished — whoever recorded it.
+      servedAt: null,
+      orderStatus: { not: 'CANCELLED' as const },
+      OR: [
+        { closedAt: null },
+        {
+          closedAt: {
+            gt: new Date(Date.now() - KitchenService.PASS_WINDOW_MS),
+          },
+        },
+      ],
+    };
+  }
+
   listKitchenOrders(ctx: RequestContext, query: KitchenOrderQueryDto) {
     return this.prisma.order.findMany({
-      where: {
-        branchId: ctx.branchId,
-        orderStatus: query.status ? query.status : { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
-      },
+      where: query.status
+        ? { branchId: ctx.branchId, orderStatus: query.status }
+        : this.onThePass(ctx.branchId),
       include: {
         items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } },
         table: true,
@@ -277,11 +322,9 @@ export class KitchenService {
   /// which has no station of its own — lands on the screens that make its
   /// parts, exactly as it lands on the printers that print them.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
+    const severalHalls = await this.hasSeveralHalls(ctx.branchId);
     const orders = await this.prisma.order.findMany({
-      where: {
-        branchId: ctx.branchId,
-        orderStatus: { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
-      },
+      where: this.onThePass(ctx.branchId),
       include: {
         items: {
           // Accepted, still on the order, still wanted. A line the guest added
@@ -305,7 +348,7 @@ export class KitchenService {
           },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
         },
-        table: { select: { name: true } },
+        table: { select: { name: true, hall: { select: { name: true } } } },
       },
       // Oldest first: a kitchen queue is a queue.
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
@@ -317,6 +360,10 @@ export class KitchenService {
       orderType: string;
       orderStatus: string;
       tableName: string | null;
+      /// The room the table is in, when the branch has more than one. Null in
+      /// a one-room cafe, where it would be on every ticket and tell nobody
+      /// anything.
+      hallName: string | null;
       note: string | null;
       sentAt: Date | null;
       createdAt: Date;
@@ -350,6 +397,7 @@ export class KitchenService {
         orderType: order.orderType,
         orderStatus: order.orderStatus,
         tableName: order.table?.name ?? null,
+        hallName: severalHalls ? (order.table?.hall.name ?? null) : null,
         note: order.note,
         sentAt: order.sentAt,
         createdAt: order.createdAt,
@@ -516,26 +564,59 @@ export class KitchenService {
   /// Rolls each item's kitchenStatus up into the parent order's orderStatus
   /// — first item to start cooking flips the order to COOKING; once every
   /// non-cancelled item is READY, the order flips to READY.
-  private async syncOrderStatusFromItems(orderId: string) {
+  async syncOrderStatusFromItems(orderId: string) {
     const order = await this.prisma.order.findUniqueOrThrow({
       where: { id: orderId },
       include: { items: true },
     });
-    if (!['SENT_TO_KITCHEN', 'COOKING', 'READY'].includes(order.orderStatus)) return;
+    // A paid takeaway is CLOSED while its food is still being cooked, and the
+    // kitchen goes on cooking it — so the roll-up has to run for a closed
+    // order too. What it must not do is move the status: a bill that is paid
+    // stays paid, and there is only one status field to say so.
+    const paidWhileCooking = order.orderStatus === 'CLOSED';
+    if (!paidWhileCooking && !['SENT_TO_KITCHEN', 'COOKING', 'READY'].includes(order.orderStatus)) {
+      return;
+    }
 
-    const active = order.items.filter((i) => i.kitchenStatus !== 'CANCELLED');
+    // Only the lines the kitchen has actually been handed. A dish a guest
+    // added to an open order is not the kitchen's until a waiter accepts it,
+    // so it must neither hold the order back from READY nor drag it out of it.
+    const active = order.items.filter(
+      (i) => i.kitchenStatus !== 'CANCELLED' && i.lockedAt !== null,
+    );
     if (active.length === 0) return;
 
     const allReady = active.every((i) => i.kitchenStatus === 'READY');
     const anyCooking = active.some((i) => i.kitchenStatus === 'COOKING' || i.kitchenStatus === 'READY');
 
-    if (allReady && order.orderStatus !== 'READY') {
+    if (allReady) {
+      // Stamped when the order *becomes* ready, which can happen twice: a
+      // dish added to a ready order takes it out of ready, and finishing that
+      // dish puts it back. The guest waited until the last one was up, so the
+      // later time is the true one.
+      if (order.orderStatus !== 'READY' || order.readyAt === null) {
+        await this.prisma.order.update({
+          where: { id: orderId },
+          data: {
+            readyAt: new Date(),
+            ...(paidWhileCooking ? {} : { orderStatus: 'READY' as const }),
+          },
+        });
+      }
+      return;
+    }
+
+    if (paidWhileCooking) return;
+
+    // Something on this order is not done. That includes a dish added after
+    // the order was already READY: the order used to stay ready with an
+    // unmade dish on it, which told the floor the food was up when it was not.
+    const next = anyCooking ? 'COOKING' : 'SENT_TO_KITCHEN';
+    if (order.orderStatus !== next) {
       await this.prisma.order.update({
         where: { id: orderId },
-        data: { orderStatus: 'READY', readyAt: new Date() },
+        data: { orderStatus: next },
       });
-    } else if (!allReady && anyCooking && order.orderStatus === 'SENT_TO_KITCHEN') {
-      await this.prisma.order.update({ where: { id: orderId }, data: { orderStatus: 'COOKING' } });
     }
   }
 
@@ -583,8 +664,18 @@ export class KitchenService {
     }
 
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(station.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     const result = await sendTicket(
       station.printerIp,
@@ -593,7 +684,7 @@ export class KitchenService {
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
-        tableLabel: table?.name,
+        tableLabel: where,
         itemName: named(item, this.langOf(station)),
         quantity: item.quantity,
         reason,
@@ -637,8 +728,18 @@ export class KitchenService {
     }
 
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(station.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     const result = await sendTicket(
       station.printerIp,
@@ -647,7 +748,7 @@ export class KitchenService {
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
-        tableLabel: table?.name,
+        tableLabel: where,
         itemName: named(after, this.langOf(station)),
         wasQuantity: before.quantity,
         nowQuantity: after.quantity,
@@ -725,8 +826,18 @@ async printTicketsFor(
       where: { id: { in: [...byStation.keys()] } },
     });
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     for (const station of stations) {
       const stationJobs = byStation.get(station.id) ?? [];
@@ -766,7 +877,7 @@ async printTicketsFor(
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,
-        tableLabel: table?.name,
+        tableLabel: where,
         orderType: order.orderType,
         orderNote: order.note,
         items: stationJobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
@@ -955,8 +1066,18 @@ async printTicketsFor(
 
     const stations = await this.prisma.kitchenStation.findMany({ where: { id: { in: stationIds } } });
     const table = order.tableId
-      ? await this.prisma.diningTable.findUnique({ where: { id: order.tableId } })
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
       : null;
+    // Two rooms may each have a table 1, so the paper has to say which room —
+    // and a one-room cafe is spared its only hall's name on every slip.
+    const where = table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
 
     for (const station of stations) {
       const items = order.items.filter((i) => stationOf(i) === station.id);
@@ -965,7 +1086,7 @@ async printTicketsFor(
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,
-        tableLabel: table?.name,
+        tableLabel: where,
         orderType: order.orderType,
         items: items.map((i) => ({
           name: named(i, lang),
