@@ -1749,7 +1749,8 @@ model BranchHours {
 
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
-  @@unique([branchId, weekday])
+  /// A-18: several ranges a day (lunch break); a range may close after midnight.
+  @@unique([branchId, weekday, opensAt])
   @@map("branch_hours")
 }
 

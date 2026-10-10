@@ -40,11 +40,6 @@ export class QuoteOrderDto {
   @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])
   orderType?: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
 
-  @ApiProperty({ required: false, description: 'Charged on top, never discounted' })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  deliveryFee?: number;
 
   /// Which table this would be opened on. Only needed to price a booking:
   /// a table held for a guest carries the branch's table fee, and a basket

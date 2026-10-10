@@ -1,10 +1,11 @@
-import { Body, Controller, Get, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Patch, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
+import { SetBranchHoursDto } from './dto/branch-hours.dto';
 import { UpdateBranchSettingsDto } from './dto/update-settings.dto';
 import { SettingsService } from './settings.service';
 
@@ -20,6 +21,25 @@ export class SettingsController {
   @ApiOperation({ summary: "This branch's settings" })
   get(@CurrentContext() ctx: RequestContext) {
     return this.settingsService.get(ctx);
+  }
+
+  @Get('hours')
+  @RequirePermission('orders.view')
+  @ApiOperation({ summary: "The week's opening hours, and whether the doors are open now" })
+  hours(@CurrentContext() ctx: RequestContext) {
+    return this.settingsService.hours(ctx);
+  }
+
+  @Put('hours')
+  @RequirePermission('settings.manage')
+  @ApiOperation({
+    summary: 'Replace the opening hours',
+    description:
+      'The whole week at once, up to three ranges a day. A range whose close ' +
+      'is not after its open runs past midnight.',
+  })
+  setHours(@CurrentContext() ctx: RequestContext, @Body() dto: SetBranchHoursDto) {
+    return this.settingsService.setHours(ctx, dto);
   }
 
   @Post('receipt-preview')
@@ -47,7 +67,10 @@ export class SettingsController {
 
   @Patch()
   @RequirePermission('settings.manage')
-  @ApiOperation({ summary: 'Change the service charge, discount cap, or receipt printer' })
+  @ApiOperation({ summary:
+      'Change the service charge, discount cap, delivery, order channels, ' +
+      'booking rules or receipt printer',
+  })
   update(@CurrentContext() ctx: RequestContext, @Body() dto: UpdateBranchSettingsDto) {
     return this.settingsService.update(ctx, dto);
   }

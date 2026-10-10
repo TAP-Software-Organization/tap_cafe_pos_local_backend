@@ -71,9 +71,11 @@ describe('a booking has to fall inside the cafe’s hours', () => {
     it('refuses one before opening, and says when it opens', async () => {
       const res = await book(localTime(9, 30)).expect(400);
 
+      // The wording is the server's: both sides judge a slot with one
+      // function now, and a guest refused on the web and a guest refused at
+      // the counter should not be given two different reasons.
+      expect(String(res.body.message)).toMatch(/closed/i);
       expect(String(res.body.message)).toContain('11:00');
-      expect(String(res.body.message)).toContain('23:00');
-      expect(String(res.body.message)).toContain('09:30');
     });
 
     it('refuses one after closing — the 01:00 booking this came from', async () => {
@@ -96,8 +98,15 @@ describe('a booking has to fall inside the cafe’s hours', () => {
   });
 
   describe('a kitchen that closes after midnight', () => {
-    // 18:00–02:00 is one range that wraps, not two.
-    beforeEach(() => setHours('18:00', '02:00'));
+    // 18:00–02:00 is one range that wraps, not two. 01:00 on this day is the
+    // tail of *yesterday's* shift, so yesterday has to keep these hours too —
+    // which a real cafe does, and which the old check never asked about: it
+    // read one day's row as covering both ends of the night, and so took a
+    // 01:00 booking on the morning after a day the cafe had been shut.
+    beforeEach(async () => {
+      await setHours('18:00', '02:00');
+      await setHours('18:00', '02:00', { on: (weekday + 6) % 7 });
+    });
 
     it('takes a booking before midnight', async () => {
       await book(localTime(23)).expect(201);
@@ -109,6 +118,14 @@ describe('a booking has to fall inside the cafe’s hours', () => {
 
     it('refuses one in the small hours after closing', async () => {
       await book(localTime(3)).expect(400);
+    });
+
+    it('refuses one after midnight when the day before was shut', async () => {
+      await fixture.prisma.branchHours.deleteMany({
+        where: { branchId: world.branchId, weekday: (weekday + 6) % 7 },
+      });
+
+      await book(localTime(1)).expect(400);
     });
 
     it('refuses one in the afternoon, before it opens', async () => {
@@ -123,10 +140,15 @@ describe('a booking has to fall inside the cafe’s hours', () => {
       await book(localTime(3)).expect(201);
     });
 
-    it('takes any hour on a weekday that was never filled in', async () => {
+    it('refuses a weekday left blank in a week that was filled in', async () => {
+      // A cafe that entered Monday to Friday and left the weekend empty is
+      // shut at the weekend — that is what the guest site tells people, and
+      // the till used to disagree and take the booking.
       await setHours('11:00', '23:00', { on: (weekday + 1) % 7 });
 
-      await book(localTime(3)).expect(201);
+      const res = await book(localTime(3)).expect(400);
+
+      expect(String(res.body.message)).toMatch(/closed/i);
     });
   });
 

@@ -13,6 +13,9 @@ import {
 } from '../kitchen/escpos-printer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
+import { pausedUntil } from './branch-settings';
+import { SetBranchHoursDto } from './dto/branch-hours.dto';
+import { evaluateOpen, hoursProblem, sanitizeSpecialDays } from './opening-hours';
 import {
   ReceiptPlacementMap,
   ReceiptStylesMap,
@@ -67,6 +70,25 @@ export class SettingsService {
         receiptPlacement: true,
         receiptShowLogo: true,
         receiptShowQr: true,
+        deliveryFee: true,
+        minOrder: true,
+        freeDeliveryFrom: true,
+        deliveryEtaMin: true,
+        deliveryEtaMax: true,
+        deliveryRadiusKm: true,
+        courierFee: true,
+        dineInEnabled: true,
+        deliveryEnabled: true,
+        takeawayEnabled: true,
+        ordersPausedUntil: true,
+        acceptsReservations: true,
+        allowsPreorder: true,
+        bookingSlotMinutes: true,
+        bookingHorizonDays: true,
+        tableHoldMinutes: true,
+        lastSeatingMinutes: true,
+        specialDays: true,
+        timezone: true,
       },
     });
     const { menuPasswordHash, ...rest } = branch;
@@ -74,6 +96,17 @@ export class SettingsService {
       ...rest,
       serviceTaxPercent: branch.serviceTaxPercent ?? 0,
       bookingFee: branch.bookingFee.toFixed(2),
+      // Money as strings, the way every other amount leaves this server: a
+      // price that has been through a float is a price nobody can audit.
+      deliveryFee: branch.deliveryFee.toFixed(2),
+      minOrder: branch.minOrder.toFixed(2),
+      freeDeliveryFrom: branch.freeDeliveryFrom?.toFixed(2) ?? null,
+      deliveryRadiusKm: branch.deliveryRadiusKm?.toFixed(2) ?? null,
+      courierFee: branch.courierFee?.toFixed(2) ?? null,
+      // A pause whose moment has passed reads as no pause at all, rather
+      // than as a branch that never got reopened.
+      ordersPausedUntil: pausedUntil(branch)?.toISOString() ?? null,
+      specialDays: sanitizeSpecialDays(branch.specialDays),
       // Whether one is set, never what it is. A hash on the wire is a hash
       // on a tablet, and one of those tablets is handed to guests.
       menuPasswordSet: menuPasswordHash !== null,
@@ -165,6 +198,57 @@ export class SettingsService {
     return { width: ROLL_WIDTH, lines: renderPreview(bill.ticket, bill.elements) };
   }
 
+  /// The week as it stands, with whether the doors are open right now.
+  ///
+  /// The branch answers "open" when no hours are set at all: a cafe that has
+  /// never filled this in is one that has been trading all along, and
+  /// shutting it on first sight of an empty table would be a strange way to
+  /// introduce the feature.
+  async hours(ctx: RequestContext) {
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: ctx.branchId },
+      select: { timezone: true, specialDays: true },
+    });
+    const rows = await this.prisma.branchHours.findMany({
+      where: { branchId: ctx.branchId },
+      orderBy: [{ weekday: 'asc' }, { opensAt: 'asc' }],
+      select: { weekday: true, opensAt: true, closesAt: true, isClosed: true },
+    });
+    return {
+      hours: rows,
+      ...evaluateOpen(
+        rows,
+        new Date(),
+        branch.timezone,
+        sanitizeSpecialDays(branch.specialDays),
+      ),
+    };
+  }
+
+  /// Replace the week.
+  ///
+  /// Checked before anything is written, by the same function the server
+  /// uses, so a week that one side would refuse is never half-saved by the
+  /// other.
+  async setHours(ctx: RequestContext, dto: SetBranchHoursDto) {
+    const rows = dto.hours.map((h) => ({
+      weekday: h.weekday,
+      opensAt: h.opensAt,
+      closesAt: h.closesAt,
+      isClosed: h.isClosed === true,
+    }));
+    const problem = hoursProblem(rows);
+    if (problem) throw new BadRequestException(problem);
+
+    await this.prisma.$transaction([
+      this.prisma.branchHours.deleteMany({ where: { branchId: ctx.branchId } }),
+      this.prisma.branchHours.createMany({
+        data: rows.map((r) => ({ ...r, branchId: ctx.branchId })),
+      }),
+    ]);
+    return this.hours(ctx);
+  }
+
   async update(ctx: RequestContext, dto: UpdateBranchSettingsDto) {
     await this.prisma.branch.update({
       where: { id: ctx.branchId },
@@ -232,6 +316,65 @@ export class SettingsService {
           : {}),
         ...(dto.receiptShowQr !== undefined
           ? { receiptShowQr: dto.receiptShowQr }
+          : {}),
+        ...(dto.deliveryFee !== undefined ? { deliveryFee: dto.deliveryFee } : {}),
+        ...(dto.minOrder !== undefined ? { minOrder: dto.minOrder } : {}),
+        ...(dto.freeDeliveryFrom !== undefined
+          ? { freeDeliveryFrom: dto.freeDeliveryFrom }
+          : {}),
+        ...(dto.deliveryEtaMin !== undefined
+          ? { deliveryEtaMin: dto.deliveryEtaMin }
+          : {}),
+        ...(dto.deliveryEtaMax !== undefined
+          ? { deliveryEtaMax: dto.deliveryEtaMax }
+          : {}),
+        ...(dto.deliveryRadiusKm !== undefined
+          ? { deliveryRadiusKm: dto.deliveryRadiusKm }
+          : {}),
+        ...(dto.courierFee !== undefined ? { courierFee: dto.courierFee } : {}),
+        ...(dto.dineInEnabled !== undefined
+          ? { dineInEnabled: dto.dineInEnabled }
+          : {}),
+        ...(dto.deliveryEnabled !== undefined
+          ? { deliveryEnabled: dto.deliveryEnabled }
+          : {}),
+        ...(dto.takeawayEnabled !== undefined
+          ? { takeawayEnabled: dto.takeawayEnabled }
+          : {}),
+        ...(dto.ordersPausedUntil !== undefined
+          ? {
+              ordersPausedUntil:
+                dto.ordersPausedUntil === null
+                  ? null
+                  : new Date(dto.ordersPausedUntil),
+            }
+          : {}),
+        ...(dto.acceptsReservations !== undefined
+          ? { acceptsReservations: dto.acceptsReservations }
+          : {}),
+        ...(dto.allowsPreorder !== undefined
+          ? { allowsPreorder: dto.allowsPreorder }
+          : {}),
+        ...(dto.bookingSlotMinutes !== undefined
+          ? { bookingSlotMinutes: dto.bookingSlotMinutes }
+          : {}),
+        ...(dto.bookingHorizonDays !== undefined
+          ? { bookingHorizonDays: dto.bookingHorizonDays }
+          : {}),
+        ...(dto.tableHoldMinutes !== undefined
+          ? { tableHoldMinutes: dto.tableHoldMinutes }
+          : {}),
+        ...(dto.lastSeatingMinutes !== undefined
+          ? { lastSeatingMinutes: dto.lastSeatingMinutes }
+          : {}),
+        // Cleaned on the way in, not on the way out: a malformed holiday
+        // stored today is a malformed holiday every screen has to survive.
+        ...(dto.specialDays !== undefined
+          ? {
+              specialDays: sanitizeSpecialDays(
+                dto.specialDays,
+              ) as unknown as Prisma.InputJsonValue,
+            }
           : {}),
       },
     });

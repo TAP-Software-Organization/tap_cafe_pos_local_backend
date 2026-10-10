@@ -51,6 +51,10 @@ import { CancelOrderDto } from './dto/cancel-order.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
+import {
+  deliveryFeeFor,
+  pausedUntil,
+} from '../settings/branch-settings';
 
 const EDITABLE_STATUSES = ['PENDING', 'OPEN'];
 /// Tickets now print by themselves, which moves an order to SENT_TO_KITCHEN
@@ -469,6 +473,18 @@ export class OrdersService {
       httpFail(400, 'deliveryAddress is required for a DELIVERY order');
     }
 
+    // What the branch charges for delivery. The channel switches and the
+    // pause are deliberately not read here: on the server they guard the
+    // *guest* ordering path, and this is the till. A cashier taking a
+    // delivery by phone is not stopped because the website is not selling
+    // delivery today — and `delivery_enabled` is false by default, so
+    // reading it here would have refused every delivery order ever placed.
+    const { deliveryFee: branchDeliveryFee } =
+      await this.prisma.branch.findUniqueOrThrow({
+        where: { id: ctx.branchId },
+        select: { deliveryFee: true },
+      });
+
     let hold: BookingHold | null = null;
     if (dto.orderType === 'DINE_IN') {
       if (!dto.tableId) {
@@ -551,7 +567,12 @@ export class OrdersService {
             // would just be confusing on the ticket.
             deliveryAddress:
               dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
-            deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+            // The branch's own price, not a figure typed into this request.
+            // It used to be whatever the console sent, so the same trip cost
+            // whatever the person taking the call happened to remember. The
+            // repricing below settles the free-delivery line once the basket
+            // has a subtotal.
+            deliveryFee: dto.orderType === 'DELIVERY' ? branchDeliveryFee : 0,
             // What the table cost, if it was held for this guest. Snapshotted
             // here and not read from the branch again: the price can change
             // tomorrow and this bill must not change with it.
@@ -1656,6 +1677,18 @@ export class OrdersService {
     const branchId = table.hall.branchId;
     const branch = await this.prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
 
+    // The guest path is where the branch's own switches apply. The till is
+    // not gated by them — a cashier takes a phone order whatever the tablets
+    // are doing — but a tablet in a guest's hands is the cafe speaking, and
+    // a kitchen that has stopped taking orders has to be able to say so.
+    const paused = pausedUntil(branch);
+    if (paused) {
+      httpFail(400, 'The kitchen has paused new orders — flag down a staff member');
+    }
+    if (!branch.dineInEnabled) {
+      httpFail(400, 'This branch is not taking orders from the table right now');
+    }
+
     const shift = await this.prisma.shift.findFirst({ where: { branchId, status: 'OPEN' } });
     if (!shift) {
       httpFail(400, 'This branch has no open shift right now — flag down a staff member');
@@ -1980,7 +2013,12 @@ export class OrdersService {
     const subtotal = round2(sumMoney(lines.map((l) => round2(l.unitPrice.mul(l.quantity)))));
     const branch = await this.prisma.branch.findUniqueOrThrow({
       where: { id: ctx.branchId },
-      select: { maxOrderDiscountPercent: true, serviceTaxPercent: true },
+      select: {
+        maxOrderDiscountPercent: true,
+        serviceTaxPercent: true,
+        deliveryFee: true,
+        freeDeliveryFrom: true,
+      },
     });
 
     const { applied, nearly } = await this.evaluatePromotions(this.prisma, {
@@ -2004,7 +2042,13 @@ export class OrdersService {
       applied,
       maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
       taxPercent,
-      deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+      // The same figure the order will be charged, worked out the same way:
+      // a quote that names a different delivery price than the bill is worse
+      // than no quote at all.
+      deliveryFee:
+        dto.orderType === 'DELIVERY'
+          ? deliveryFeeFor(branch, Number(subtotal))
+          : 0,
       bookingFee: booking?.bookingFee ?? 0,
     });
 
@@ -2473,13 +2517,20 @@ export class OrdersService {
         // basket that has not been sent (`POST /orders/quote`). One function,
         // so the figure a cashier reads out cannot drift from the one the
         // guest is charged.
+        // What delivery costs is the branch's to say, and it is re-read on
+        // every repricing rather than frozen at the first dish: a basket that
+        // grows past the free-delivery line has to stop being charged for the
+        // trip, and one that shrinks back under it has to start again.
+        const deliveryFee =
+          order.orderType === 'DELIVERY'
+            ? money(deliveryFeeFor(branch, Number(subtotal)))
+            : ZERO;
         const { discountTotal, taxTotal, total } = priceOrder({
           subtotal,
           applied,
           maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
           taxPercent,
-          deliveryFee:
-            order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO,
+          deliveryFee,
           bookingFee: order.bookingFee,
         });
 
@@ -2496,6 +2547,7 @@ export class OrdersService {
             discountTotal,
             taxTotal,
             total,
+            deliveryFee,
             taxPercent: serviceChargeApplied,
             billRequestedAt: billStillValid,
             // The paper and the figure it asked for go together.

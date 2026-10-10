@@ -10,20 +10,15 @@ import { httpFail } from '../../common/utils/http-fail';
 dayjs.extend(utcPlugin);
 dayjs.extend(timezonePlugin);
 
-/// "18:30" as minutes past midnight. Anything unparseable is treated as
-/// unset by the caller rather than as midnight.
-function minutesOf(hhmm: string): number | null {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!m) return null;
-  const hours = Number(m[1]);
-  const minutes = Number(m[2]);
-  if (hours > 24 || minutes > 59) return null;
-  return hours * 60 + minutes;
-}
 import { RequestContext } from '../../common/types/request-context';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
 import { PreordersService } from './preorders.service';
+import {
+  LAST_SEATING_MINUTES,
+  bookingSlotProblem,
+  sanitizeSpecialDays,
+} from '../settings/opening-hours';
 import {
   CancelReservationDto,
   CreateReservationDto,
@@ -140,6 +135,8 @@ export class ReservationsService {
       where: { id: branchId },
       select: {
         timezone: true,
+        specialDays: true,
+        lastSeatingMinutes: true,
         branchHours: {
           select: { weekday: true, opensAt: true, closesAt: true, isClosed: true },
         },
@@ -147,33 +144,27 @@ export class ReservationsService {
     });
     if (!branch) return;
 
-    const local = dayjs(reservedFor).tz(branch.timezone || 'Asia/Ashgabat');
-    const today = branch.branchHours.find((h) => h.weekday === local.day());
-    // A cafe that has not filled in this day — or any day — has said nothing
-    // to hold the booking against, and refusing every one of them would be
-    // worse than accepting an odd hour.
-    if (!today) return;
-    if (today.isClosed) {
-      httpFail(400, 'The branch is closed that day');
-    }
+    // `acceptsReservations` and `bookingHorizonDays` are deliberately not
+    // checked here. On the server they guard the *guest* booking form — "not
+    // taking bookings online", "up to 90 days ahead" — and this endpoint is
+    // the staff one. A manager taking a banquet for a holiday six months off,
+    // on a day the cafe has closed its online form, is doing their job.
+    // The console still edits both, because the branch row syncs and the
+    // guest site is what reads them.
 
-    const opens = minutesOf(today.opensAt);
-    const closes = minutesOf(today.closesAt);
-    if (opens === null || closes === null) return;
-
-    const at = local.hour() * 60 + local.minute();
-    // A cafe closing after midnight keeps one range that wraps: open until
-    // 24:00, then from 00:00 to closing.
-    const inside =
-      closes > opens ? at >= opens && at < closes : at >= opens || at < closes;
-
-    if (!inside) {
-      httpFail(
-        400,
-        `The branch is open ${today.opensAt}–${today.closesAt} that day; ` +
-          `${local.format('HH:mm')} is outside that`,
-      );
-    }
+    // The same function the server answers the guest site with, so a slot
+    // the web refuses is not one a waiter's tablet quietly accepts. It reads
+    // every range of the day, honours the holidays, and keeps the last
+    // seating clear of closing time; with no hours filled in at all it says
+    // nothing, which is how this branch behaved before any of it existed.
+    const problem = bookingSlotProblem(
+      branch.branchHours,
+      reservedFor,
+      branch.timezone || 'Asia/Ashgabat',
+      branch.lastSeatingMinutes ?? LAST_SEATING_MINUTES,
+      sanitizeSpecialDays(branch.specialDays),
+    );
+    if (problem) httpFail(400, problem);
   }
 
   async create(ctx: RequestContext, dto: CreateReservationDto) {

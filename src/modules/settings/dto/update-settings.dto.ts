@@ -1,8 +1,10 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
+  IsArray,
   IsBoolean,
   IsIP,
+  IsISO8601,
   IsIn,
   IsInt,
   IsNumber,
@@ -236,4 +238,147 @@ export class UpdateBranchSettingsDto {
   @IsOptional()
   @IsBoolean()
   receiptShowQr?: boolean;
+
+  // --- Delivery (A-14 / A-16 / C-10) ---------------------------------------
+
+  /// What delivery costs. Until now the cashier typed a figure into every
+  /// delivery order and nothing checked it, so the same trip cost whatever
+  /// whoever took the call remembered.
+  @ApiPropertyOptional({ description: 'What delivery costs, before the free-from line' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  deliveryFee?: number;
+
+  @ApiPropertyOptional({ description: 'Smallest order the branch will deliver' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  minOrder?: number;
+
+  /// Null means there is no free-delivery line at all, which is not the same
+  /// as a line of zero — that would make every delivery free.
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Order total from which delivery is free; null for never',
+  })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  freeDeliveryFrom?: number | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Fastest the kitchen promises, in minutes' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  deliveryEtaMin?: number | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'Slowest the kitchen promises, in minutes' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  deliveryEtaMax?: number | null;
+
+  /// Checked in SQL as "null or above zero": a radius of nothing would refuse
+  /// every address, including the one the cafe stands on.
+  @ApiPropertyOptional({ nullable: true, description: 'How far the branch delivers, in km' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01)
+  @Max(9999)
+  deliveryRadiusKm?: number | null;
+
+  @ApiPropertyOptional({ nullable: true, description: 'What a courier earns per delivery' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(99999999)
+  courierFee?: number | null;
+
+  // --- Which orders the branch takes ---------------------------------------
+
+  @ApiPropertyOptional({ description: 'Takes orders at the table' })
+  @IsOptional()
+  @IsBoolean()
+  dineInEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Takes delivery orders' })
+  @IsOptional()
+  @IsBoolean()
+  deliveryEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Takes takeaway orders' })
+  @IsOptional()
+  @IsBoolean()
+  takeawayEnabled?: boolean;
+
+  /// A moment, not a switch: the kitchen is buried for the next hour and says
+  /// so, and the pause lifts itself. Nobody has to remember to turn it back
+  /// on — which is the thing a switch always fails at on a busy night.
+  @ApiPropertyOptional({
+    nullable: true,
+    description: 'Stop taking orders until this moment (ISO 8601); null resumes now',
+  })
+  @IsOptional()
+  @IsISO8601()
+  ordersPausedUntil?: string | null;
+
+  // --- Bookings (A-21) ------------------------------------------------------
+
+  @ApiPropertyOptional({ description: 'Takes table bookings' })
+  @IsOptional()
+  @IsBoolean()
+  acceptsReservations?: boolean;
+
+  @ApiPropertyOptional({ description: 'Lets a booking come with its food chosen' })
+  @IsOptional()
+  @IsBoolean()
+  allowsPreorder?: boolean;
+
+  /// The same three the server allows, and the same three its SQL enforces.
+  @ApiPropertyOptional({ enum: [15, 30, 60], description: 'Minutes between booking slots' })
+  @IsOptional()
+  @IsIn([15, 30, 60])
+  bookingSlotMinutes?: number;
+
+  @ApiPropertyOptional({ minimum: 1, maximum: 365, description: 'How far ahead a guest may book' })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  bookingHorizonDays?: number;
+
+  @ApiPropertyOptional({ minimum: 0, maximum: 120, description: 'How long a booked table is held' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(120)
+  tableHoldMinutes?: number;
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    maximum: 240,
+    description: 'No booking starts this close to closing time',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(240)
+  lastSeatingMinutes?: number;
+
+  /// Holidays and short days. Sanitised rather than validated field by field:
+  /// the shared evaluator drops what it cannot read, and the same function
+  /// decides here and on the server what a usable row looks like.
+  @ApiPropertyOptional({
+    description: 'Dates that break the weekly pattern',
+    example: [{ date: '2026-01-01', closed: true, note: 'New Year' }],
+  })
+  @IsOptional()
+  @IsArray()
+  specialDays?: unknown[];
 }
