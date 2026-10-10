@@ -1840,7 +1840,7 @@ export class OrdersService {
     });
     if (!tapped) throw new NotFoundException('Table not found');
 
-    const order = await this.findActiveOrderForTable(
+    const order = await this.activeOrderRowForTable(
       tapped.parentTableId ?? tapped.id,
     );
     if (!order) return { order: null };
@@ -1870,6 +1870,14 @@ export class OrdersService {
             // The same derivation every other order response carries.
             status: orderItemStatus(i),
             extras: i.extras.map((e) => named(e)),
+            // The picture as it was when the line was taken, so the guest's
+            // own order reads like the menu they ordered it from. Already
+            // built from the joined row, which never leaves this method.
+            imageUrl: imageUrl(i.image ?? null),
+            // Which trip to the kitchen this dish belongs to. A table orders
+            // three times over an evening, and the guest reads their order
+            // the way it happened rather than as one flat list.
+            roundNumber: i.roundNumber,
           })),
         subtotal: order.subtotal.toFixed(2),
         discountTotal: order.discountTotal.toFixed(2),
@@ -2552,6 +2560,18 @@ export class OrdersService {
 
   tableLessCounts(branchId: string): Promise<TableLessCounts> {
     return this.events.tableLessCounts(branchId);
+  }
+
+  /// The order itself, rows as the database has them — the image relation
+  /// included, because whoever is building a response decides what to do with
+  /// it. [findActiveOrderForTable] hands back the mapped version every app
+  /// expects; the guest tablet's own response builds its own shape.
+  private async activeOrderRowForTable(tableId: string) {
+    return this.prisma.order.findFirst({
+      where: { tableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
+      include: ORDER_INCLUDE,
+      orderBy: { createdAt: 'desc' },
+    });
   }
 
   private async findActiveOrderForTable(tableId: string) {
