@@ -252,12 +252,44 @@ export class KitchenService {
   // Live KDS view
   // ---------------------------------------------------------------------
 
+  /// A bill closed longer ago than this is yesterday's service, whatever it
+  /// says about being handed over. Without the bound, a box that has been
+  /// running since before `served_at` existed would put every paid order it
+  /// ever took back on the pass: those rows have no handover recorded and
+  /// never will.
+  private static readonly PASS_WINDOW_MS = 12 * 60 * 60 * 1000;
+
+  /// Which orders belong on the kitchen's pass.
+  ///
+  /// The kitchen follows the dishes, not the bill. A takeaway is paid for at
+  /// the counter while it is still being cooked — that closes the order — and
+  /// keying the pass on orderStatus made the ticket vanish mid-service, with
+  /// the food still in the pan. What takes a ticket off the pass is the
+  /// handover (`servedAt`, card #73), not the money.
+  private onThePass(branchId: string) {
+    return {
+      branchId,
+      // Nothing the kitchen was never told about.
+      sentAt: { not: null },
+      // Handed over, so finished — whoever recorded it.
+      servedAt: null,
+      orderStatus: { not: 'CANCELLED' as const },
+      OR: [
+        { closedAt: null },
+        {
+          closedAt: {
+            gt: new Date(Date.now() - KitchenService.PASS_WINDOW_MS),
+          },
+        },
+      ],
+    };
+  }
+
   listKitchenOrders(ctx: RequestContext, query: KitchenOrderQueryDto) {
     return this.prisma.order.findMany({
-      where: {
-        branchId: ctx.branchId,
-        orderStatus: query.status ? query.status : { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
-      },
+      where: query.status
+        ? { branchId: ctx.branchId, orderStatus: query.status }
+        : this.onThePass(ctx.branchId),
       include: {
         items: { include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } } },
         table: true,
@@ -278,10 +310,7 @@ export class KitchenService {
   /// parts, exactly as it lands on the printers that print them.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
     const orders = await this.prisma.order.findMany({
-      where: {
-        branchId: ctx.branchId,
-        orderStatus: { in: ['SENT_TO_KITCHEN', 'COOKING', 'READY'] },
-      },
+      where: this.onThePass(ctx.branchId),
       include: {
         items: {
           // Accepted, still on the order, still wanted. A line the guest added
@@ -521,7 +550,14 @@ export class KitchenService {
       where: { id: orderId },
       include: { items: true },
     });
-    if (!['SENT_TO_KITCHEN', 'COOKING', 'READY'].includes(order.orderStatus)) return;
+    // A paid takeaway is CLOSED while its food is still being cooked, and the
+    // kitchen goes on cooking it — so the roll-up has to run for a closed
+    // order too. What it must not do is move the status: a bill that is paid
+    // stays paid, and there is only one status field to say so.
+    const paidWhileCooking = order.orderStatus === 'CLOSED';
+    if (!paidWhileCooking && !['SENT_TO_KITCHEN', 'COOKING', 'READY'].includes(order.orderStatus)) {
+      return;
+    }
 
     const active = order.items.filter((i) => i.kitchenStatus !== 'CANCELLED');
     if (active.length === 0) return;
@@ -529,12 +565,28 @@ export class KitchenService {
     const allReady = active.every((i) => i.kitchenStatus === 'READY');
     const anyCooking = active.some((i) => i.kitchenStatus === 'COOKING' || i.kitchenStatus === 'READY');
 
-    if (allReady && order.orderStatus !== 'READY') {
+    if (allReady && order.readyAt === null) {
+      // readyAt either way: when the food was ready is the number the pass is
+      // judged on, and a bill being settled early must not cost the kitchen
+      // its own clock.
       await this.prisma.order.update({
         where: { id: orderId },
-        data: { orderStatus: 'READY', readyAt: new Date() },
+        data: {
+          readyAt: new Date(),
+          ...(paidWhileCooking ? {} : { orderStatus: 'READY' as const }),
+        },
       });
-    } else if (!allReady && anyCooking && order.orderStatus === 'SENT_TO_KITCHEN') {
+    } else if (allReady && !paidWhileCooking && order.orderStatus !== 'READY') {
+      await this.prisma.order.update({
+        where: { id: orderId },
+        data: { orderStatus: 'READY' },
+      });
+    } else if (
+      !allReady &&
+      anyCooking &&
+      !paidWhileCooking &&
+      order.orderStatus === 'SENT_TO_KITCHEN'
+    ) {
       await this.prisma.order.update({ where: { id: orderId }, data: { orderStatus: 'COOKING' } });
     }
   }
