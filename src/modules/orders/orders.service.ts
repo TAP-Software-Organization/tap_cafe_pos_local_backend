@@ -65,7 +65,21 @@ function hhmm(at: Date): string {
   return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
 }
 
-const APPENDABLE_STATUSES = ['PENDING', 'OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+/// SERVED is on the list, and has to be. A table that has had everything it
+/// ordered is exactly the table that orders again: coffee after the mains,
+/// another round of drinks. Leaving it off meant the guest's new dish could
+/// not be accepted and a waiter could not add one either — the order had to
+/// be finished and a second one opened at the same table, which is not how
+/// anybody works. [syncOrderStatusFromItems] takes the order back out of
+/// SERVED once there is something on it nobody has carried over yet.
+const APPENDABLE_STATUSES = [
+  'PENDING',
+  'OPEN',
+  'SENT_TO_KITCHEN',
+  'COOKING',
+  'READY',
+  'SERVED',
+];
 /// Items can be marked served once the order is live in service — not while
 /// it's still a draft/pending, cancelled, or closed.
 const SERVEABLE_STATUSES = [
@@ -73,6 +87,7 @@ const SERVEABLE_STATUSES = [
   'SENT_TO_KITCHEN',
   'COOKING',
   'READY',
+  'SERVED',
   'OUT_FOR_DELIVERY',
 ];
 /// From which states the *whole order* can be handed to the guest.
@@ -687,6 +702,9 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(order.id);
+    // A dish added to an order that had been handed over means it has
+    // not been handed over any more — even before anyone accepts it.
+    await this.syncServedFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -736,6 +754,9 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(order.id);
+    // A dish added to an order that had been handed over means it has
+    // not been handed over any more — even before anyone accepts it.
+    await this.syncServedFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1176,6 +1197,7 @@ export class OrdersService {
       where: { id: itemId },
       data: { served: dto.served, servedAt: dto.served ? new Date() : null },
     });
+    await this.syncServedFromItems(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
@@ -1522,6 +1544,74 @@ export class OrdersService {
    * SENT_TO_KITCHEN, COOKING or READY, so this transition takes the ticket
    * off it by being what it is.
    */
+  /// The order follows its lines.
+  ///
+  /// A waiter used to carry the last dish over, tick it off, and then press a
+  /// second button to say the order itself had been served — which is the
+  /// same fact twice, and the second half got forgotten. Once every line a
+  /// waiter is responsible for has gone to the table, the order has been
+  /// served; when a new dish turns up, it has not been served any more.
+  ///
+  /// A line nobody has accepted yet counts as not served. It is food the
+  /// guest has asked for and not been given, which is the whole question
+  /// this answers.
+  private async syncServedFromItems(orderId: string) {
+    const order = await this.prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: { items: true },
+    });
+
+    // A delivery is handed over by the courier, and a paid bill says the
+    // more important thing — neither takes its status from the floor.
+    if (order.orderType === 'DELIVERY') return;
+    const live = order.items.filter((i) => i.cancelledAt === null);
+    if (live.length === 0) return;
+    const allServed = live.every((i) => i.served);
+
+    if (allServed) {
+      if (order.orderStatus === 'SERVED') return;
+      const paidFor = !HANDOVER_STATUSES.includes(order.orderStatus);
+      if (paidFor) {
+        // Takeaway pays at the counter while the food is still cooking, so
+        // by the time the bag goes over the status is already CLOSED. The
+        // handover is still worth recording — in servedAt only.
+        if (order.orderStatus === 'CLOSED' && order.servedAt === null) {
+          await this.prisma.order.update({
+            where: { id: orderId },
+            data: { servedAt: new Date() },
+          });
+        }
+        return;
+      }
+      await this.prisma.order.update({
+        where: { id: orderId },
+        data: { servedAt: new Date(), orderStatus: 'SERVED' },
+      });
+      return;
+    }
+
+    // Something is back on the table's account, so the order has not been
+    // handed over. The stamp is cleared on its own terms rather than only
+    // when the status still says SERVED: the kitchen's roll-up may already
+    // have moved the status for the new dish, and a servedAt left behind
+    // would have the bill claim a handover that has been undone.
+    if (order.servedAt === null && order.orderStatus !== 'SERVED') return;
+    await this.prisma.order.update({
+      where: { id: orderId },
+      data: {
+        servedAt: null,
+        // Only when the status itself still says served; the kitchen's own
+        // roll-up decides between READY, COOKING and SENT_TO_KITCHEN.
+        ...(order.orderStatus === 'SERVED'
+          ? { orderStatus: 'READY' as const }
+          : {}),
+      },
+    });
+    if (order.orderStatus === 'SERVED') {
+      await this.kitchen.syncOrderStatusFromItems(orderId);
+    }
+  }
+
   async markServed(ctx: RequestContext, orderId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
 
