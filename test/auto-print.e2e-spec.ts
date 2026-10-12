@@ -46,10 +46,15 @@ describe('auto-printing kitchen tickets', () => {
 
   /// The ticket goes out on a timer of its own, so the test waits for it
   /// rather than assuming the exact tick it lands on.
+  ///
+  /// It waits on the paper, not on the status. The order is handed to the
+  /// kitchen before anything is printed — the screens must not wait for a
+  /// printer — so the status now flips a moment early and is no longer the
+  /// signal that a ticket has come out.
   async function settled(id: string) {
     for (let attempt = 0; attempt < 40; attempt++) {
       const order = await reload(id);
-      if (order.orderStatus === 'SENT_TO_KITCHEN') return order;
+      if (order.items.every((i) => i.printedAt !== null)) return order;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return reload(id);
