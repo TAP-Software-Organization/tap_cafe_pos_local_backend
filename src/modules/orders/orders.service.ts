@@ -51,6 +51,10 @@ import { CancelOrderDto } from './dto/cancel-order.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
+import {
+  deliveryFeeFor,
+  pausedUntil,
+} from '../settings/branch-settings';
 
 const EDITABLE_STATUSES = ['PENDING', 'OPEN'];
 /// Tickets now print by themselves, which moves an order to SENT_TO_KITCHEN
@@ -61,7 +65,21 @@ function hhmm(at: Date): string {
   return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
 }
 
-const APPENDABLE_STATUSES = ['PENDING', 'OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+/// SERVED is on the list, and has to be. A table that has had everything it
+/// ordered is exactly the table that orders again: coffee after the mains,
+/// another round of drinks. Leaving it off meant the guest's new dish could
+/// not be accepted and a waiter could not add one either — the order had to
+/// be finished and a second one opened at the same table, which is not how
+/// anybody works. [syncOrderStatusFromItems] takes the order back out of
+/// SERVED once there is something on it nobody has carried over yet.
+const APPENDABLE_STATUSES = [
+  'PENDING',
+  'OPEN',
+  'SENT_TO_KITCHEN',
+  'COOKING',
+  'READY',
+  'SERVED',
+];
 /// Items can be marked served once the order is live in service — not while
 /// it's still a draft/pending, cancelled, or closed.
 const SERVEABLE_STATUSES = [
@@ -69,6 +87,7 @@ const SERVEABLE_STATUSES = [
   'SENT_TO_KITCHEN',
   'COOKING',
   'READY',
+  'SERVED',
   'OUT_FOR_DELIVERY',
 ];
 /// From which states the *whole order* can be handed to the guest.
@@ -469,6 +488,18 @@ export class OrdersService {
       httpFail(400, 'deliveryAddress is required for a DELIVERY order');
     }
 
+    // What the branch charges for delivery. The channel switches and the
+    // pause are deliberately not read here: on the server they guard the
+    // *guest* ordering path, and this is the till. A cashier taking a
+    // delivery by phone is not stopped because the website is not selling
+    // delivery today — and `delivery_enabled` is false by default, so
+    // reading it here would have refused every delivery order ever placed.
+    const { deliveryFee: branchDeliveryFee } =
+      await this.prisma.branch.findUniqueOrThrow({
+        where: { id: ctx.branchId },
+        select: { deliveryFee: true },
+      });
+
     let hold: BookingHold | null = null;
     if (dto.orderType === 'DINE_IN') {
       if (!dto.tableId) {
@@ -551,7 +582,12 @@ export class OrdersService {
             // would just be confusing on the ticket.
             deliveryAddress:
               dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
-            deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+            // The branch's own price, not a figure typed into this request.
+            // It used to be whatever the console sent, so the same trip cost
+            // whatever the person taking the call happened to remember. The
+            // repricing below settles the free-delivery line once the basket
+            // has a subtotal.
+            deliveryFee: dto.orderType === 'DELIVERY' ? branchDeliveryFee : 0,
             // What the table cost, if it was held for this guest. Snapshotted
             // here and not read from the branch again: the price can change
             // tomorrow and this bill must not change with it.
@@ -666,6 +702,9 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(order.id);
+    // A dish added to an order that had been handed over means it has
+    // not been handed over any more — even before anyone accepts it.
+    await this.syncServedFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -715,6 +754,9 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(order.id);
+    // A dish added to an order that had been handed over means it has
+    // not been handed over any more — even before anyone accepts it.
+    await this.syncServedFromItems(order.id);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1155,6 +1197,7 @@ export class OrdersService {
       where: { id: itemId },
       data: { served: dto.served, servedAt: dto.served ? new Date() : null },
     });
+    await this.syncServedFromItems(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
@@ -1501,6 +1544,74 @@ export class OrdersService {
    * SENT_TO_KITCHEN, COOKING or READY, so this transition takes the ticket
    * off it by being what it is.
    */
+  /// The order follows its lines.
+  ///
+  /// A waiter used to carry the last dish over, tick it off, and then press a
+  /// second button to say the order itself had been served — which is the
+  /// same fact twice, and the second half got forgotten. Once every line a
+  /// waiter is responsible for has gone to the table, the order has been
+  /// served; when a new dish turns up, it has not been served any more.
+  ///
+  /// A line nobody has accepted yet counts as not served. It is food the
+  /// guest has asked for and not been given, which is the whole question
+  /// this answers.
+  private async syncServedFromItems(orderId: string) {
+    const order = await this.prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: { items: true },
+    });
+
+    // A delivery is handed over by the courier, and a paid bill says the
+    // more important thing — neither takes its status from the floor.
+    if (order.orderType === 'DELIVERY') return;
+    const live = order.items.filter((i) => i.cancelledAt === null);
+    if (live.length === 0) return;
+    const allServed = live.every((i) => i.served);
+
+    if (allServed) {
+      if (order.orderStatus === 'SERVED') return;
+      const paidFor = !HANDOVER_STATUSES.includes(order.orderStatus);
+      if (paidFor) {
+        // Takeaway pays at the counter while the food is still cooking, so
+        // by the time the bag goes over the status is already CLOSED. The
+        // handover is still worth recording — in servedAt only.
+        if (order.orderStatus === 'CLOSED' && order.servedAt === null) {
+          await this.prisma.order.update({
+            where: { id: orderId },
+            data: { servedAt: new Date() },
+          });
+        }
+        return;
+      }
+      await this.prisma.order.update({
+        where: { id: orderId },
+        data: { servedAt: new Date(), orderStatus: 'SERVED' },
+      });
+      return;
+    }
+
+    // Something is back on the table's account, so the order has not been
+    // handed over. The stamp is cleared on its own terms rather than only
+    // when the status still says SERVED: the kitchen's roll-up may already
+    // have moved the status for the new dish, and a servedAt left behind
+    // would have the bill claim a handover that has been undone.
+    if (order.servedAt === null && order.orderStatus !== 'SERVED') return;
+    await this.prisma.order.update({
+      where: { id: orderId },
+      data: {
+        servedAt: null,
+        // Only when the status itself still says served; the kitchen's own
+        // roll-up decides between READY, COOKING and SENT_TO_KITCHEN.
+        ...(order.orderStatus === 'SERVED'
+          ? { orderStatus: 'READY' as const }
+          : {}),
+      },
+    });
+    if (order.orderStatus === 'SERVED') {
+      await this.kitchen.syncOrderStatusFromItems(orderId);
+    }
+  }
+
   async markServed(ctx: RequestContext, orderId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
 
@@ -1655,6 +1766,18 @@ export class OrdersService {
       : tapped;
     const branchId = table.hall.branchId;
     const branch = await this.prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
+
+    // The guest path is where the branch's own switches apply. The till is
+    // not gated by them — a cashier takes a phone order whatever the tablets
+    // are doing — but a tablet in a guest's hands is the cafe speaking, and
+    // a kitchen that has stopped taking orders has to be able to say so.
+    const paused = pausedUntil(branch);
+    if (paused) {
+      httpFail(400, 'The kitchen has paused new orders — flag down a staff member');
+    }
+    if (!branch.dineInEnabled) {
+      httpFail(400, 'This branch is not taking orders from the table right now');
+    }
 
     const shift = await this.prisma.shift.findFirst({ where: { branchId, status: 'OPEN' } });
     if (!shift) {
@@ -1980,7 +2103,12 @@ export class OrdersService {
     const subtotal = round2(sumMoney(lines.map((l) => round2(l.unitPrice.mul(l.quantity)))));
     const branch = await this.prisma.branch.findUniqueOrThrow({
       where: { id: ctx.branchId },
-      select: { maxOrderDiscountPercent: true, serviceTaxPercent: true },
+      select: {
+        maxOrderDiscountPercent: true,
+        serviceTaxPercent: true,
+        deliveryFee: true,
+        freeDeliveryFrom: true,
+      },
     });
 
     const { applied, nearly } = await this.evaluatePromotions(this.prisma, {
@@ -2004,7 +2132,13 @@ export class OrdersService {
       applied,
       maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
       taxPercent,
-      deliveryFee: dto.orderType === 'DELIVERY' ? (dto.deliveryFee ?? 0) : 0,
+      // The same figure the order will be charged, worked out the same way:
+      // a quote that names a different delivery price than the bill is worse
+      // than no quote at all.
+      deliveryFee:
+        dto.orderType === 'DELIVERY'
+          ? deliveryFeeFor(branch, Number(subtotal))
+          : 0,
       bookingFee: booking?.bookingFee ?? 0,
     });
 
@@ -2473,13 +2607,20 @@ export class OrdersService {
         // basket that has not been sent (`POST /orders/quote`). One function,
         // so the figure a cashier reads out cannot drift from the one the
         // guest is charged.
+        // What delivery costs is the branch's to say, and it is re-read on
+        // every repricing rather than frozen at the first dish: a basket that
+        // grows past the free-delivery line has to stop being charged for the
+        // trip, and one that shrinks back under it has to start again.
+        const deliveryFee =
+          order.orderType === 'DELIVERY'
+            ? money(deliveryFeeFor(branch, Number(subtotal)))
+            : ZERO;
         const { discountTotal, taxTotal, total } = priceOrder({
           subtotal,
           applied,
           maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
           taxPercent,
-          deliveryFee:
-            order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO,
+          deliveryFee,
           bookingFee: order.bookingFee,
         });
 
@@ -2496,6 +2637,7 @@ export class OrdersService {
             discountTotal,
             taxTotal,
             total,
+            deliveryFee,
             taxPercent: serviceChargeApplied,
             billRequestedAt: billStillValid,
             // The paper and the figure it asked for go together.

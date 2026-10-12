@@ -34,7 +34,6 @@ describe('delivery orders', () => {
     const res = await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'Ashgabat, Garaşsyzlyk şaýoly 15, kw. 42',
-      deliveryFee: 10,
     }).expect(201);
 
     expect(res.body.orderType).toBe('DELIVERY');
@@ -61,7 +60,16 @@ describe('delivery orders', () => {
     expect(order.deliveryAddress).toBe('Bitarap Türkmenistan şaýoly 7');
   });
 
-  it('adds the delivery fee to the total', async () => {
+  /// What delivery costs is the branch's price, not a figure in the request.
+  /// It used to come from the body, so the same trip cost whatever the person
+  /// taking the call happened to type.
+  const setDelivery = (data: {
+    deliveryFee?: number;
+    freeDeliveryFrom?: number | null;
+  }) =>
+    fixture.prisma.branch.update({ where: { id: world.branchId }, data });
+
+  it('adds the branch’s delivery fee to the total', async () => {
     const withoutFee = await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'A street',
@@ -70,11 +78,11 @@ describe('delivery orders', () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
     token = fixture.tokenFor(world.cashierCtx);
+    await setDelivery({ deliveryFee: 12.5 });
 
     const withFee = await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'A street',
-      deliveryFee: 12.5,
     }).expect(201);
 
     expect(Number(withFee.body.total) - Number(withoutFee.body.total)).toBeCloseTo(
@@ -83,13 +91,57 @@ describe('delivery orders', () => {
     );
   });
 
-  it('does not let a promotion discount the courier', async () => {
-    // The fee is added after the discount cap, so a whole-order promotion can
-    // never eat into it.
+  it('stops charging for the trip once the basket earns free delivery', async () => {
+    await setDelivery({ deliveryFee: 12.5, freeDeliveryFrom: 5 });
+
     const res = await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'A street',
-      deliveryFee: 15,
+    }).expect(201);
+
+    const order = await fixture.prisma.order.findUniqueOrThrow({
+      where: { id: res.body.id },
+    });
+    expect(Number(order.subtotal)).toBeGreaterThanOrEqual(5);
+    expect(Number(order.deliveryFee)).toBe(0);
+  });
+
+  it('still charges when the basket is short of the free line', async () => {
+    await setDelivery({ deliveryFee: 12.5, freeDeliveryFrom: 10_000 });
+
+    const res = await create({
+      orderType: 'DELIVERY',
+      deliveryAddress: 'A street',
+    }).expect(201);
+
+    const order = await fixture.prisma.order.findUniqueOrThrow({
+      where: { id: res.body.id },
+    });
+    expect(Number(order.deliveryFee)).toBe(12.5);
+  });
+
+  it('charges every order when there is no free line at all', async () => {
+    // Null is not zero: a line of zero would make every delivery free.
+    await setDelivery({ deliveryFee: 12.5, freeDeliveryFrom: null });
+
+    const res = await create({
+      orderType: 'DELIVERY',
+      deliveryAddress: 'A street',
+    }).expect(201);
+
+    const order = await fixture.prisma.order.findUniqueOrThrow({
+      where: { id: res.body.id },
+    });
+    expect(Number(order.deliveryFee)).toBe(12.5);
+  });
+
+  it('does not let a promotion discount the courier', async () => {
+    // The fee is added after the discount cap, so a whole-order promotion can
+    // never eat into it.
+    await setDelivery({ deliveryFee: 15 });
+    const res = await create({
+      orderType: 'DELIVERY',
+      deliveryAddress: 'A street',
     }).expect(201);
 
     const order = await fixture.prisma.order.findUniqueOrThrow({
@@ -103,12 +155,12 @@ describe('delivery orders', () => {
     expect(Number(order.total)).toBeCloseTo(expected, 2);
   });
 
-  it('keeps the fee off a dine-in order even if one is sent', async () => {
+  it('keeps the fee off a dine-in order however the branch prices delivery', async () => {
+    await setDelivery({ deliveryFee: 99 });
     const res = await create({
       orderType: 'DINE_IN',
       tableId: world.assignedTableId,
       deliveryAddress: 'Nowhere',
-      deliveryFee: 99,
     }).expect(201);
 
     const order = await fixture.prisma.order.findUniqueOrThrow({
@@ -128,12 +180,23 @@ describe('delivery orders', () => {
     await create({ orderType: 'TELEPORT' }).expect(400);
   });
 
-  it('rejects a negative delivery fee', async () => {
+  it('rejects a delivery fee the order tries to name for itself', async () => {
+    // The price belongs to the branch. A request carrying its own figure is
+    // refused rather than quietly ignored — a cashier whose number vanishes
+    // without a word would keep typing it.
     await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'A street',
-      deliveryFee: -5,
+      deliveryFee: 5,
     }).expect(400);
+  });
+
+  it('rejects a negative price in the branch’s own settings', async () => {
+    await request(server())
+      .patch('/settings')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ deliveryFee: -5 })
+      .expect(400);
   });
 
   describe('finding one', () => {

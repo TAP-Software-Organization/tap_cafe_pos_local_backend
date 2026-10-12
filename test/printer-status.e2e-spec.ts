@@ -125,18 +125,20 @@ describe('printer status', () => {
       expect(printer.printed).toContain('BAR');
     });
 
-    it('holds the order back when the roll is empty', async () => {
+    it('holds the ticket back when the roll is empty, not the order', async () => {
       await wireStation();
       printer.status = PRINTER_STATUS.outOfPaper;
       const orderId = await openOrder();
 
       await autoPrint.flush(orderId);
 
-      // The whole point: nothing came out, so nothing may claim it did.
+      // Nothing came out, and nothing claims it did. The kitchen is still
+      // told: its screens read what has been sent, and an empty roll is no
+      // reason for the food to go unmade.
       const order = await reload(orderId);
-      expect(order.orderStatus).toBe('OPEN');
       expect(order.items[0].printedAt).toBeNull();
       expect(printer.printed).toBe('');
+      expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
     });
 
     it('prints once the paper is back, with no second order needed', async () => {

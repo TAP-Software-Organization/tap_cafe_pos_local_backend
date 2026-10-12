@@ -149,16 +149,18 @@ describe('routing a combo across stations', () => {
 
   it('counts the combo printed only once every station has had its sheet', async () => {
     // The bar can print while the grill is out of paper. Half a combo is not
-    // an order the kitchen has: the whole thing has to be retried.
+    // a combo that has been printed: the line stays unprinted and the whole
+    // thing is retried. The order itself is the kitchen's either way — the
+    // screens must show the food whatever the paper is doing.
     grillPrinter.status = PRINTER_STATUS.outOfPaper;
     const orderId = await orderTheCombo();
 
     await autoPrint.flush(orderId);
 
     const order = await reload(orderId);
-    expect(order.orderStatus).toBe('OPEN');
     expect(order.items[0].printedAt).toBeNull();
     expect(barPrinter.printed).toContain('Business Lunch');
+    expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
   });
 
   it('finishes the combo once the stopped station is back', async () => {

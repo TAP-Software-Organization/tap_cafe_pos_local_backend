@@ -574,7 +574,16 @@ export class KitchenService {
     // order too. What it must not do is move the status: a bill that is paid
     // stays paid, and there is only one status field to say so.
     const paidWhileCooking = order.orderStatus === 'CLOSED';
-    if (!paidWhileCooking && !['SENT_TO_KITCHEN', 'COOKING', 'READY'].includes(order.orderStatus)) {
+    // SERVED is in the list because a table that has had everything it
+    // ordered is exactly the table that orders again. A dish added to a
+    // served order has to pull the order back out of SERVED, or the floor
+    // reads it as done while a coffee is still being made.
+    if (
+      !paidWhileCooking &&
+      !['SENT_TO_KITCHEN', 'COOKING', 'READY', 'SERVED'].includes(
+        order.orderStatus,
+      )
+    ) {
       return;
     }
 
@@ -590,6 +599,15 @@ export class KitchenService {
     const anyCooking = active.some((i) => i.kitchenStatus === 'COOKING' || i.kitchenStatus === 'READY');
 
     if (allReady) {
+      // An order already handed over stays handed over. Every line being
+      // cooked is true of a served order too, and without this the roll-up
+      // would walk it back to READY the next time anything touched it.
+      if (
+        order.orderStatus === 'SERVED' &&
+        active.every((i) => i.served)
+      ) {
+        return;
+      }
       // Stamped when the order *becomes* ready, which can happen twice: a
       // dish added to a ready order takes it out of ready, and finishing that
       // dish puts it back. The guest waited until the last one was up, so the

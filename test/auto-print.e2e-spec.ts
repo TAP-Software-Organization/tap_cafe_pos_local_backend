@@ -199,7 +199,12 @@ describe('auto-printing kitchen tickets', () => {
     expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
   });
 
-  it('keeps retrying and does not advance the order when the printer is unreachable', async () => {
+  it('hands the order to the kitchen even when the printer is unreachable', async () => {
+    // The screen and the printer are two outputs, not one. This used to hold
+    // the order at OPEN until paper came out, and the kitchen screens list
+    // what has been sent — so a branch with no working printer accepted
+    // orders the kitchen never heard about. The paper keeps being chased
+    // below; the food stops waiting on it.
     await fixture.prisma.kitchenStation.update({
       where: { id: world.stationId },
       // Nothing listens here; the socket refuses immediately.
@@ -210,7 +215,9 @@ describe('auto-printing kitchen tickets', () => {
     await autoPrint.flush(orderId);
 
     const order = await reload(orderId);
-    expect(order.orderStatus).toBe('OPEN');
+    expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(order.sentAt).not.toBeNull();
+    // What did not happen is the printing, and the line still says so.
     expect(order.items[0].printedAt).toBeNull();
   });
 });

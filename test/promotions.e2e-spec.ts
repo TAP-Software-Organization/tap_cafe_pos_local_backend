@@ -351,10 +351,14 @@ describe('a promotion on a whole category', () => {
 
     it('adds a delivery fee on top, undiscounted', async () => {
       await categoryPromotion();
+      // The branch's price, which is what the order will be charged too.
+      await fixture.prisma.branch.update({
+        where: { id: world.branchId },
+        data: { deliveryFee: 15 },
+      });
 
       const res = await quote([{ dishId: world.dishId, quantity: 1 }], {
         orderType: 'DELIVERY',
-        deliveryFee: 15,
       }).expect(201);
 
       // 10 of food, 2 off it, 15 for the courier which no promotion touches.

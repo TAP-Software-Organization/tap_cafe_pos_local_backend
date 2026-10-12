@@ -76,12 +76,6 @@ export class CreateOrderDto {
   @MaxLength(255)
   deliveryAddress?: string;
 
-  @ApiPropertyOptional({ description: 'Charged on top of the items, DELIVERY only' })
-  @IsOptional()
-  @IsNumber({ maxDecimalPlaces: 2 })
-  @Min(0)
-  @Max(10000)
-  deliveryFee?: number;
 
   @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()

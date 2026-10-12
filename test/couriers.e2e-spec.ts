@@ -62,7 +62,6 @@ describe('assigning a courier', () => {
       items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
       orderType: 'DELIVERY',
       deliveryAddress: 'Ashgabat, Oguzhan 12',
-      deliveryFee: 10,
     });
 
   const assign = (orderId: string, courierId: string) =>

@@ -102,6 +102,26 @@ export class AutoPrintService implements OnModuleInit {
     // A guest's order is not the kitchen's problem until a waiter takes it.
     if (order.orderStatus === 'PENDING') return;
 
+    // The kitchen screen and the printer are two outputs, not one.
+    //
+    // This used to wait for paper: the order became SENT_TO_KITCHEN only
+    // once a ticket had actually printed, and the screens list orders by
+    // sentAt. A branch with no printer — or one whose printer was unplugged
+    // — accepted a delivery, a takeaway or a booking and the kitchen never
+    // heard about it at all. The food is the kitchen's the moment somebody
+    // accepts it; the paper is a separate promise, and it keeps retrying
+    // below whether or not it is kept.
+    if (order.orderStatus === 'OPEN') {
+      await this.prisma.order.update({
+        where: { id: orderId },
+        data: { orderStatus: 'SENT_TO_KITCHEN', sentAt: new Date() },
+      });
+      this.realtime.notifyKitchen(order.branchId, {
+        type: 'KITCHEN_QUEUE_CHANGED',
+        orderId,
+      });
+    }
+
     const printedItemIds = await this.kitchen.printTicketsFor(order, order.items);
 
     if (printedItemIds.length > 0) {
@@ -116,13 +136,7 @@ export class AutoPrintService implements OnModuleInit {
     if (everythingPrinted) {
       this.attempts.delete(orderId);
       this.alerted.delete(orderId);
-      if (order.orderStatus === 'OPEN') {
-        await this.prisma.order.update({
-          where: { id: orderId },
-          data: { orderStatus: 'SENT_TO_KITCHEN', sentAt: new Date() },
-        });
-        this.logger.log(`Order #${order.orderNumber} printed — now SENT_TO_KITCHEN`);
-      }
+      this.logger.log(`Order #${order.orderNumber} printed`);
       return;
     }
 
