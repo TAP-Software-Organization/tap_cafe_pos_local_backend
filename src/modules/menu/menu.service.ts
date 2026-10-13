@@ -35,11 +35,23 @@ const DISH_RESPONSE_INCLUDE = {
 } as const;
 
 /// A dish's portions, cheapest-looking first, with the money as a plain number
-/// so a client never has to know about Decimal.
-function toVariantResponses(variants: { id: string; name: string; priceDelta: unknown; sortOrder: number }[]) {
+/// so a client never has to know about Decimal, and all three names so each
+/// screen can print in its own language.
+type VariantRow = {
+  id: string;
+  nameEn: string;
+  nameRu: string | null;
+  nameTm: string | null;
+  priceDelta: unknown;
+  sortOrder: number;
+};
+
+function toVariantResponses(variants: VariantRow[]) {
   return variants.map((v) => ({
     id: v.id,
-    name: v.name,
+    nameEn: v.nameEn,
+    nameRu: v.nameRu,
+    nameTm: v.nameTm,
     priceDelta: Number(v.priceDelta),
     sortOrder: v.sortOrder,
   }));
@@ -47,9 +59,13 @@ function toVariantResponses(variants: { id: string; name: string; priceDelta: un
 
 /// Portions as Prisma wants them for a create. The order they arrive in is the
 /// order they are shown in, unless the caller numbers them itself.
-function variantCreateRows(variants: { name: string; priceDelta?: number; sortOrder?: number }[]) {
+function variantCreateRows(
+  variants: { nameEn: string; nameRu?: string; nameTm?: string; priceDelta?: number; sortOrder?: number }[],
+) {
   return variants.map((v, i) => ({
-    name: v.name,
+    nameEn: v.nameEn,
+    nameRu: v.nameRu ?? null,
+    nameTm: v.nameTm ?? null,
     priceDelta: v.priceDelta ?? 0,
     sortOrder: v.sortOrder ?? i,
   }));
@@ -724,7 +740,7 @@ export class MenuService {
       dishesExtras: { extraId: string }[];
       dishCategories: { categoryId: string }[];
       image: { id: string; folderName: string; ext: string } | null;
-      variants?: { id: string; name: string; priceDelta: unknown; sortOrder: number }[];
+      variants?: VariantRow[];
     } & Record<string, unknown>,
   ) {
     const { dishesExtras, dishCategories, variants, ...rest } = dish;

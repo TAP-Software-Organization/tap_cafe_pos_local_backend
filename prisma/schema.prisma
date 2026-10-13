@@ -188,48 +188,48 @@ model Tenant {
 /// (rather than folded into a config file) so the schema stays byte-for-byte
 /// compatible with remote's Branch model for whenever sync starts.
 model Branch {
-  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId                String   @map("tenant_id") @db.Uuid
-  name                    String   @db.VarChar(250)
-  address                 String?  @db.VarChar(250)
+  id                      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId                String  @map("tenant_id") @db.Uuid
+  name                    String  @db.VarChar(250)
+  address                 String? @db.VarChar(250)
   latitude                Float?
   longitude               Float?
-  phone                   String?  @db.VarChar(20)
-  isActive                Boolean  @default(true) @map("is_active")
-  allowMixedPayments      Boolean  @default(true) @map("allow_mixed_payments")
-  takeawayEnabled         Boolean  @default(true) @map("takeaway_enabled")
-  deliveryEnabled         Boolean  @default(false) @map("delivery_enabled")
-  serviceTaxPercent       Float?   @map("service_tax_percent")
+  phone                   String? @db.VarChar(20)
+  isActive                Boolean @default(true) @map("is_active")
+  allowMixedPayments      Boolean @default(true) @map("allow_mixed_payments")
+  takeawayEnabled         Boolean @default(true) @map("takeaway_enabled")
+  deliveryEnabled         Boolean @default(false) @map("delivery_enabled")
+  serviceTaxPercent       Float?  @map("service_tax_percent")
   /// Upper bound on the total promotion discount per order, as a percent of
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
   /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
-  maxOrderDiscountPercent Int      @default(100) @map("max_order_discount_percent")
+  maxOrderDiscountPercent Int     @default(100) @map("max_order_discount_percent")
 
   /// What holding a table costs the guest. Charged once per booking, on top
   /// of the food and never discounted. 0 turns it off.
-  bookingFee              Decimal  @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  bookingFee Decimal @default(0) @map("booking_fee") @db.Decimal(10, 2)
 
   /// One password for every menu tablet in this branch, bcrypt. Null means
   /// none has been set, and the tablets say so rather than letting anyone
   /// past the gate it guards.
-  menuPasswordHash        String?  @map("menu_password_hash") @db.VarChar(255)
-  currency                String   @default("TMT") @db.VarChar(5)
-  timezone                String   @default("Asia/Ashgabat") @db.VarChar(50)
+  menuPasswordHash       String? @map("menu_password_hash") @db.VarChar(255)
+  currency               String  @default("TMT") @db.VarChar(5)
+  timezone               String  @default("Asia/Ashgabat") @db.VarChar(50)
   /// Where receipts print. Kitchen tickets go to a station's own printer;
   /// the bill belongs at the counter.
-  receiptPrinterIp        String?  @map("receipt_printer_ip") @db.VarChar(45)
-  receiptPrinterPort      Int      @default(9100) @map("receipt_printer_port")
+  receiptPrinterIp       String? @map("receipt_printer_ip") @db.VarChar(45)
+  receiptPrinterPort     Int     @default(9100) @map("receipt_printer_port")
   /// What language the guest's bill prints in.
-  receiptPrinterLanguage  String   @default("en") @map("receipt_printer_language") @db.VarChar(2)
+  receiptPrinterLanguage String  @default("en") @map("receipt_printer_language") @db.VarChar(2)
 
   /// How the guest's bill is dressed. A thermal printer has its own fonts
   /// and a fixed 48-character roll, so this is everything that can be
   /// changed without turning the receipt into a picture: the words around
   /// the order, the weight and size of each block, and which blocks print.
-  receiptSlogan           String?  @map("receipt_slogan") @db.VarChar(80)
-  receiptAddress          String?  @map("receipt_address") @db.VarChar(120)
-  receiptPhone            String?  @map("receipt_phone") @db.VarChar(40)
-  receiptFooter           String?  @map("receipt_footer") @db.VarChar(160)
+  receiptSlogan    String? @map("receipt_slogan") @db.VarChar(80)
+  receiptAddress   String? @map("receipt_address") @db.VarChar(120)
+  receiptPhone     String? @map("receipt_phone") @db.VarChar(40)
+  receiptFooter    String? @map("receipt_footer") @db.VarChar(160)
   /// Per-block weight and size, keyed by the receipt's own block names —
   /// `{"total": {"bold": false}, "slogan": {"size": "TALL"}}`. A block that
   /// is absent, and a branch whose column is null, print the way the bill
@@ -239,7 +239,7 @@ model Branch {
   /// and will grow one whenever the receipt does; the shape is validated in
   /// the DTO, which is where a bad value can still be refused with a
   /// message instead of a constraint violation.
-  receiptStyles           Json?    @map("receipt_styles")
+  receiptStyles    Json?   @map("receipt_styles")
   /// Which of the movable blocks print, keyed by the same block names —
   /// `{"address": true, "addressBottom": true}` puts the address in both
   /// halves of the roll. Only the slogan, the address and the phone move;
@@ -247,11 +247,11 @@ model Branch {
   ///
   /// The words themselves are not in here. A cafe has one address, and a
   /// second copy of it is a way to end up with two different ones.
-  receiptPlacement        Json?    @map("receipt_placement")
-  receiptShowLogo         Boolean  @default(true) @map("receipt_show_logo")
-  receiptShowQr           Boolean  @default(true) @map("receipt_show_qr")
+  receiptPlacement Json?   @map("receipt_placement")
+  receiptShowLogo  Boolean @default(true) @map("receipt_show_logo")
+  receiptShowQr    Boolean @default(true) @map("receipt_show_qr")
 
-  createdAt               DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   halls                   Hall[]
@@ -281,32 +281,32 @@ model Branch {
   themeColor              String                   @default("#E11D48") @map("theme_color") @db.VarChar(9)
   instagram               String?                  @db.VarChar(120)
   /// TikTok handle (no @). Parity with tap_cafe_pos_backend.
-  tiktok             String?  @db.VarChar(120)
+  tiktok                  String?                  @db.VarChar(120)
   dineInEnabled           Boolean                  @default(true) @map("dine_in_enabled")
   deliveryFee             Decimal                  @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   minOrder                Decimal                  @default(0) @map("min_order") @db.Decimal(10, 2)
   /// Guest-facing cafe settings, authored in the remote cafe admin (TAPeatit
   /// A-04/A-08/A-12/A-13/A-14). Parity with tap_backend_main — branch rows sync
   /// both ways, so these columns must exist on both sides.
-  phones              Json      @default("[]") @db.JsonB
-  cuisines            String[]  @default([])
-  acceptsReservations Boolean   @default(true) @map("accepts_reservations")
-  allowsPreorder      Boolean   @default(true) @map("allows_preorder")
-  ordersPausedUntil   DateTime? @map("orders_paused_until") @db.Timestamptz(6)
-  freeDeliveryFrom    Decimal?  @map("free_delivery_from") @db.Decimal(10, 2)
-  deliveryEtaMin      Int?      @map("delivery_eta_min")
-  deliveryEtaMax      Int?      @map("delivery_eta_max")
+  phones                  Json                     @default("[]") @db.JsonB
+  cuisines                String[]                 @default([])
+  acceptsReservations     Boolean                  @default(true) @map("accepts_reservations")
+  allowsPreorder          Boolean                  @default(true) @map("allows_preorder")
+  ordersPausedUntil       DateTime?                @map("orders_paused_until") @db.Timestamptz(6)
+  freeDeliveryFrom        Decimal?                 @map("free_delivery_from") @db.Decimal(10, 2)
+  deliveryEtaMin          Int?                     @map("delivery_eta_min")
+  deliveryEtaMax          Int?                     @map("delivery_eta_max")
   /// Booking rules (A-21), special dates (A-20), delivery radius (A-16) —
   /// authored in the remote cafe admin; parity with tap_backend_main.
-  bookingSlotMinutes  Int       @default(30) @map("booking_slot_minutes")
-  bookingHorizonDays  Int       @default(90) @map("booking_horizon_days")
-  tableHoldMinutes    Int       @default(15) @map("table_hold_minutes")
-  lastSeatingMinutes  Int       @default(30) @map("last_seating_minutes")
-  specialDays         Json      @default("[]") @map("special_days") @db.JsonB
-  deliveryRadiusKm    Decimal?  @map("delivery_radius_km") @db.Decimal(6, 2)
+  bookingSlotMinutes      Int                      @default(30) @map("booking_slot_minutes")
+  bookingHorizonDays      Int                      @default(90) @map("booking_horizon_days")
+  tableHoldMinutes        Int                      @default(15) @map("table_hold_minutes")
+  lastSeatingMinutes      Int                      @default(30) @map("last_seating_minutes")
+  specialDays             Json                     @default("[]") @map("special_days") @db.JsonB
+  deliveryRadiusKm        Decimal?                 @map("delivery_radius_km") @db.Decimal(6, 2)
   /// Schema batch 3 — parity with tap_cafe_pos_backend (remote).
   /// C-10: what a courier earns per delivery; snapshotted on the delivery.
-  courierFee          Decimal?  @map("courier_fee") @db.Decimal(10, 2)
+  courierFee              Decimal?                 @map("courier_fee") @db.Decimal(10, 2)
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?
@@ -781,15 +781,15 @@ model ComboSlotOption {
 }
 
 model KitchenStation {
-  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId    String  @map("branch_id") @db.Uuid
-  name        String  @db.VarChar(50)
-  printerIp   String? @map("printer_ip") @db.VarChar(50)
-  printerPort Int     @default(9100) @map("printer_port")
-  isActive    Boolean @default(true) @map("is_active")
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String            @map("branch_id") @db.Uuid
+  name        String            @db.VarChar(50)
+  printerIp   String?           @map("printer_ip") @db.VarChar(50)
+  printerPort Int               @default(9100) @map("printer_port")
+  isActive    Boolean           @default(true) @map("is_active")
   /// What language this station's tickets print in. Per station, not per
   /// branch: the bar and the kitchen can be staffed by different people.
-  language    String  @default("en") @map("language") @db.VarChar(2)
+  language    String            @default("en") @map("language") @db.VarChar(2)
   /// Where this station's tickets go. A kitchen with a printer takes paper; a
   /// kitchen with a tablet takes them on screen and answers back — accepted,
   /// cooking, ready. BOTH is for a screen kitchen that wants paper as well,
@@ -833,55 +833,55 @@ model Shift {
 }
 
 model Order {
-  id              String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId        String        @map("tenant_id") @db.Uuid
-  branchId        String        @map("branch_id") @db.Uuid
-  shiftId         String?       @map("shift_id") @db.Uuid
-  tableId         String?       @map("table_id") @db.Uuid
-  orderNumber     Int           @map("order_number")
-  orderType       OrderType     @map("order_type")
-  orderStatus     OrderStatus   @default(OPEN) @map("order_status")
-  guestsCount     Int?          @map("guests_count")
-  customerName    String?       @map("customer_name") @db.VarChar(50)
-  customerPhone   String?       @map("customer_phone") @db.VarChar(20)
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String        @map("tenant_id") @db.Uuid
+  branchId         String        @map("branch_id") @db.Uuid
+  shiftId          String?       @map("shift_id") @db.Uuid
+  tableId          String?       @map("table_id") @db.Uuid
+  orderNumber      Int           @map("order_number")
+  orderType        OrderType     @map("order_type")
+  orderStatus      OrderStatus   @default(OPEN) @map("order_status")
+  guestsCount      Int?          @map("guests_count")
+  customerName     String?       @map("customer_name") @db.VarChar(50)
+  customerPhone    String?       @map("customer_phone") @db.VarChar(20)
   /// Where a DELIVERY order is going. Required for DELIVERY, null otherwise —
   /// a courier needs somewhere to take it.
-  deliveryAddress String?       @map("delivery_address") @db.VarChar(250)
+  deliveryAddress  String?       @map("delivery_address") @db.VarChar(250)
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
-  deliveryFee     Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  deliveryFee      Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   /// What this order was charged for holding the table, snapshotted the way
   /// the delivery fee is: the branch's price can change tomorrow and a bill
   /// printed today must not change with it.
-  bookingFee      Decimal       @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  bookingFee       Decimal       @default(0) @map("booking_fee") @db.Decimal(10, 2)
   /// The booking it was charged for, so a second trip to the same table
   /// inside one booking is not charged twice. No foreign key on purpose —
   /// sync applies rows with triggers off and in no guaranteed order, and a
   /// booking that has not landed yet must not refuse the order naming it.
-  reservationId   String?       @map("reservation_id") @db.Uuid
+  reservationId    String?       @map("reservation_id") @db.Uuid
   /// Where the courier is actually going, when the guest dropped a pin rather
   /// than only typing an address.
-  deliveryLat     Float?        @map("delivery_lat")
-  deliveryLng     Float?        @map("delivery_lng")
-  deliveryNote    String?       @map("delivery_note") @db.VarChar(250)
+  deliveryLat      Float?        @map("delivery_lat")
+  deliveryLng      Float?        @map("delivery_lng")
+  deliveryNote     String?       @map("delivery_note") @db.VarChar(250)
   /// C-11: the rest of the address, in parts (remote parity).
-  deliveryEntrance String?      @map("delivery_entrance") @db.VarChar(20)
-  deliveryFloor    String?      @map("delivery_floor") @db.VarChar(20)
-  deliveryFlat     String?      @map("delivery_flat") @db.VarChar(20)
+  deliveryEntrance String?       @map("delivery_entrance") @db.VarChar(20)
+  deliveryFloor    String?       @map("delivery_floor") @db.VarChar(20)
+  deliveryFlat     String?       @map("delivery_flat") @db.VarChar(20)
   /// W-011: the number guests and couriers see (#1042), per branch.
-  publicNumber     Int?         @map("public_number")
+  publicNumber     Int?          @map("public_number")
   /// When the cafe expects the order to be ready or delivered.
-  estimatedAt     DateTime?     @map("estimated_at") @db.Timestamptz(6)
+  estimatedAt      DateTime?     @map("estimated_at") @db.Timestamptz(6)
   /// An order-level discount, distinct from discountTotal, which is the money
   /// that promotions and this discount together took off.
-  discountType    DiscountType? @map("discount_type")
-  discountValue   Decimal?      @map("discount_value") @db.Decimal(10, 2)
-  subtotal        Decimal       @default(0) @db.Decimal(10, 2)
-  discountTotal   Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
-  taxPercent      Float?        @map("tax_percent")
-  taxTotal        Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
-  total           Decimal       @default(0) @db.Decimal(10, 2)
-  amountPaid      Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
+  discountType     DiscountType? @map("discount_type")
+  discountValue    Decimal?      @map("discount_value") @db.Decimal(10, 2)
+  subtotal         Decimal       @default(0) @db.Decimal(10, 2)
+  discountTotal    Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
+  taxPercent       Float?        @map("tax_percent")
+  taxTotal         Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
+  total            Decimal       @default(0) @db.Decimal(10, 2)
+  amountPaid       Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
 
   /// What the branch decided not to collect, and why.
   ///
@@ -1039,6 +1039,11 @@ model OrderItem {
   extras            OrderItemExtra[]
   comboSlots        OrderItemComboSlot[]
   variantName       String?              @map("variant_name") @db.VarChar(120)
+  /// The portion in the other two languages, snapshotted like the dish's own
+  /// name beside it: a ticket prints in its printer's language, and by then
+  /// the size may have been renamed.
+  variantNameRu     String?              @map("variant_name_ru") @db.VarChar(120)
+  variantNameTm     String?              @map("variant_name_tm") @db.VarChar(120)
   variantPriceDelta Decimal?             @map("variant_price_delta") @db.Decimal(10, 2)
 
   /// Serves the "what is still live on this order" read, which filters
@@ -1048,13 +1053,13 @@ model OrderItem {
 }
 
 model OrderItemExtra {
-  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orderItemId  String  @map("order_item_id") @db.Uuid
-  extraId      String? @map("extra_id") @db.Uuid
-  nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+  id             String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemId    String  @map("order_item_id") @db.Uuid
+  extraId        String? @map("extra_id") @db.Uuid
+  nameSnapshot   String  @map("name_snapshot") @db.VarChar(50)
   nameRuSnapshot String? @map("name_ru_snapshot") @db.VarChar(50)
   nameTmSnapshot String? @map("name_tm_snapshot") @db.VarChar(50)
-  priceDelta   Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
+  priceDelta     Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
 
   orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
   extra     Extra?    @relation(fields: [extraId], references: [id], onDelete: SetNull)
@@ -1063,10 +1068,10 @@ model OrderItemExtra {
 }
 
 model OrderItemComboSlot {
-  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orderItemId  String  @map("order_item_id") @db.Uuid
-  comboSlotId  String? @map("combo_slot_id") @db.Uuid
-  nameSnapshot String  @map("name_snapshot") @db.VarChar(50)
+  id             String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderItemId    String  @map("order_item_id") @db.Uuid
+  comboSlotId    String? @map("combo_slot_id") @db.Uuid
+  nameSnapshot   String  @map("name_snapshot") @db.VarChar(50)
   nameRuSnapshot String? @map("name_ru_snapshot") @db.VarChar(50)
   nameTmSnapshot String? @map("name_tm_snapshot") @db.VarChar(50)
 
@@ -1590,21 +1595,21 @@ model Courier {
 }
 
 model Delivery {
-  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orderId     String         @unique @map("order_id") @db.Uuid
-  courierId   String?        @map("courier_id") @db.Uuid
-  status      DeliveryStatus @default(ASSIGNED)
-  assignedAt  DateTime       @default(now()) @map("assigned_at") @db.Timestamptz(6)
-  pickedUpAt  DateTime?      @map("picked_up_at") @db.Timestamptz(6)
-  deliveredAt DateTime?      @map("delivered_at") @db.Timestamptz(6)
-  failedAt    DateTime?      @map("failed_at") @db.Timestamptz(6)
-  failReason  String?        @map("fail_reason") @db.VarChar(250)
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId          String         @unique @map("order_id") @db.Uuid
+  courierId        String?        @map("courier_id") @db.Uuid
+  status           DeliveryStatus @default(ASSIGNED)
+  assignedAt       DateTime       @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  pickedUpAt       DateTime?      @map("picked_up_at") @db.Timestamptz(6)
+  deliveredAt      DateTime?      @map("delivered_at") @db.Timestamptz(6)
+  failedAt         DateTime?      @map("failed_at") @db.Timestamptz(6)
+  failReason       String?        @map("fail_reason") @db.VarChar(250)
   /// C-10 / C-31 (remote parity): the courier's fee, the cash they collected,
   /// and when the cafe took it back. No FK on handed_over_by.
-  courierFee       Decimal?  @map("courier_fee") @db.Decimal(10, 2)
-  cashCollected    Decimal?  @map("cash_collected") @db.Decimal(10, 2)
-  cashHandedOverAt DateTime? @map("cash_handed_over_at") @db.Timestamptz(6)
-  handedOverBy     String?   @map("handed_over_by") @db.Uuid
+  courierFee       Decimal?       @map("courier_fee") @db.Decimal(10, 2)
+  cashCollected    Decimal?       @map("cash_collected") @db.Decimal(10, 2)
+  cashHandedOverAt DateTime?      @map("cash_handed_over_at") @db.Timestamptz(6)
+  handedOverBy     String?        @map("handed_over_by") @db.Uuid
 
   order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
   courier Courier? @relation(fields: [courierId], references: [id], onDelete: SetNull)
@@ -1648,9 +1653,15 @@ model Notification {
 }
 
 model DishVariant {
-  id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  dishId     String  @map("dish_id") @db.Uuid
-  name       String  @db.VarChar(120)
+  id     String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dishId String @map("dish_id") @db.Uuid
+
+  /// Named the way a dish is: nameEn is the base every client falls back to,
+  /// the other two are filled in when the cafe has them. "S" and "30 cm"
+  /// read the same everywhere; "Большая порция" does not.
+  nameEn     String  @map("name_en") @db.VarChar(120)
+  nameRu     String? @map("name_ru") @db.VarChar(120)
+  nameTm     String? @map("name_tm") @db.VarChar(120)
   priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   sortOrder  Int     @default(0) @map("sort_order")
 

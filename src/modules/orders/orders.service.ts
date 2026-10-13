@@ -30,6 +30,7 @@ import {
   named,
   sendTicket,
   type ReceiptDesign,
+  type TicketLang,
 } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import {
@@ -226,6 +227,28 @@ const nameSnapshots = (source: {
   nameRuSnapshot: source.nameRu ?? null,
   nameTmSnapshot: source.nameTm ?? null,
 });
+
+/// A dish's name with the portion it was sold in, both in the language the
+/// paper prints in.
+const portionOn = (
+  name: string,
+  line: {
+    variantName: string | null;
+    variantNameRu: string | null;
+    variantNameTm: string | null;
+  },
+  lang: TicketLang,
+) => {
+  const portion = named(
+    {
+      nameSnapshot: line.variantName ?? '',
+      nameRuSnapshot: line.variantNameRu,
+      nameTmSnapshot: line.variantNameTm,
+    },
+    lang,
+  );
+  return portion ? `${name} (${portion})` : name;
+};
 
 /// Stands in for "no order of its own" when a basket is priced before it is
 /// sent. Never stored; it only has to match nothing.
@@ -1415,8 +1438,9 @@ export class OrdersService {
       items: selection.lines.map(({ item: i, quantity }) => ({
         // The size is part of what the guest is paying for: a bill reading
         // "Pizza 120" next to a menu where the small one is 80 reads as an
-        // overcharge until somebody explains it.
-        name: i.variantName ? `${named(i, lang)} (${i.variantName})` : named(i, lang),
+        // overcharge until somebody explains it. In the receipt printer's
+        // own language, like everything else on the paper.
+        name: portionOn(named(i, lang), i, lang),
         quantity,
         unitPrice: i.unitPrice.toFixed(2),
         totalPrice: round2(money(i.unitPrice).mul(quantity)).toFixed(2),
@@ -2224,7 +2248,13 @@ export class OrdersService {
   private resolveDishVariant(
     dish: {
       nameEn: string;
-      variants: { id: string; name: string; priceDelta: Prisma.Decimal }[];
+      variants: {
+        id: string;
+        nameEn: string;
+        nameRu: string | null;
+        nameTm: string | null;
+        priceDelta: Prisma.Decimal;
+      }[];
     },
     variantId: string | undefined,
   ) {
@@ -2263,9 +2293,12 @@ export class OrdersService {
         ...nameSnapshots(dish),
         priceSnapshot: dish.price,
         imageIdSnapshot: dish.imageId,
-        // The portion is snapshotted like the name and the price: renaming
-        // "Large" to "XL" tomorrow must not rewrite what was sold today.
-        variantName: variant?.name ?? null,
+        // The portion is snapshotted like the name and the price, in all
+        // three languages: renaming "Large" to "XL" tomorrow must not rewrite
+        // what was sold today, and the ticket prints in its printer's tongue.
+        variantName: variant?.nameEn ?? null,
+        variantNameRu: variant?.nameRu ?? null,
+        variantNameTm: variant?.nameTm ?? null,
         variantPriceDelta: variant ? money(variant.priceDelta) : null,
         quantity,
         unitPrice,

@@ -7,14 +7,30 @@ import { IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'clas
 /// smallest portion is the dish's price with a delta of zero, and the bigger
 /// ones add to it. That is how the server and the website already read this
 /// table, and it means raising a dish's price raises every portion with it.
+///
+/// Named the way a dish is, in three languages: "S" and "30 cm" read the same
+/// everywhere, "Большая порция" does not, and the guest tablet, the kitchen
+/// screen and the receipt each print in their own.
 export class DishVariantDto {
   @ApiProperty({
     maxLength: 120,
-    description: 'What the guest sees — "Small", "30 cm", "0.5 л"',
+    description: 'What the guest sees — "Small", "30 cm". The base every client falls back to.',
   })
   @IsString()
   @MaxLength(120)
-  name!: string;
+  nameEn!: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  nameTm?: string;
 
   @ApiPropertyOptional({
     default: 0,

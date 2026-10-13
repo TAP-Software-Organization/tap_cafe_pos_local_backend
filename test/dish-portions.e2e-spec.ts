@@ -71,9 +71,9 @@ describe('a dish sold in portions', () => {
     auth(request(server()).patch(`/menu/dishes/${id}`)).send(body);
 
   const threeSizes = [
-    { name: 'Small' },
-    { name: 'Medium', priceDelta: 20 },
-    { name: 'Large', priceDelta: 40 },
+    { nameEn: 'Small', nameRu: 'Маленькая', nameTm: 'Kiçi' },
+    { nameEn: 'Medium', nameRu: 'Средняя', nameTm: 'Orta', priceDelta: 20 },
+    { nameEn: 'Large', nameRu: 'Большая', nameTm: 'Uly', priceDelta: 40 },
   ];
 
   /// A pizza with its three sizes, and the id of each.
@@ -81,7 +81,14 @@ describe('a dish sold in portions', () => {
     const res = await create({ variants }).expect(201);
     return {
       id: res.body.id as string,
-      sizes: res.body.variants as { id: string; name: string; priceDelta: number; sortOrder: number }[],
+      sizes: res.body.variants as {
+        id: string;
+        nameEn: string;
+        nameRu: string | null;
+        nameTm: string | null;
+        priceDelta: number;
+        sortOrder: number;
+      }[],
     };
   }
 
@@ -97,7 +104,7 @@ describe('a dish sold in portions', () => {
     it('stores the sizes a dish is created with, in the order they were sent', async () => {
       const { sizes } = await pizza();
 
-      expect(sizes.map((v) => [v.name, v.priceDelta, v.sortOrder])).toEqual([
+      expect(sizes.map((v) => [v.nameEn, v.priceDelta, v.sortOrder])).toEqual([
         ['Small', 0, 0],
         ['Medium', 20, 1],
         ['Large', 40, 2],
@@ -117,15 +124,17 @@ describe('a dish sold in portions', () => {
 
       const dishes = res.body.categories.flatMap((c: any) => c.dishes);
       const found = dishes.find((d: any) => d.nameEn === 'Pizza');
-      expect(found.variants.map((v: any) => v.name)).toEqual(['Small', 'Medium', 'Large']);
+      expect(found.variants.map((v: any) => v.nameEn)).toEqual(['Small', 'Medium', 'Large']);
     });
 
     it('replaces the whole list on an update, like extras and categories', async () => {
       const { id } = await pizza();
 
-      const res = await patch(id, { variants: [{ name: '30 cm' }, { name: '40 cm', priceDelta: 25 }] }).expect(200);
+      const res = await patch(id, {
+        variants: [{ nameEn: '30 cm' }, { nameEn: '40 cm', priceDelta: 25 }],
+      }).expect(200);
 
-      expect(res.body.variants.map((v: any) => v.name)).toEqual(['30 cm', '40 cm']);
+      expect(res.body.variants.map((v: any) => v.nameEn)).toEqual(['30 cm', '40 cm']);
       expect(await fixture.prisma.dishVariant.count({ where: { dishId: id } })).toBe(2);
     });
 
@@ -147,14 +156,14 @@ describe('a dish sold in portions', () => {
 
     it('refuses a portion with no name, and one priced below zero', async () => {
       await create({ variants: [{ priceDelta: 10 }] }).expect(400);
-      await create({ variants: [{ name: 'Large', priceDelta: -5 }] }).expect(400);
+      await create({ variants: [{ nameEn: 'Large', priceDelta: -5 }] }).expect(400);
     });
   });
 
   describe('ordering one', () => {
     it('charges the dish price plus that size, and keeps its name on the line', async () => {
       const { id, sizes } = await pizza();
-      const large = sizes.find((v) => v.name === 'Large')!;
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
 
       const res = await orderWith({
         itemType: 'DISH',
@@ -165,6 +174,8 @@ describe('a dish sold in portions', () => {
 
       const line = res.body.items[0];
       expect(line.variantName).toBe('Large');
+      expect(line.variantNameRu).toBe('Большая');
+      expect(line.variantNameTm).toBe('Uly');
       expect(Number(line.unitPrice)).toBe(120);
       expect(Number(line.totalPrice)).toBe(240);
       expect(Number(line.variantPriceDelta)).toBe(40);
@@ -172,7 +183,7 @@ describe('a dish sold in portions', () => {
 
     it('charges the dish price for the size that adds nothing', async () => {
       const { id, sizes } = await pizza();
-      const small = sizes.find((v) => v.name === 'Small')!;
+      const small = sizes.find((v) => v.nameEn === 'Small')!;
 
       const res = await orderWith({ itemType: 'DISH', dishId: id, variantId: small.id }).expect(201);
 
@@ -189,7 +200,10 @@ describe('a dish sold in portions', () => {
 
     it('refuses a size that belongs to another dish', async () => {
       const { sizes } = await pizza();
-      const other = await create({ nameEn: 'Lahmajun', variants: [{ name: 'One size' }] }).expect(201);
+      const other = await create({
+        nameEn: 'Lahmajun',
+        variants: [{ nameEn: 'One size' }],
+      }).expect(201);
 
       const res = await orderWith({
         itemType: 'DISH',
@@ -218,10 +232,10 @@ describe('a dish sold in portions', () => {
 
     it('keeps the size the guest was sold even after it is renamed', async () => {
       const { id, sizes } = await pizza();
-      const large = sizes.find((v) => v.name === 'Large')!;
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
       const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
 
-      await patch(id, { variants: [{ name: 'XL', priceDelta: 60 }] }).expect(200);
+      await patch(id, { variants: [{ nameEn: 'XL', priceDelta: 60 }] }).expect(200);
 
       const line = await fixture.prisma.orderItem.findFirstOrThrow({
         where: { orderId: order.body.id },
@@ -233,7 +247,7 @@ describe('a dish sold in portions', () => {
 
     it('quotes a basket at the same price it charges', async () => {
       const { id, sizes } = await pizza();
-      const medium = sizes.find((v) => v.name === 'Medium')!;
+      const medium = sizes.find((v) => v.nameEn === 'Medium')!;
 
       const res = await auth(request(server()).post('/orders/quote'))
         .send({ items: [{ itemType: 'DISH', dishId: id, variantId: medium.id, quantity: 1 }] })
@@ -246,7 +260,7 @@ describe('a dish sold in portions', () => {
   describe('what the kitchen is told', () => {
     it('names the size on the ticket line, so the cook knows which pizza', async () => {
       const { id, sizes } = await pizza();
-      const large = sizes.find((v) => v.name === 'Large')!;
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
       const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
       await auth(request(server()).post(`/orders/${order.body.id}/send-to-kitchen`)).expect(201);
 
@@ -260,9 +274,24 @@ describe('a dish sold in portions', () => {
       expect(line.variantName).toBe('Large');
     });
 
+    it('prints the size in the station language, not in the one it was typed in', async () => {
+      await fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { language: 'ru' },
+      });
+      const { id, sizes } = await pizza();
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
+      const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
+
+      await auth(request(server()).post(`/orders/${order.body.id}/send-to-kitchen`)).expect(201);
+
+      const text = await printedText();
+      expect(text.some((l) => l.includes('Пицца (Большая)'))).toBe(true);
+    });
+
     it('prints the size on the paper ticket, next to the dish', async () => {
       const { id, sizes } = await pizza();
-      const large = sizes.find((v) => v.name === 'Large')!;
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
       const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
 
       await auth(request(server()).post(`/orders/${order.body.id}/send-to-kitchen`)).expect(201);
@@ -275,7 +304,7 @@ describe('a dish sold in portions', () => {
   describe('what the guest is charged for', () => {
     it('names the size on the bill, so the price on it adds up', async () => {
       const { id, sizes } = await pizza();
-      const large = sizes.find((v) => v.name === 'Large')!;
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
       const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
 
       await auth(request(server()).post(`/orders/${order.body.id}/bill`)).expect(201);
@@ -283,6 +312,40 @@ describe('a dish sold in portions', () => {
       const text = await printedText();
       const line = text.find((l) => l.includes('Pizza'));
       expect(line).toContain('(Large)');
+    });
+
+    it('names the size on the bill in the receipt printer language', async () => {
+      await fixture.prisma.branch.update({
+        where: { id: world.branchId },
+        data: { receiptPrinterLanguage: 'ru' },
+      });
+      const { id, sizes } = await pizza();
+      const large = sizes.find((v) => v.nameEn === 'Large')!;
+      const order = await orderWith({ itemType: 'DISH', dishId: id, variantId: large.id }).expect(201);
+
+      await auth(request(server()).post(`/orders/${order.body.id}/bill`)).expect(201);
+
+      const text = await printedText();
+      expect(text.some((l) => l.includes('(Большая)'))).toBe(true);
+    });
+
+    it('falls back to the base name where the cafe left a language blank', async () => {
+      await fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { language: 'tm' },
+      });
+      const res = await create({ variants: [{ nameEn: '30 cm' }] }).expect(201);
+      const only = res.body.variants[0];
+      const order = await orderWith({
+        itemType: 'DISH',
+        dishId: res.body.id,
+        variantId: only.id,
+      }).expect(201);
+
+      await auth(request(server()).post(`/orders/${order.body.id}/send-to-kitchen`)).expect(201);
+
+      const text = await printedText();
+      expect(text.some((l) => l.includes('(30 cm)'))).toBe(true);
     });
   });
 });
