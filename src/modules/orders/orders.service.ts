@@ -1413,7 +1413,10 @@ export class OrdersService {
       // A written-off dish is not on the bill, so it is not on the paper
       // either — a guest reading a line they are not paying for would ask.
       items: selection.lines.map(({ item: i, quantity }) => ({
-        name: named(i, lang),
+        // The size is part of what the guest is paying for: a bill reading
+        // "Pizza 120" next to a menu where the small one is 80 reads as an
+        // overcharge until somebody explains it.
+        name: i.variantName ? `${named(i, lang)} (${i.variantName})` : named(i, lang),
         quantity,
         unitPrice: i.unitPrice.toFixed(2),
         totalPrice: round2(money(i.unitPrice).mul(quantity)).toFixed(2),
@@ -2191,20 +2194,50 @@ export class OrdersService {
   /// some trouble to prevent.
   private async priceDishLine(branchId: string, dto: AddItemDto) {
     if (!dto.dishId) httpFail(400, 'dishId is required for a DISH item');
-    const dish = await this.prisma.dish.findUnique({ where: { id: dto.dishId } });
+    const dish = await this.prisma.dish.findUnique({
+      where: { id: dto.dishId },
+      include: { variants: { orderBy: { sortOrder: 'asc' } } },
+    });
     if (!dish || dish.branchId !== branchId || dish.deletedAt) {
       httpFail(400, 'dishId does not belong to this branch');
     }
     if (dish!.isActive === false) httpFail(400, `${dish!.nameEn} is currently inactive`);
     if (dish!.deletedAt) httpFail(400, `${dish!.nameEn} is not available`);
 
+    const variant = this.resolveDishVariant(dish!, dto.variantId);
     const extras = await this.resolveDishExtras(dish!.id, dto.extraIds ?? []);
     const extrasTotal = sumMoney(extras.map((e) => e.priceDelta));
     return {
       dish: dish!,
       extras,
-      unitPrice: round2(money(dish!.price).add(extrasTotal)),
+      variant,
+      unitPrice: round2(money(dish!.price).add(extrasTotal).add(money(variant?.priceDelta ?? 0))),
     };
+  }
+
+  /// Which portion of the dish this line is for.
+  ///
+  /// A dish sold in sizes must be ordered by one of them: "a pizza" is not
+  /// something the kitchen can make, and a line without a size would be
+  /// charged at the small price and cooked at whatever the cook guessed.
+  /// A dish sold one way only takes no portion at all.
+  private resolveDishVariant(
+    dish: {
+      nameEn: string;
+      variants: { id: string; name: string; priceDelta: Prisma.Decimal }[];
+    },
+    variantId: string | undefined,
+  ) {
+    if (dish.variants.length === 0) {
+      if (variantId) httpFail(400, `${dish.nameEn} is not sold in portions`);
+      return null;
+    }
+    if (!variantId) {
+      httpFail(400, `${dish.nameEn} is sold in portions — choose one`);
+    }
+    const variant = dish.variants.find((v) => v.id === variantId);
+    if (!variant) httpFail(400, `That portion does not belong to ${dish.nameEn}`);
+    return variant!;
   }
 
   private async addDishItem(
@@ -2216,7 +2249,7 @@ export class OrdersService {
     roundNumber = 1,
     sortOrder = 0,
   ) {
-    const { dish, extras, unitPrice } = await this.priceDishLine(branchId, dto);
+    const { dish, extras, variant, unitPrice } = await this.priceDishLine(branchId, dto);
 
     await this.prisma.orderItem.create({
       data: {
@@ -2230,6 +2263,10 @@ export class OrdersService {
         ...nameSnapshots(dish),
         priceSnapshot: dish.price,
         imageIdSnapshot: dish.imageId,
+        // The portion is snapshotted like the name and the price: renaming
+        // "Large" to "XL" tomorrow must not rewrite what was sold today.
+        variantName: variant?.name ?? null,
+        variantPriceDelta: variant ? money(variant.priceDelta) : null,
         quantity,
         unitPrice,
         totalPrice: round2(unitPrice.mul(quantity)),

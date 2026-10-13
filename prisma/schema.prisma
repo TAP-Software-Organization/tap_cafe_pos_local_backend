@@ -658,7 +658,7 @@ model Dish {
   updatedAt                 DateTime                   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   dishSizes                 DishSize[]
   dishIngredients           DishIngredient[]
-  dishVariants              DishVariant[]
+  variants                  DishVariant[]
   customerFavorites         CustomerFavorite[]
 
   @@map("dishes")

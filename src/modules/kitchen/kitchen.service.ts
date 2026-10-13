@@ -45,6 +45,7 @@ type OrderWithItems = {
     id: string;
     itemType: string;
     nameSnapshot: string;
+    variantName?: string | null;
     quantity: number;
     note: string | null;
     kitchenStationId: string | null;
@@ -61,6 +62,9 @@ export interface TicketItem {
   nameSnapshot: string;
   nameRuSnapshot?: string | null;
   nameTmSnapshot?: string | null;
+  /// Which portion was sold, snapshotted on the line. A cook handed "Pizza"
+  /// with no size has to leave the pass and ask.
+  variantName?: string | null;
   quantity: number;
   note: string | null;
   extras: TicketName[];
@@ -74,6 +78,13 @@ export interface TicketComboSlot extends TicketName {
   /// A chosen option carries its own extras: "no sugar" on the drink inside a
   /// combo matters to the bar exactly as much as it would on a loose one.
   options: (TicketName & { dishId?: string | null; extras?: TicketName[] })[];
+}
+
+/// A dish's name with the portion it was sold in. Parentheses rather than a
+/// dash or a dot: a thermal printer's code page is not guaranteed to carry
+/// anything prettier, and an unprintable byte is worse than a plain bracket.
+function withPortion(name: string, variantName: string | null | undefined) {
+  return variantName ? `${name} (${variantName})` : name;
 }
 
 /// What one station is being asked to make: an order item narrowed to the part
@@ -419,6 +430,9 @@ export class KitchenService {
       nameSnapshot: string;
       nameRuSnapshot: string | null;
       nameTmSnapshot: string | null;
+      /// Which portion, as it was named when the line was taken. A cook
+      /// handed "Pizza" with no size has to come out and ask.
+      variantName: string | null;
       quantity: number;
       note: string | null;
       roundNumber: number;
@@ -448,6 +462,7 @@ export class KitchenService {
       itemType: item.itemType,
       prepMinutes,
       ...name(item),
+      variantName: item.variantName,
       quantity: item.quantity,
       note: item.note,
       roundNumber: item.roundNumber,
@@ -949,7 +964,9 @@ async printTicketsFor(
     if (job.slots.length === 0) {
       return [
         {
-          name: named(job.item, lang),
+          // The size goes on the big line, not in the small print: it is what
+          // the cook has to get right, the same as the dish itself.
+          name: withPortion(named(job.item, lang), job.item.variantName),
           quantity: job.item.quantity,
           note: job.item.note,
           details: extras,
@@ -1107,7 +1124,7 @@ async printTicketsFor(
         tableLabel: where,
         orderType: order.orderType,
         items: items.map((i) => ({
-          name: named(i, lang),
+          name: withPortion(named(i, lang), i.variantName),
           quantity: i.quantity,
           note: i.note,
           details: [
