@@ -471,6 +471,10 @@ export class KitchenService {
   private queueLine(
     item: {
       id: string;
+      /// Which dish this line is, so a cook can say that dish has run out.
+      /// Null for a combo — a combo is not a dish, and running out of one
+      /// of its halves is a statement about that half.
+      dishId: string | null;
       itemType: string;
       nameSnapshot: string;
       nameRuSnapshot: string | null;
@@ -500,6 +504,7 @@ export class KitchenService {
 
     return {
       id: item.id,
+      dishId: item.dishId,
       stationId,
       itemType: item.itemType,
       prepMinutes,
