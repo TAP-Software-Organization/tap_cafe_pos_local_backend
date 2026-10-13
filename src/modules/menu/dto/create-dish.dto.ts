@@ -1,4 +1,5 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   ArrayMinSize,
   ArrayUnique,
@@ -12,7 +13,9 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+import { DishVariantDto } from './dish-variant.dto';
 
 export class CreateDishDto {
   @ApiProperty({ maxLength: 250, description: 'Required base translation' })
@@ -121,4 +124,16 @@ export class CreateDishDto {
   @Min(1)
   @Max(240)
   prepMinutes?: number;
+
+  @ApiPropertyOptional({
+    type: [DishVariantDto],
+    description:
+      'Replace-all — the portions this dish is sold in (Small/Medium/Large). ' +
+      'A dish with portions cannot be ordered without choosing one.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => DishVariantDto)
+  variants?: DishVariantDto[];
 }

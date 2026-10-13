@@ -32,7 +32,45 @@ const DISH_RESPONSE_INCLUDE = {
   dishesExtras: true,
   dishCategories: true,
   image: true,
+  variants: { orderBy: { sortOrder: 'asc' } },
 } as const;
+
+/// A dish's portions, cheapest-looking first, with the money as a plain number
+/// so a client never has to know about Decimal, and all three names so each
+/// screen can print in its own language.
+type VariantRow = {
+  id: string;
+  nameEn: string;
+  nameRu: string | null;
+  nameTm: string | null;
+  priceDelta: unknown;
+  sortOrder: number;
+};
+
+function toVariantResponses(variants: VariantRow[]) {
+  return variants.map((v) => ({
+    id: v.id,
+    nameEn: v.nameEn,
+    nameRu: v.nameRu,
+    nameTm: v.nameTm,
+    priceDelta: Number(v.priceDelta),
+    sortOrder: v.sortOrder,
+  }));
+}
+
+/// Portions as Prisma wants them for a create. The order they arrive in is the
+/// order they are shown in, unless the caller numbers them itself.
+function variantCreateRows(
+  variants: { nameEn: string; nameRu?: string; nameTm?: string; priceDelta?: number; sortOrder?: number }[],
+) {
+  return variants.map((v, i) => ({
+    nameEn: v.nameEn,
+    nameRu: v.nameRu ?? null,
+    nameTm: v.nameTm ?? null,
+    priceDelta: v.priceDelta ?? 0,
+    sortOrder: v.sortOrder ?? i,
+  }));
+}
 
 @Injectable()
 export class MenuService {
@@ -96,7 +134,7 @@ export class MenuService {
   }
 
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
-    const { extraIds, categoryIds, ...fields } = dto;
+    const { extraIds, categoryIds, variants, ...fields } = dto;
     await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
     if (fields.kitchenStationId) {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
@@ -111,6 +149,7 @@ export class MenuService {
         dishesExtras: extraIds?.length
           ? { create: extraIds.map((extraId) => ({ extraId })) }
           : undefined,
+        variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
       },
       include: DISH_RESPONSE_INCLUDE,
     });
@@ -119,7 +158,7 @@ export class MenuService {
 
   async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto) {
     await this.findOwned('dish', id, ctx.branchId);
-    const { extraIds, categoryIds, ...fields } = dto;
+    const { extraIds, categoryIds, variants, ...fields } = dto;
     if (categoryIds) {
       await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
       await this.prisma.dishCategory.deleteMany({ where: { dishId: id } });
@@ -132,6 +171,11 @@ export class MenuService {
     if (extraIds) {
       await this.prisma.dishExtra.deleteMany({ where: { dishId: id } });
     }
+    // Replace-all, like the other two lists. Sending [] takes every portion
+    // away, which is how a dish stops being sold by size.
+    if (variants) {
+      await this.prisma.dishVariant.deleteMany({ where: { dishId: id } });
+    }
     const dish = await this.prisma.dish.update({
       where: { id },
       data: {
@@ -140,6 +184,7 @@ export class MenuService {
           ? { create: categoryIds.map((categoryId) => ({ categoryId })) }
           : undefined,
         dishesExtras: extraIds ? { create: extraIds.map((extraId) => ({ extraId })) } : undefined,
+        variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
       },
       include: DISH_RESPONSE_INCLUDE,
     });
@@ -555,6 +600,7 @@ export class MenuService {
           dishesExtras: { include: { extra: true } },
           dishCategories: true,
           image: true,
+          variants: { orderBy: { sortOrder: 'asc' } },
         },
       }),
       this.prisma.combo.findMany({
@@ -595,12 +641,15 @@ export class MenuService {
     const categoriesWithImage = categories.map((c) => this.withImageUrl(c));
 
     const dishesWithExtras = dishes.map((dish) => {
-      const { dishesExtras, dishCategories, image, ...rest } = dish;
+      const { dishesExtras, dishCategories, image, variants, ...rest } = dish;
       const categoryIds = dishCategories.map((dc) => dc.categoryId);
       return {
         ...rest,
         categoryIds,
         imageUrl: imageUrl(image),
+        // The sizes this dish is sold in. Empty for a dish sold one way only;
+        // where there are any, the till must make the guest pick one.
+        variants: toVariantResponses(variants),
         extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
         // Display-only discount badge (null when nothing applies right now).
         discount: bestDishDiscount(rest.price, rest.id, categoryIds, activePromos),
@@ -719,13 +768,15 @@ export class MenuService {
       dishesExtras: { extraId: string }[];
       dishCategories: { categoryId: string }[];
       image: { id: string; folderName: string; ext: string } | null;
+      variants?: VariantRow[];
     } & Record<string, unknown>,
   ) {
-    const { dishesExtras, dishCategories, ...rest } = dish;
+    const { dishesExtras, dishCategories, variants, ...rest } = dish;
     return {
       ...this.withImageUrl(rest),
       categoryIds: dishCategories.map((dc) => dc.categoryId),
       extraIds: dishesExtras.map((de) => de.extraId),
+      variants: toVariantResponses(variants ?? []),
     };
   }
 

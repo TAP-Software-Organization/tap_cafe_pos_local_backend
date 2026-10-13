@@ -53,6 +53,15 @@ export class AddItemDto {
   @MaxLength(MAX_NOTE_LENGTH)
   note?: string;
 
+  @ApiPropertyOptional({
+    description:
+      'DISH only — which portion. Required when the dish is sold in portions ' +
+      '(Small/Medium/Large); the line is refused without one.',
+  })
+  @IsOptional()
+  @IsUUID()
+  variantId?: string;
+
   @ApiPropertyOptional({ type: [String], description: 'DISH only — selected extras' })
   @IsOptional()
   @IsArray()
