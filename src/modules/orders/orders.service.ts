@@ -1716,17 +1716,46 @@ export class OrdersService {
     // Stamp what the guest ordered in the same transaction that accepts it,
     // so there is no window where the order is accepted but its items are
     // still editable.
-    const accepted = await this.prisma.$transaction(async (tx) => {
-      await tx.orderItem.updateMany({
-        where: { orderId: order.id, lockedAt: null },
-        data: { lockedAt: new Date() },
+    let accepted;
+    try {
+      accepted = await this.prisma.$transaction(async (tx) => {
+        await tx.orderItem.updateMany({
+          where: { orderId: order.id, lockedAt: null },
+          data: { lockedAt: new Date() },
+        });
+        return tx.order.update({
+          where: { id: order.id },
+          data: { orderStatus: 'OPEN', servedBy: ctx.userId },
+          include: ORDER_INCLUDE,
+        });
       });
-      return tx.order.update({
-        where: { id: order.id },
-        data: { orderStatus: 'OPEN', servedBy: ctx.userId },
-        include: ORDER_INCLUDE,
-      });
-    });
+    } catch (err) {
+      // A table holds one active order (orders_one_active_per_table), and a
+      // PENDING one does not count — so the clash only appears here, at the
+      // moment this order stops being PENDING.
+      //
+      // It used to escape as a 500. The waiter, standing at the table, was
+      // told "internal server error" for an ordinary situation: somebody
+      // else's order is still open on that table. Say which one, so they can
+      // go and close it instead of pressing the button again.
+      // Prisma names the index when it knows it and the columns when it does
+      // not. `orders_one_active_per_table` is a partial index put there by a
+      // raw migration, so it arrives as `table_id` — accept both rather than
+      // let the 500 back through if that ever changes.
+      const clashed =
+        isUniqueViolation(err, 'orders_one_active_per_table') ||
+        isUniqueViolation(err, 'table_id');
+      if (clashed && order.tableId) {
+        const active = await this.findActiveOrderForTable(order.tableId);
+        httpFail(
+          409,
+          active
+            ? `Order #${active.orderNumber} is still open on this table — close it first`
+            : 'Another order is already open on this table — close it first',
+        );
+      }
+      throw err;
+    }
     // Accepting is what makes a guest's order the kitchen's business.
     this.autoPrint.schedule(accepted.id);
     const decorated = withItemStatus(accepted);
