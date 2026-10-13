@@ -21,6 +21,7 @@ import { UpdateStationDto } from './dto/update-station.dto';
 import { UpdateItemStatusDto } from './dto/update-item-status.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
+import { KitchenDoneQueryDto } from './dto/kitchen-done-query.dto';
 import { RejectItemDto } from './dto/reject-item.dto';
 
 @ApiTags('kitchen')
@@ -84,6 +85,19 @@ export class KitchenController {
   })
   queue(@CurrentContext() ctx: RequestContext, @Query() query: KitchenQueueQueryDto) {
     return this.kitchenService.queue(ctx, query);
+  }
+
+  @Get('done')
+  @RequirePermission('kitchen.view')
+  @ApiOperation({
+    summary: "What this station finished and the floor carried away",
+    description:
+      'The same tickets the queue draws, read back from the other end. ' +
+      '"Finished" means handed over, not paid for — a takeaway is paid ' +
+      'while it is still cooking. Newest first, this shift only.',
+  })
+  done(@CurrentContext() ctx: RequestContext, @Query() query: KitchenDoneQueryDto) {
+    return this.kitchenService.done(ctx, query);
   }
 
   @Post('items/:id/reject')

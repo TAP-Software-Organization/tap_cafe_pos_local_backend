@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
   OrderEventsService,
@@ -15,6 +16,7 @@ import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
+import { KitchenDoneQueryDto } from './dto/kitchen-done-query.dto';
 import { RejectItemDto } from './dto/reject-item.dto';
 import {
   KitchenLine,
@@ -111,6 +113,43 @@ function linePrepMinutes(item: {
   }
   return item.dish?.prepMinutes ?? null;
 }
+
+/// Everything a ticket needs, whether it is on the pass or already carried
+/// away: the accepted lines, their combo halves, and where the table is.
+///
+/// A line the guest added to an open order has no `lockedAt` until a waiter
+/// takes it, and the kitchen should not start on something nobody has agreed
+/// to yet.
+const KITCHEN_TICKET_INCLUDE = {
+  items: {
+    where: {
+      lockedAt: { not: null },
+      cancelledAt: null,
+      kitchenStatus: { not: 'CANCELLED' as const },
+    },
+    include: {
+      extras: true,
+      comboSlots: {
+        include: {
+          options: {
+            include: { extras: true, dish: { select: { prepMinutes: true } } },
+          },
+        },
+      },
+      dish: { select: { prepMinutes: true } },
+    },
+    orderBy: [
+      { sortOrder: 'asc' as const },
+      { createdAt: 'asc' as const },
+      { id: 'asc' as const },
+    ],
+  },
+  table: { select: { name: true, hall: { select: { name: true } } } },
+} satisfies Prisma.OrderInclude;
+
+type KitchenTicketOrder = Prisma.OrderGetPayload<{
+  include: typeof KITCHEN_TICKET_INCLUDE;
+}>;
 
 @Injectable()
 export class KitchenService {
@@ -322,38 +361,50 @@ export class KitchenService {
   /// which has no station of its own — lands on the screens that make its
   /// parts, exactly as it lands on the printers that print them.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
-    const severalHalls = await this.hasSeveralHalls(ctx.branchId);
     const orders = await this.prisma.order.findMany({
       where: this.onThePass(ctx.branchId),
-      include: {
-        items: {
-          // Accepted, still on the order, still wanted. A line the guest added
-          // to an open order has no lockedAt until a waiter takes it, and the
-          // kitchen should not start on something nobody has agreed to yet.
-          where: {
-            lockedAt: { not: null },
-            cancelledAt: null,
-            kitchenStatus: { not: 'CANCELLED' },
-          },
-          include: {
-            extras: true,
-            comboSlots: {
-              include: {
-                options: {
-                  include: { extras: true, dish: { select: { prepMinutes: true } } },
-                },
-              },
-            },
-            dish: { select: { prepMinutes: true } },
-          },
-          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        },
-        table: { select: { name: true, hall: { select: { name: true } } } },
-      },
+      include: KITCHEN_TICKET_INCLUDE,
       // Oldest first: a kitchen queue is a queue.
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
     });
+    return this.buildTickets(ctx.branchId, orders, query.stationId);
+  }
 
+  /// What this station finished and the floor carried away.
+  ///
+  /// A ticket leaves the pass the moment the order is handed over, and until
+  /// now that was the last anyone saw of it: a cook who finished the wrong
+  /// dish, or dropped it on the way, had nothing to point at. This is the
+  /// same tickets the queue draws, read back from the other end.
+  ///
+  /// "Finished" means handed over — `servedAt` — not "paid for". A takeaway
+  /// is paid while it is still cooking, and that tells nobody the food left
+  /// the kitchen. The window is the pass's own: what happened this shift.
+  async done(ctx: RequestContext, query: KitchenDoneQueryDto) {
+    const orders = await this.prisma.order.findMany({
+      where: {
+        branchId: ctx.branchId,
+        sentAt: { not: null },
+        servedAt: {
+          not: null,
+          gte: new Date(Date.now() - KitchenService.PASS_WINDOW_MS),
+        },
+        orderStatus: { not: 'CANCELLED' },
+      },
+      include: KITCHEN_TICKET_INCLUDE,
+      // Newest first: the mistake a cook is looking for is the last one.
+      orderBy: [{ servedAt: 'desc' }],
+      take: query.limit ?? 20,
+    });
+    return this.buildTickets(ctx.branchId, orders, query.stationId);
+  }
+
+  private async buildTickets(
+    branchId: string,
+    orders: KitchenTicketOrder[],
+    stationId?: string,
+  ) {
+    const severalHalls = await this.hasSeveralHalls(branchId);
     const tickets: {
       id: string;
       orderNumber: number;
@@ -365,7 +416,9 @@ export class KitchenService {
       /// anything.
       hallName: string | null;
       note: string | null;
-      sentAt: Date | null;
+        sentAt: Date | null;
+      /// When the floor carried it away. Null while it is still on the pass.
+      servedAt: Date | null;
       createdAt: Date;
       /// Longest line on this ticket, in minutes — null when nothing on it is
       /// timed. The rule is the max rather than the sum because a kitchen
@@ -376,7 +429,7 @@ export class KitchenService {
     }[] = [];
     for (const order of orders) {
       if (order.items.length === 0) continue;
-      const routed = await this.routeToStations(ctx.branchId, order.items);
+      const routed = await this.routeToStations(branchId, order.items);
 
       const items: ReturnType<KitchenService['queueLine']>[] = [];
       for (const item of order.items) {
@@ -384,9 +437,11 @@ export class KitchenService {
         // Routes to no station at all — a bottle of water the kitchen never
         // sees. It is on the bill, not on this screen.
         if (!destinations) continue;
-        for (const [stationId, job] of destinations) {
-          if (query.stationId && stationId !== query.stationId) continue;
-          items.push(this.queueLine(item, stationId, job.slots, linePrepMinutes(item)));
+        for (const [lineStationId, job] of destinations) {
+          if (stationId && lineStationId !== stationId) continue;
+          items.push(
+            this.queueLine(item, lineStationId, job.slots, linePrepMinutes(item)),
+          );
         }
       }
 
@@ -400,6 +455,7 @@ export class KitchenService {
         hallName: severalHalls ? (order.table?.hall.name ?? null) : null,
         note: order.note,
         sentAt: order.sentAt,
+        servedAt: order.servedAt,
         createdAt: order.createdAt,
         prepMinutes: longestOf(items.map((i) => i.prepMinutes)),
         items,
@@ -501,6 +557,25 @@ export class KitchenService {
           status === 'READY' ? (item.kitchenReadyAt ?? now) : null,
       },
     });
+    // Recalling a line takes the order back off the floor.
+    //
+    // The pass only shows what has not been handed over, so a dish pulled
+    // back from READY would otherwise go to neither screen: gone from the
+    // queue because the order is served, and no longer in Done because the
+    // cook is remaking it. The handover is undone for this line and for the
+    // order — which is the truth, the guest is waiting again.
+    if (status !== 'READY' && (item.order.servedAt !== null || item.served)) {
+      await this.prisma.$transaction([
+        this.prisma.orderItem.update({
+          where: { id: itemId },
+          data: { served: false, servedAt: null },
+        }),
+        this.prisma.order.update({
+          where: { id: item.orderId },
+          data: { servedAt: null },
+        }),
+      ]);
+    }
     await this.syncOrderStatusFromItems(item.orderId);
 
     const order = await this.prisma.order.findUniqueOrThrow({
