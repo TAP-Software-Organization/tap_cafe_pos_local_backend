@@ -76,6 +76,22 @@ export class RealtimeGateway implements OnGatewayConnection {
     this.server.to(kitchenRoom(branchId)).emit('kitchen-event', payload);
   }
 
+  /// Tell every screen in the cafe that the menu moved under it.
+  ///
+  /// Goes to both rooms because both sell from it: the staff room has the
+  /// till, the waiter and the kitchen in it, and the public room has the
+  /// tablets on the tables. Its own event name rather than a type on
+  /// `kitchen-event` — a console should not have to sift kitchen traffic to
+  /// hear that a dish ran out.
+  ///
+  /// It carries nothing but the news. Every screen holds its own menu and
+  /// re-reads it, and a payload listing what changed would be a second
+  /// source of truth for anyone who trusted it.
+  notifyMenuChanged(branchId: string): void {
+    this.server.to(kitchenRoom(branchId)).emit('menu-changed', {});
+    this.server.to(PUBLIC_TABLES_ROOM).emit('menu-changed', {});
+  }
+
   /// Tell every unauthenticated tablet that a table changed hands.
   ///
   /// Deliberately just an id and a status: anyone on the cafe's wi-fi can open

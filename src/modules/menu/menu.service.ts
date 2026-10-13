@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { OrderEventsService } from '../realtime/order-events.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
@@ -35,7 +36,10 @@ const DISH_RESPONSE_INCLUDE = {
 
 @Injectable()
 export class MenuService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: OrderEventsService,
+  ) {}
 
   // ---------------------------------------------------------------------
   // Categories
@@ -189,6 +193,11 @@ export class MenuService {
       data: { isActive },
       include: DISH_RESPONSE_INCLUDE,
     });
+    // Every screen in the cafe sells from this menu. A dish put back by the
+    // manager has to reappear on the tablets as fast as one taken off by
+    // the kitchen disappears, or the two halves of the same switch behave
+    // differently.
+    this.events.menuChanged(ctx.branchId);
     return this.toDishResponse(dish);
   }
 
@@ -601,7 +610,26 @@ export class MenuService {
         offer: dishOffer(rest.id, categoryIds, activePromos),
       };
     });
-    const combosWithCategoryIds = combos.map((c) => this.toComboResponse(c));
+    // A dish the kitchen has run out of must not go on being offered inside
+    // a combo. The order would be refused at the till — `buildComboSlots`
+    // checks the option's own dish — so offering it is only a way of
+    // wasting a guest's choice. Same two rules the server applies to its
+    // own menu: drop the option, then drop a combo left with a required
+    // slot nobody can fill.
+    const combosWithCategoryIds = combos
+      .map((c) => ({
+        ...c,
+        slots: c.slots.map((slot) => ({
+          ...slot,
+          options: slot.options.filter(
+            (o) => o.dish && o.dish.isActive && o.dish.deletedAt === null,
+          ),
+        })),
+      }))
+      .filter((c) =>
+        c.slots.every((slot) => !slot.isRequired || slot.options.length > 0),
+      )
+      .map((c) => this.toComboResponse(c));
 
     const dishesByCategory = new Map<string, typeof dishesWithExtras>();
     const uncategorized: typeof dishesWithExtras = [];

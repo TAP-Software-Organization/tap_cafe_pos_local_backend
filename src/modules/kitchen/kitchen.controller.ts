@@ -22,6 +22,7 @@ import { UpdateItemStatusDto } from './dto/update-item-status.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
 import { KitchenDoneQueryDto } from './dto/kitchen-done-query.dto';
+import { DishAvailabilityDto } from './dto/dish-availability.dto';
 import { RejectItemDto } from './dto/reject-item.dto';
 
 @ApiTags('kitchen')
@@ -98,6 +99,22 @@ export class KitchenController {
   })
   done(@CurrentContext() ctx: RequestContext, @Query() query: KitchenDoneQueryDto) {
     return this.kitchenService.done(ctx, query);
+  }
+
+  @Patch('dishes/:id/availability')
+  @RequirePermission('kitchen.update_status')
+  @ApiOperation({
+    summary: 'The kitchen has run out of this dish — stop selling it',
+    description:
+      'Writes the same flag the till\'s menu switch writes, and tells every ' +
+      'screen in the cafe at once. The till can put it back.',
+  })
+  setDishAvailability(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: DishAvailabilityDto,
+  ) {
+    return this.kitchenService.setDishAvailability(ctx, id, dto.available);
   }
 
   @Post('items/:id/reject')

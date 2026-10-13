@@ -595,6 +595,46 @@ export class KitchenService {
     return order;
   }
 
+  /// The kitchen has run out of a dish — stop selling it.
+  ///
+  /// Until now only the office could do this, and only from the till or the
+  /// website. The people who find out first are the ones standing at the
+  /// stove, and they had to go and find somebody: meanwhile the tablets on
+  /// the tables went on selling it.
+  ///
+  /// It writes the same `isActive` the till's own menu switch writes. One
+  /// axis, one meaning — a dish is either on sale or it is not, and the box
+  /// already refuses an inactive dish everywhere an order is built.
+  ///
+  /// Allowed under `kitchen.update_status`, the right to run the pass. It is
+  /// deliberately not `menu.set_active`: giving the kitchen that would hand
+  /// it the whole menu — prices, names, categories — to say one dish ran
+  /// out. What this cannot do is edit anything; it flips one flag, and the
+  /// till can flip it back.
+  async setDishAvailability(
+    ctx: RequestContext,
+    dishId: string,
+    available: boolean,
+  ) {
+    const dish = await this.prisma.dish.findUnique({ where: { id: dishId } });
+    if (!dish || dish.branchId !== ctx.branchId || dish.deletedAt) {
+      throw new NotFoundException('Dish not found');
+    }
+
+    const updated = await this.prisma.dish.update({
+      where: { id: dishId },
+      data: { isActive: available },
+    });
+    // The tablets on the tables are the reason this exists: a guest must
+    // stop being offered it now, not at the next pull-to-refresh.
+    this.events.menuChanged(ctx.branchId);
+    return {
+      id: updated.id,
+      name: updated.nameEn,
+      available: updated.isActive,
+    };
+  }
+
   /// The kitchen cannot make this one.
   ///
   /// It does not take the line off the order — that is money, and money is the

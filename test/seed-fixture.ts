@@ -54,8 +54,11 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'tables.view',
     'tables.manage',
     'tables.set_status',
-    'menu.view',
+      'menu.view',
     'menu.manage',
+    // The till's own menu switch, which the real seed gives a cashier too —
+    // and which the kitchen deliberately does not get.
+    'menu.set_active',
     'settings.manage',
     // Opening and closing a shift is a till action like any other; the
     // kitchen role below deliberately has neither, which is what makes the

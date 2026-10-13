@@ -204,6 +204,12 @@ export class OrderEventsService {
     });
   }
 
+  /// Tell every screen in the cafe that the menu moved under it — the till,
+  /// the waiter, the kitchen and the tablets on the tables.
+  menuChanged(branchId: string): void {
+    this.realtime.notifyMenuChanged(branchId);
+  }
+
   /// Nudge every kitchen screen on the branch to re-read its queue.
   ///
   /// Deliberately just a nudge: which items belong to which station is a
