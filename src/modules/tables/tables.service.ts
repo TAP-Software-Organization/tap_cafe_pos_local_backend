@@ -23,6 +23,24 @@ export interface BookingHold {
   tableName: string;
 }
 
+/// The booking a table card draws: what this table is spoken for by right
+/// now, seated parties included.
+///
+/// Carried on the table rather than stored on it, because a booking only
+/// holds a table for its own window — an evening booking must not paint the
+/// table red all afternoon, and a stored flag would have to be unset by
+/// somebody.
+export interface TableBooking {
+  id: string;
+  reservedFor: Date;
+  durationMinutes: number;
+  guestName: string;
+  guestsCount: number;
+  /// The party has been sat down. The table is theirs either way; this is
+  /// what tells "they are here" from "we are holding it for them".
+  seated: boolean;
+}
+
 /// How long before a booking a table stops taking anyone else.
 ///
 /// Two hours by default: a party that sits down further out than that will
@@ -147,6 +165,7 @@ export class TablesService {
         },
       },
     });
+    const bookings = await this.bookingsByTable(tables.map((t) => t.id));
     return tables
       .sort(
         (a, b) =>
@@ -154,7 +173,7 @@ export class TablesService {
           compareNatural(a.name, b.name) ||
           a.id.localeCompare(b.id),
       )
-      .map((t) => this.toTableResponse(t));
+      .map((t) => this.toTableResponse(t, bookings.get(t.id) ?? null));
   }
 
   async createTable(ctx: RequestContext, dto: CreateTableDto) {
@@ -223,7 +242,11 @@ export class TablesService {
       },
     });
     this.realtime.notifyTableStatus(id, dto.status);
-    return this.toTableResponse(table);
+    // This one answers a card that is about to redraw itself from the reply,
+    // so it carries the booking rather than the null the other single-table
+    // paths return.
+    const bookings = await this.bookingsByTable([id]);
+    return this.toTableResponse(table, bookings.get(id) ?? null);
   }
 
   // ---------------------------------------------------------------------
@@ -374,6 +397,58 @@ export class TablesService {
       if (now >= from && now <= to) return r;
     }
     return null;
+  }
+
+  /// What each of [tableIds] is booked for right now, for the table cards.
+  ///
+  /// The same window as [bookingCovering] — open from [HOLD_MINUTES] before
+  /// the booking until its own time runs out, seated parties included — but
+  /// answered for a whole floor in one query, because a floor plan asking per
+  /// table is a query per table on every refresh.
+  async bookingsByTable(tableIds: string[]): Promise<Map<string, TableBooking>> {
+    const found = new Map<string, TableBooking>();
+    if (!tableIds.length) return found;
+
+    const now = Date.now();
+    const candidates = await this.prisma.reservation.findMany({
+      where: {
+        tableId: { in: tableIds },
+        status: { in: ['PENDING', 'CONFIRMED', 'SEATED'] },
+        reservedFor: {
+          gte: new Date(now - 10 * 60 * 60_000),
+          lte: new Date(now + HOLD_MINUTES * 60_000),
+        },
+      },
+      orderBy: { reservedFor: 'asc' },
+      select: {
+        id: true,
+        tableId: true,
+        reservedFor: true,
+        durationMinutes: true,
+        customerNameSnapshot: true,
+        guestsCount: true,
+        status: true,
+      },
+    });
+
+    for (const booking of candidates) {
+      // Earliest first, so the first one covering now is the one the table is
+      // sitting on; a second booking later the same evening waits its turn.
+      if (!booking.tableId || found.has(booking.tableId)) continue;
+      const from = booking.reservedFor.getTime() - HOLD_MINUTES * 60_000;
+      const to =
+        booking.reservedFor.getTime() + booking.durationMinutes * 60_000;
+      if (now < from || now > to) continue;
+      found.set(booking.tableId, {
+        id: booking.id,
+        reservedFor: booking.reservedFor,
+        durationMinutes: booking.durationMinutes,
+        guestName: booking.customerNameSnapshot,
+        guestsCount: booking.guestsCount,
+        seated: booking.status === 'SEATED',
+      });
+    }
+    return found;
   }
 
   async bookingHold(tableId: string): Promise<BookingHold | null> {
@@ -693,9 +768,11 @@ export class TablesService {
       }),
     ]);
 
+    const bookings = await this.bookingsByTable(tables.map((t) => t.id));
+
     const tablesByHall = new Map<string, ReturnType<typeof this.toTableResponse>[]>();
     for (const table of sortByName(tables)) {
-      const response = this.toTableResponse(table);
+      const response = this.toTableResponse(table, bookings.get(table.id) ?? null);
       if (!tablesByHall.has(table.hallId)) tablesByHall.set(table.hallId, []);
       tablesByHall.get(table.hallId)!.push(response);
     }
@@ -726,6 +803,7 @@ export class TablesService {
         createdAt: Date;
       }[];
     } & Record<string, unknown>,
+    booking: TableBooking | null = null,
   ) {
     const {
       waiterAssignments,
@@ -759,6 +837,10 @@ export class TablesService {
         .reduce((sum, o) => sum.add(o.total as never), ZERO)
         .toFixed(2),
       activeTableCall: tableCalls?.[0] ?? null,
+      // Null on the paths that answer about one table after a change — the
+      // same way `activeTableCall` is null there. The surfaces that draw a
+      // floor look it up and pass it in.
+      booking,
     };
   }
 
