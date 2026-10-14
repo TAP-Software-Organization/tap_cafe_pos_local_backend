@@ -62,6 +62,12 @@ type OrderWithItems = {
 /// row so callers can pass a trimmed query.
 export interface TicketItem {
   id: string;
+  /// Which dish this line is. Null for a combo, and for a dish deleted from
+  /// the menu since it was sold.
+  dishId: string | null;
+  /// The station stamped on the line when it was taken. Null when the order
+  /// was not written on this box — the remote builds a website order and
+  /// does not stamp it — in which case the dish's own station decides.
   kitchenStationId: string | null;
   nameSnapshot: string;
   nameRuSnapshot?: string | null;
@@ -1166,9 +1172,15 @@ async printTicketsFor(
   ): Promise<Map<string, Map<string, StationJob>>> {
     const dishIds = [
       ...new Set(
-        items.flatMap((i) =>
-          i.comboSlots.flatMap((s) => s.options.map((o) => o.dishId).filter(Boolean)),
-        ),
+        [
+          // A plain line's own dish, for the lines that were never stamped.
+          ...items.filter((i) => i.comboSlots.length === 0).map((i) => i.dishId),
+          // A combo has no station of its own; the dish chosen in each slot
+          // decides where that slot is made.
+          ...items.flatMap((i) =>
+            i.comboSlots.flatMap((s) => s.options.map((o) => o.dishId)),
+          ),
+        ].filter(Boolean),
       ),
     ] as string[];
     const stationOfDish = new Map<string, string>();
@@ -1184,7 +1196,10 @@ async printTicketsFor(
     // Computed, not written back — the fallback is a routing decision for this
     // print, not a change to the order.
     const needsFallback = items.some(
-      (i) => !i.kitchenStationId && i.comboSlots.length === 0,
+      (i) =>
+        i.comboSlots.length === 0 &&
+        !i.kitchenStationId &&
+        !(i.dishId && stationOfDish.get(i.dishId)),
     );
     const fallback = needsFallback ? await this.soleActiveStationId(branchId) : null;
 
@@ -1193,7 +1208,18 @@ async printTicketsFor(
       const destinations = new Map<string, StationJob>();
 
       if (item.comboSlots.length === 0) {
-        const stationId = item.kitchenStationId ?? fallback;
+        // The station stamped on the line, then the dish's own.
+        //
+        // A line reaches this box unstamped when the order was not written
+        // here: an order placed on the website is built by the remote, which
+        // snapshots the name, the price and the portion but not the station.
+        // Those lines used to route nowhere and were dropped — and with every
+        // line of a delivery dropped, the whole ticket left the kitchen
+        // screen, so an accepted delivery was never cooked.
+        const stationId =
+          item.kitchenStationId ??
+          (item.dishId ? stationOfDish.get(item.dishId) : null) ??
+          fallback;
         if (stationId) destinations.set(stationId, { item, slots: [] });
       } else {
         // Slots whose dish is unknown — the dish was deleted since — ride
