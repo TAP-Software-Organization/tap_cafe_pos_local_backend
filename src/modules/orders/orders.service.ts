@@ -148,6 +148,9 @@ const ORDER_INCLUDE = {
   table: { select: { id: true, name: true } },
 } satisfies Prisma.OrderInclude;
 
+/// An order as the list endpoint loads it.
+type ListedOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+
 /// Attaches the derived per-line status, whether the line is still billed,
 /// and whether the order as a whole is still waiting to be taken.
 ///
@@ -355,13 +358,49 @@ export class OrdersService {
     // empty screen reads as "no orders", not "you drifted off the end".
     const safePage = Math.min(page, totalPages);
 
-    const items = await this.prisma.order.findMany({
-      where,
-      include: ORDER_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-      skip: (safePage - 1) * limit,
-      take: limit,
-    });
+    // What is still running comes first, then what is finished with, each
+    // newest first. A cashier is answering the room: an order from an hour
+    // ago that is still open matters more than one settled a minute ago.
+    //
+    // Two buckets rather than one sort, because the thing being sorted on —
+    // "is this order still live" — is not a column, and the list is paged:
+    // sorting a page after it arrives would leave a live order stranded on
+    // page three. AND-ed rather than spread over `where`, which already
+    // carries an orderStatus of its own whenever one was asked for.
+    const live: Prisma.OrderWhereInput = {
+      AND: [where, { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] as const } }],
+    };
+    const settled: Prisma.OrderWhereInput = {
+      AND: [where, { orderStatus: { in: ['CLOSED', 'CANCELLED'] as const } }],
+    };
+
+    const liveTotal = await this.prisma.order.count({ where: live });
+    const skip = (safePage - 1) * limit;
+
+    const items: ListedOrder[] = [];
+    if (skip < liveTotal) {
+      items.push(
+        ...(await this.prisma.order.findMany({
+          where: live,
+          include: ORDER_INCLUDE,
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: limit,
+        })),
+      );
+    }
+    if (items.length < limit) {
+      items.push(
+        ...(await this.prisma.order.findMany({
+          where: settled,
+          include: ORDER_INCLUDE,
+          orderBy: { createdAt: 'desc' },
+          // Where this page lands once the live ones are behind it.
+          skip: Math.max(0, skip - liveTotal),
+          take: limit - items.length,
+        })),
+      );
+    }
 
     return {
       items: items.map(withItemStatus),

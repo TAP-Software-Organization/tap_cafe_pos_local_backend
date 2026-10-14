@@ -1,0 +1,114 @@
+import request from 'supertest';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// What a cashier is answering is the room, not the archive.
+///
+/// The list came back newest first and nothing else, so an order settled a
+/// minute ago sat above one from an hour ago that is still open and still
+/// has people at the table. Live ones first now, then the finished ones,
+/// each newest first within its own half.
+describe('the order list, live ones first', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let token: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    token = fixture.tokenFor(world.cashierCtx);
+  });
+
+  const api = () => request(fixture.app.getHttpServer());
+
+  /// An order of [status], created [minutesAgo] minutes ago.
+  const order = (number: number, status: string, minutesAgo: number) =>
+    fixture.prisma.order.create({
+      data: {
+        tenantId: world.tenantId,
+        branchId: world.branchId,
+        orderNumber: number,
+        orderType: 'TAKEAWAY',
+        orderStatus: status as never,
+        createdAt: new Date(Date.now() - minutesAgo * 60_000),
+      },
+    });
+
+  /// The order numbers the list comes back in.
+  const listed = async (query = '') => {
+    const res = await api()
+      .get(`/orders${query}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    return (res.body.items as any[]).map((o) => o.orderNumber);
+  };
+
+  it('puts what is still running above what is finished with', async () => {
+    await order(1, 'CLOSED', 1); // settled a minute ago
+    await order(2, 'OPEN', 60); // still open, an hour old
+
+    expect(await listed()).toEqual([2, 1]);
+  });
+
+  it('keeps each half newest first', async () => {
+    await order(1, 'OPEN', 30);
+    await order(2, 'OPEN', 10);
+    await order(3, 'CLOSED', 40);
+    await order(4, 'CANCELLED', 20);
+
+    expect(await listed()).toEqual([2, 1, 4, 3]);
+  });
+
+  it('counts a cancelled order as finished with, like a closed one', async () => {
+    await order(1, 'CANCELLED', 1);
+    await order(2, 'SENT_TO_KITCHEN', 90);
+
+    expect(await listed()).toEqual([2, 1]);
+  });
+
+  it('treats every working status as live', async () => {
+    await order(1, 'CLOSED', 1);
+    await order(2, 'PENDING', 50);
+    await order(3, 'COOKING', 40);
+    await order(4, 'READY', 30);
+
+    // Newest of the live ones first: #4 is the most recent of the three.
+    expect(await listed()).toEqual([4, 3, 2, 1]);
+  });
+
+  it('carries the order across page boundaries', async () => {
+    // The point of sorting in the query rather than on the page: a live
+    // order must not be stranded behind the settled ones on page two.
+    await order(1, 'CLOSED', 10);
+    await order(2, 'CLOSED', 20);
+    await order(3, 'OPEN', 30);
+
+    expect(await listed('?page=1&limit=2')).toEqual([3, 1]);
+    expect(await listed('?page=2&limit=2')).toEqual([2]);
+  });
+
+  it('still answers a page that asks for one status only', async () => {
+    await order(1, 'CLOSED', 10);
+    await order(2, 'OPEN', 20);
+
+    // The split is AND-ed onto the filter rather than replacing it, so a
+    // named status is still honoured.
+    expect(await listed('?status=CLOSED')).toEqual([1]);
+    expect(await listed('?live=true')).toEqual([2]);
+  });
+
+  it('reports the same total it always did', async () => {
+    await order(1, 'CLOSED', 10);
+    await order(2, 'OPEN', 20);
+
+    const res = await api()
+      .get('/orders')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+
+    expect(res.body.total).toBe(2);
+  });
+});

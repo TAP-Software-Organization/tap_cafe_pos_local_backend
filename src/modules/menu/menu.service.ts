@@ -35,6 +35,16 @@ const DISH_RESPONSE_INCLUDE = {
   variants: { orderBy: { sortOrder: 'asc' } },
 } as const;
 
+/// The order the cafe arranged its menu in.
+///
+/// The dish queries used to name no order at all, so Postgres returned rows
+/// however it liked: the till's menu, the admin list and the guest tablet
+/// could each show the same category in a different order, and dragging a
+/// dish in the admin changed nothing anybody else could see. Name by name
+/// after that, so two dishes left on the same number still come out the same
+/// way twice.
+const DISH_ORDER = [{ sortOrder: 'asc' as const }, { nameEn: 'asc' as const }];
+
 /// A dish's portions, cheapest-looking first, with the money as a plain number
 /// so a client never has to know about Decimal, and all three names so each
 /// screen can print in its own language.
@@ -129,6 +139,7 @@ export class MenuService {
     const dishes = await this.prisma.dish.findMany({
       where: { branchId: ctx.branchId, deletedAt: null },
       include: DISH_RESPONSE_INCLUDE,
+      orderBy: DISH_ORDER,
     });
     return dishes.map((d) => this.toDishResponse(d));
   }
@@ -602,6 +613,7 @@ export class MenuService {
           image: true,
           variants: { orderBy: { sortOrder: 'asc' } },
         },
+        orderBy: DISH_ORDER,
       }),
       this.prisma.combo.findMany({
         where: { branchId: ctx.branchId, isActive: true, deletedAt: null },

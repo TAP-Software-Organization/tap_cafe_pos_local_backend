@@ -136,4 +136,16 @@ export class CreateDishDto {
   @ValidateNested({ each: true })
   @Type(() => DishVariantDto)
   variants?: DishVariantDto[];
+
+  @ApiPropertyOptional({
+    minimum: 0,
+    description:
+      'Where this dish sits in its category, as the cafe arranged it. Every ' +
+      'screen reads the menu in this order, so the till and the guest tablet ' +
+      'show the same shelf.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  sortOrder?: number;
 }
