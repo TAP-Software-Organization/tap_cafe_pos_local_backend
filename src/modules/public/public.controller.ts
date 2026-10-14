@@ -5,14 +5,11 @@ import {
   Param,
   Post,
   Query,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
-import * as fs from 'fs';
-import * as path from 'path';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { LocalBranchService } from '../../common/local-branch/local-branch.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { RequestContext } from '../../common/types/request-context';
 import { MenuService } from '../menu/menu.service';
 import { TablesService } from '../tables/tables.service';
 import { OrdersService } from '../orders/orders.service';
@@ -31,6 +28,7 @@ import { MenuPasswordDto } from './dto/menu-password.dto';
 export class PublicController {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly localBranch: LocalBranchService,
     private readonly menuService: MenuService,
     private readonly tablesService: TablesService,
     private readonly ordersService: OrdersService,
@@ -39,7 +37,7 @@ export class PublicController {
   @Get('menu/catalog')
   @ApiOperation({ summary: 'Active catalog — categories, dishes, extras, combos' })
   async getCatalog() {
-    return this.menuService.getCatalog(await this.localBranchCtx());
+    return this.menuService.getCatalog(await this.localBranch.context());
   }
 
   @Get('menu/items/:id')
@@ -50,25 +48,25 @@ export class PublicController {
       'does not need separate endpoints. Inactive/deleted items return 404.',
   })
   async getMenuItem(@Param('id') id: string) {
-    return this.menuService.getPublicMenuItem(await this.localBranchCtx(), id);
+    return this.menuService.getPublicMenuItem(await this.localBranch.context(), id);
   }
 
   @Get('halls')
   @ApiOperation({ summary: 'Halls at this branch' })
   async listHalls() {
-    return this.tablesService.listHalls(await this.localBranchCtx());
+    return this.tablesService.listHalls(await this.localBranch.context());
   }
 
   @Get('tables')
   @ApiOperation({ summary: 'Tables at this branch' })
   async listTables() {
-    return this.tablesService.listTables(await this.localBranchCtx(), {});
+    return this.tablesService.listTables(await this.localBranch.context(), {});
   }
 
   @Get('floor-plan')
   @ApiOperation({ summary: 'Halls + tables in one call' })
   async getFloorPlan() {
-    return this.tablesService.getFloorPlan(await this.localBranchCtx());
+    return this.tablesService.getFloorPlan(await this.localBranch.context());
   }
 
   /// The gate in front of the controls a guest must not reach — changing the
@@ -83,7 +81,7 @@ export class PublicController {
   @Post('menu/unlock')
   @ApiOperation({ summary: 'Check the menu password a waiter typed' })
   async unlockMenu(@Body() dto: MenuPasswordDto) {
-    const ctx = await this.localBranchCtx();
+    const ctx = await this.localBranch.context();
     const branch = await this.prisma.branch.findUniqueOrThrow({
       where: { id: ctx.branchId },
       select: { menuPasswordHash: true },
@@ -133,61 +131,5 @@ export class PublicController {
   })
   createOrder(@Body() dto: PublicCreateOrderDto) {
     return this.ordersService.createPublicOrder(dto);
-  }
-
-  /// Only the read endpoints above use this — order creation derives its
-  /// branch from tableId instead, see class doc.
-  ///
-  /// `findFirst` with no order was fine while a database held one branch and
-  /// silently wrong once it held more: Postgres is free to return any row, so
-  /// the tablet could be served the catalog of a branch that has none while
-  /// the till, working from its token, saw a full menu. Name the branch
-  /// instead, and say so plainly when there is nothing to name.
-  private async localBranchCtx(): Promise<RequestContext> {
-    // A box provisioned through the app keeps its branch in sync-config.json,
-    // which overrides env — the same precedence the sync client and auth use.
-    // Without this, provisioning to a new branch would leave the public menu
-    // pointed at whatever branch shipped in env.
-    const configured =
-      this.provisionedBranchId() ?? process.env.LOCAL_BRANCH_ID ?? process.env.SYNC_BRANCH_ID;
-
-    if (configured) {
-      const branch = await this.prisma.branch.findUnique({ where: { id: configured } });
-      if (!branch) {
-        throw new ServiceUnavailableException(
-          `LOCAL_BRANCH_ID ${configured} is not a branch in this database`,
-        );
-      }
-      return { userId: '', tenantId: branch.tenantId, branchId: branch.id, roleId: '' };
-    }
-
-    // Unset is the normal case for a single-branch till: there is only one
-    // answer, so take it. Two would be a guess, and a wrong guess here looks
-    // like an empty menu rather than an error.
-    const branches = await this.prisma.branch.findMany({ take: 2, orderBy: { id: 'asc' } });
-    if (branches.length === 0) {
-      throw new ServiceUnavailableException('This install has no branch yet');
-    }
-    if (branches.length > 1) {
-      throw new ServiceUnavailableException(
-        'This database holds several branches — set LOCAL_BRANCH_ID to the one this install serves',
-      );
-    }
-    const [branch] = branches;
-    return { userId: '', tenantId: branch.tenantId, branchId: branch.id, roleId: '' };
-  }
-
-  /// The branch a box was provisioned for through the app (sync-config.json),
-  /// or null if it runs on env alone. Same source the sync client and
-  /// AuthService use, so all three agree on which branch this install serves.
-  private provisionedBranchId(): string | null {
-    try {
-      const p = process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
-      const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (c.branchId) return String(c.branchId);
-    } catch {
-      // no provisioned config
-    }
-    return null;
   }
 }

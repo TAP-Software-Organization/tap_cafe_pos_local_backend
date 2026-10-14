@@ -6,6 +6,7 @@ import {
 } from '@nestjs/websockets';
 import { JwtService } from '@nestjs/jwt';
 import { Server, Socket } from 'socket.io';
+import { LocalBranchService } from '../../common/local-branch/local-branch.service';
 import { RequestContext } from '../../common/types/request-context';
 
 /// Single-process equivalent of remote's realtime gateway (see
@@ -22,7 +23,10 @@ export class RealtimeGateway implements OnGatewayConnection {
   @WebSocketServer()
   server!: Server;
 
-  constructor(private readonly jwtService: JwtService) {}
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly localBranch: LocalBranchService,
+  ) {}
 
   async handleConnection(client: Socket): Promise<void> {
     const token =
@@ -37,6 +41,25 @@ export class RealtimeGateway implements OnGatewayConnection {
     // no customer, no money passes through it.
     if (!token) {
       await client.join(PUBLIC_TABLES_ROOM);
+      // A kitchen screen signs in to nothing either, and says so at the
+      // handshake. It listens on the branch's kitchen room, which carries
+      // order ids and nothing else — no customer and no money — and it is
+      // on the same cafe network as the box, which is not reachable from
+      // outside it. A screen that cannot name the branch simply does not
+      // join: it will still poll, just without the nudge.
+      if (client.handshake.auth?.role === 'kitchen') {
+        try {
+          const { branchId } = await this.localBranch.context();
+          await client.join(kitchenRoom(branchId));
+          this.logger.log(`Kitchen screen connected id=${client.id}`);
+          return;
+        } catch (err) {
+          this.logger.warn(
+            `Kitchen screen could not be placed on a branch: ${(err as Error).message}`,
+          );
+          return;
+        }
+      }
       this.logger.log(`Tablet connected to table statuses id=${client.id}`);
       return;
     }

@@ -710,7 +710,10 @@ export class KitchenService {
       where: { id: itemId },
       data: {
         cancelRequestedAt: new Date(),
-        cancelRequestedBy: ctx.userId,
+        // Empty when the kitchen screen asked, which has no sign-in and so
+        // nobody to name. The column is a uuid: an empty string is not one,
+        // and writing it would fail the whole request.
+        cancelRequestedBy: ctx.userId || null,
         cancelReason: dto.reason,
         cancelNote: dto.note ?? null,
       },
