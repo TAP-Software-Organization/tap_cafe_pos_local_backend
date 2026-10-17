@@ -1,4 +1,4 @@
-import { courierDue, courierDueLeft, courierHasPaid, CourierDueSource } from './courier-due';
+import { courierDue, courierDueLeft, deliveryPaid, CourierDueSource } from './courier-due';
 
 const order = (over: Partial<CourierDueSource> = {}): CourierDueSource => ({
   orderType: 'DELIVERY',
@@ -24,10 +24,11 @@ describe('what the courier pays at pickup', () => {
     expect(fixed(courierDue(order({ paymentMethod: 'CARD', amountPaid: '110.00' })))).toBe('0.00');
   });
 
-  it('is the cash rule for a card order nobody has paid yet', () => {
-    // Online card payment is not live: a CARD order with no money in is
-    // collected like a cash one until it is.
-    expect(fixed(courierDue(order({ paymentMethod: 'CARD' })))).toBe('100.00');
+  it('is nothing for a card order whose payment has not come through yet', () => {
+    // The guest pays by card, not through the courier — same as the
+    // server's payAtPickup (null for CARD).
+    expect(fixed(courierDue(order({ paymentMethod: 'CARD' })))).toBe('0.00');
+    expect(fixed(courierDueLeft(order({ paymentMethod: 'CARD' })))).toBe('0.00');
   });
 
   it('never goes below zero', () => {
@@ -56,25 +57,28 @@ describe('what is still to take from the courier', () => {
   });
 });
 
-describe('whether the courier has paid', () => {
+describe('whether a delivery is paid for', () => {
   it('needs the courier share, not the whole total', () => {
-    expect(courierHasPaid(order(), '99.99')).toBe(false);
-    expect(courierHasPaid(order(), '100')).toBe(true);
-    expect(courierHasPaid(order(), '110')).toBe(true);
+    expect(deliveryPaid(order(), '99.99')).toBe(false);
+    expect(deliveryPaid(order(), '100')).toBe(true);
+    expect(deliveryPaid(order(), '110')).toBe(true);
   });
 
   it('reads the amount given over the column', () => {
     // The column can be a stale copy from the server; the caller passes the
     // sum of the payment rows.
-    expect(courierHasPaid(order({ amountPaid: '0' }), '100')).toBe(true);
-    expect(courierHasPaid(order({ amountPaid: '100' }), '0')).toBe(false);
+    expect(deliveryPaid(order({ amountPaid: '0' }), '100')).toBe(true);
+    expect(deliveryPaid(order({ amountPaid: '100' }), '0')).toBe(false);
   });
 
-  it('is true for an order paid online by card', () => {
-    expect(courierHasPaid(order({ paymentMethod: 'CARD' }), '110')).toBe(true);
+  it('needs the whole total on a card order', () => {
+    expect(deliveryPaid(order({ paymentMethod: 'CARD' }), '110')).toBe(true);
+    // Courier owes nothing, but the guest's card has not paid: not paid.
+    expect(deliveryPaid(order({ paymentMethod: 'CARD' }), '0')).toBe(false);
+    expect(deliveryPaid(order({ paymentMethod: 'CARD' }), '100')).toBe(false);
   });
 
   it('is never true for an order that is not a delivery', () => {
-    expect(courierHasPaid(order({ orderType: 'DINE_IN' }), '1000')).toBe(false);
+    expect(deliveryPaid(order({ orderType: 'DINE_IN' }), '1000')).toBe(false);
   });
 });

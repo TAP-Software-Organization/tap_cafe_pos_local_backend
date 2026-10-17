@@ -18,17 +18,20 @@ export interface CourierDueSource {
 /// keeps the fee. Nothing is owed between the cafe and the courier after that
 /// (Rasul, 17 Oct 2026).
 ///
-/// A delivery the guest already paid by card online: the courier pays nothing
-/// at pickup. Online card payment is not live yet; this only keeps the rule in
-/// one place for when it is.
+/// A delivery the guest pays by card (paymentMethod CARD): the courier pays
+/// nothing at pickup, whether or not the card payment has come through yet —
+/// the guest's money does not pass through the courier. Online card payment
+/// is not live yet; the server's payAtPickup follows the same rule (null for
+/// CARD), so the till and the courier app never disagree on what to collect.
+/// A CARD delivery whose payment never came is a delivered-and-unpaid order
+/// for the till to settle, not a debt of the courier.
 ///
 /// Null for anything that is not a delivery, so a client can tell "no courier
 /// involved" from "the courier owes nothing".
 export function courierDue(order: CourierDueSource): Money | null {
   if (order.orderType !== 'DELIVERY') return null;
-  const total = money(order.total);
-  if (order.paymentMethod === 'CARD' && money(order.amountPaid).gte(total)) return ZERO;
-  const due = round2(total.sub(order.deliveryFee ?? 0));
+  if (order.paymentMethod === 'CARD') return ZERO;
+  const due = round2(money(order.total).sub(order.deliveryFee ?? 0));
   return due.lt(0) ? ZERO : due;
 }
 
@@ -40,19 +43,21 @@ export function courierDueLeft(order: CourierDueSource): Money | null {
   return left.lt(0) ? ZERO : left;
 }
 
-/// Whether a delivery is paid for as far as the cafe is concerned — the
-/// courier's share is in (or the guest paid the lot online). Always false for
-/// anything that is not a delivery: those follow the plain total rule.
+/// Whether a delivery is paid for as far as the cafe is concerned: for a cash
+/// delivery the courier's share is in; for a CARD delivery the guest's card
+/// payment covers the whole total. Always false for anything that is not a
+/// delivery — those follow the plain total rule.
 ///
 /// `amountPaid` can be passed separately because the order row's own column
 /// may be stale — sync replaces the whole row, and a courier's tap on the
 /// server can bring back a copy written before the payment reached it.
-export function courierHasPaid(
+export function deliveryPaid(
   order: CourierDueSource,
   amountPaid: Prisma.Decimal.Value = order.amountPaid,
 ): boolean {
-  const due = courierDue({ ...order, amountPaid });
-  return due !== null && money(amountPaid).gte(due);
+  if (order.orderType !== 'DELIVERY') return false;
+  const needed = order.paymentMethod === 'CARD' ? money(order.total) : courierDue(order)!;
+  return money(amountPaid).gte(needed);
 }
 
 /// The courier fields every order response carries, so the till can say

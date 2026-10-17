@@ -2,7 +2,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { keepBoxMoney } from './box-owned-money';
-import { courierHasPaid, paidFromPayments, withCourierDue } from './courier-due';
+import { deliveryPaid, paidFromPayments, withCourierDue } from './courier-due';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { OrdersService } from './orders.service';
@@ -207,7 +207,7 @@ export class SyncedOrdersService implements OnModuleInit {
         const amountPaid = await paidFromPayments(tx, orderId);
         // Delivered with no money from the courier: left as it is, and the
         // till shows a delivered order still waiting to be paid.
-        if (!courierHasPaid(order, amountPaid)) return null;
+        if (!deliveryPaid(order, amountPaid)) return null;
 
         const now = new Date();
         const { count } = await tx.order.updateMany({

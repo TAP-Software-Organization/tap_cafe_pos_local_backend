@@ -7,7 +7,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from '../orders/orders.service';
 import {
   courierDue,
-  courierHasPaid,
+  deliveryPaid,
   paidFromPayments,
   withCourierDue,
 } from '../orders/courier-due';
@@ -139,9 +139,9 @@ export class PaymentsService {
   /// server put it (READY), and the next courier pays at pickup — so no
   /// courier ever owes another, and there is no courier ledger to keep.
   ///
-  /// A delivery the guest paid online by card has no courier money in it
-  /// (courierDue is 0); nothing is refunded — getting the guest's money back
-  /// is the card provider's business, not the drawer's.
+  /// A CARD delivery has no courier money in it (courierDue is 0); nothing is
+  /// refunded — getting the guest's card payment back is the card provider's
+  /// business, not the drawer's.
   async courierReturned(ctx: RequestContext, orderId: string, dto: CourierReturnedDto = {}) {
     const cancel = dto.cancel ?? true;
     const order = await this.findOwnedOrder(orderId, ctx.branchId);
@@ -244,7 +244,7 @@ export class PaymentsService {
     const { amountPaid } = await this.syncAmountPaid(payment.orderId);
     const isDelivery = order.orderType === 'DELIVERY';
     const stillCovered = isDelivery
-      ? courierHasPaid(order, amountPaid)
+      ? deliveryPaid(order, amountPaid)
       : amountPaid.gte(order.total);
     if (order.orderStatus === 'CLOSED' && !stillCovered) {
       // Voiding the payment that settled the bill puts the order back in
@@ -390,7 +390,7 @@ export class PaymentsService {
       // Paying marks it paid (paidAt) and leaves the status to the courier's
       // side. Only an order the courier has already delivered closes here —
       // the delivered-but-unpaid one the cashier is now settling.
-      const covered = courierHasPaid(order, amountPaid);
+      const covered = deliveryPaid(order, amountPaid);
       if (covered && order.paidAt === null) data.paidAt = new Date();
       if (!covered && order.paidAt !== null && order.orderStatus !== 'CLOSED') {
         data.paidAt = null;

@@ -156,6 +156,28 @@ describe('a delivery the courier pays for at pickup', () => {
       expect(res.body).toHaveProperty('paymentMethod');
     });
 
+    it('is nothing for a card delivery, paid or not', async () => {
+      // The guest pays by card, never through the courier — the server's
+      // payAtPickup says the same (null for CARD).
+      const { id } = await deliveryWithCourier();
+      await fixture.prisma.order.update({ where: { id }, data: { paymentMethod: 'CARD' } });
+
+      const res = await auth(request(server()).get(`/orders/${id}`)).expect(200);
+
+      expect(Number(res.body.courierDue)).toBe(0);
+      expect(Number(res.body.courierDueLeft)).toBe(0);
+    });
+
+    it('does not close a card delivery whose card payment never came', async () => {
+      const { id } = await deliveryWithCourier();
+      await fixture.prisma.order.update({ where: { id }, data: { paymentMethod: 'CARD' } });
+
+      await engine.apply(await courierDelivered(id));
+      await settle();
+
+      expect((await reload(id)).orderStatus).toBe('DELIVERED');
+    });
+
     it('is not there for a table order', async () => {
       const res = await auth(request(server()).post('/orders'))
         .send({

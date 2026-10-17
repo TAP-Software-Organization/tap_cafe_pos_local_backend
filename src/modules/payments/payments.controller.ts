@@ -76,7 +76,7 @@ export class PaymentsController {
       'or cancelled. Every captured payment is refunded in full (new REFUNDED rows in the ' +
       'open shift, reason "Доставка не удалась — еда вернулась"). Then, with cancel=true ' +
       '(default) the order is CANCELLED; with cancel=false it is left as it is for another ' +
-      'courier, who pays at pickup. An order paid online by card (courierDue 0) gets no ' +
+      'courier, who pays at pickup. A CARD delivery (courierDue 0) gets no ' +
       'refunds. Returns the order with its payments.',
   })
   courierReturned(
