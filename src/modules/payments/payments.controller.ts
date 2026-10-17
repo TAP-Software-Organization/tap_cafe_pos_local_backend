@@ -11,6 +11,13 @@ import { CloseOrderDto } from './dto/close-order.dto';
 import { CourierReturnedDto } from './dto/courier-returned.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
+/// Who may give a courier their money back for food that came back.
+export const COURIER_RETURN_PERMISSIONS = [
+  'payments.capture',
+  'payments.void',
+  'payments.refund',
+] as const;
+
 @ApiTags('payments')
 @Controller()
 @UseGuards(AuthGuard, PermissionGuard)
@@ -55,9 +62,13 @@ export class PaymentsController {
   }
 
   @Post('orders/:id/courier-returned')
-  // The same people who may take a payment back: this endpoint is a refund
-  // of the courier's money followed by a cancel.
-  @RequirePermission('payments.void', 'payments.refund')
+  // A cashier may press it (Rasul, 17 Oct 2026): the courier stands at the
+  // till with the food, and the money going back is exactly what that
+  // courier paid on this one failed delivery — nothing a cashier could steer
+  // elsewhere. So the right to take a payment opens it, alongside the general
+  // void/refund rights; those stay with whoever has them and are not handed
+  // to a cashier by this route. Any one of the three is enough.
+  @RequirePermission(...COURIER_RETURN_PERMISSIONS)
   @ApiOperation({
     summary: 'Food of a failed delivery is back — refund the courier, then cancel or keep the order',
     description:

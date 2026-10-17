@@ -497,6 +497,63 @@ describe('a delivery the courier pays for at pickup', () => {
       await courierReturned(id, {}, fixture.tokenFor(world.kitchenCtx)).expect(403);
     });
 
+    describe('who may press it', () => {
+      /// Takes rights away from the test cashier, the way an admin would —
+      /// a per-user override — so the cashier holds exactly what the real
+      /// CASHIER role does: payments.capture, no void, no refund.
+      async function withhold(...names: string[]) {
+        for (const name of names) {
+          const permission = await fixture.prisma.permission.findUniqueOrThrow({ where: { name } });
+          await fixture.prisma.userPermissionOverride.create({
+            data: {
+              userId: world.cashierCtx.userId,
+              branchId: world.branchId,
+              permissionId: permission.id,
+              isGranted: false,
+              grantedBy: world.cashierCtx.userId,
+            },
+          });
+        }
+      }
+
+      async function failedPaidDelivery() {
+        const { id, due } = await deliveryWithCourier();
+        const paid = await pay(id, { type: 'CASH', amount: due }).expect(201);
+        await courierFailed(id);
+        return { id, paymentId: paid.body.payments[0].id as string };
+      }
+
+      it('a cashier who may take payments but not void or refund them', async () => {
+        const { id } = await failedPaidDelivery();
+        await withhold('payments.void', 'payments.refund');
+
+        await courierReturned(id).expect(201);
+
+        const order = await reload(id);
+        expect(order.orderStatus).toBe('CANCELLED');
+        expect(order.payments.map((p) => p.status)).toEqual(['CAPTURED', 'REFUNDED']);
+      });
+
+      it('without that cashier gaining void or refund anywhere else', async () => {
+        const { paymentId } = await failedPaidDelivery();
+        await withhold('payments.void', 'payments.refund');
+
+        await auth(request(server()).post(`/payments/${paymentId}/refund`))
+          .send({ reason: 'x' })
+          .expect(403);
+        await auth(request(server()).post(`/payments/${paymentId}/void`)).expect(403);
+      });
+
+      it('nobody who may not take a payment at all', async () => {
+        const { id } = await failedPaidDelivery();
+        await withhold('payments.capture', 'payments.void', 'payments.refund');
+
+        await courierReturned(id).expect(403);
+
+        expect((await reload(id)).payments).toHaveLength(1);
+      });
+    });
+
     it('tells the till why the delivery failed', async () => {
       const { id } = await deliveryWithCourier();
       await courierFailed(id, 'WRONG_ADDRESS');
