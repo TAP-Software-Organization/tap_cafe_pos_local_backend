@@ -1715,6 +1715,17 @@ export class OrdersService {
   async cancelOrder(ctx: RequestContext, orderId: string, dto: CancelOrderDto) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, CANCELLABLE_STATUSES, 'Order can no longer be cancelled');
+    // A delivery the courier has paid for is the courier's money in the
+    // drawer. Cancelling it here would leave that money CAPTURED against an
+    // order that no longer exists; the courier-returned route gives it back
+    // and cancels in one go.
+    if (order.orderType === 'DELIVERY' && money(order.amountPaid).gt(0)) {
+      httpFail(
+        400,
+        'The courier has paid for this delivery — give the money back first ' +
+          '(POST /orders/:id/courier-returned), which also cancels the order',
+      );
+    }
 
     const cancelled = await this.prisma.$transaction(async (tx) => {
       // Releasing the promotions this order held frees their global max_uses

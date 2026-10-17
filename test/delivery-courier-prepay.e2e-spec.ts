@@ -520,6 +520,30 @@ describe('a delivery the courier pays for at pickup', () => {
       expect(order.payments.every((p) => p.status === 'CAPTURED')).toBe(true);
     });
 
+    it('is the only way to cancel a delivery the courier has paid for', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+
+      const res = await auth(request(server()).post(`/orders/${id}/cancel`))
+        .send({ reason: 'Guest changed their mind' })
+        .expect(400);
+
+      expect(res.body.message).toContain('courier-returned');
+      const order = await reload(id);
+      expect(order.orderStatus).not.toBe('CANCELLED');
+      expect(order.payments.map((p) => p.status)).toEqual(['CAPTURED']);
+    });
+
+    it('still lets an unpaid delivery be cancelled the ordinary way', async () => {
+      const { id } = await deliveryWithCourier();
+
+      await auth(request(server()).post(`/orders/${id}/cancel`))
+        .send({ reason: 'Guest changed their mind' })
+        .expect(201);
+
+      expect((await reload(id)).orderStatus).toBe('CANCELLED');
+    });
+
     it('is refused while the delivery has not failed', async () => {
       const { id, due } = await deliveryWithCourier();
       await pay(id, { type: 'CASH', amount: due }).expect(201);
