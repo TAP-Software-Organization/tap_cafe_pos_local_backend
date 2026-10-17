@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { readdir } from 'fs/promises';
 import { join } from 'path';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { appVersion } from '../../common/app-version';
 import { migrationWatermark } from './migration-watermark';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
@@ -17,14 +18,6 @@ export type ApplyGuard = (
   payload: Record<string, unknown>,
 ) => Promise<Record<string, unknown>>;
 
-/// What this build calls itself, for the health report.
-///
-/// npm sets this when the box is started the documented way. Read once, and
-/// null rather than a guess when it is absent — the field is optional, and a
-/// wrong version in a health view is worse than none.
-function appVersion(): string | null {
-  return process.env.npm_package_version ?? null;
-}
 
 /// What every box was called before boxes had names of their own.
 const LEGACY_NODE = 'local';

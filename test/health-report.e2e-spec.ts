@@ -29,6 +29,20 @@ describe('the health report a box sends', () => {
     expect((await report()).node).toBe((await engine.getStatus()).node);
   });
 
+  it('says which build it is, even when npm did not start it', async () => {
+    // systemd runs `node dist/main`: no npm, no npm_package_version. The
+    // server shows the courier's pickup amounts only to boxes at 1.1.0+.
+    const saved = process.env.npm_package_version;
+    delete process.env.npm_package_version;
+    try {
+      const ours = require('../package.json') as { version: string };
+      expect((await report()).appVersion).toBe(ours.version);
+      expect(ours.version).toBe('1.1.0');
+    } finally {
+      if (saved !== undefined) process.env.npm_package_version = saved;
+    }
+  });
+
   it('says how far it has read', async () => {
     await engine.patchState({ lastPulledCursor: 112934n });
 
