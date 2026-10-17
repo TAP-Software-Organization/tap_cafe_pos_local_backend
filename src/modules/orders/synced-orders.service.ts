@@ -26,6 +26,9 @@ import { detached } from '../../common/detached';
 /// So the till showed a delivery order only to whoever thought to refresh.
 /// This listens to the one place that does know — the applier — and turns an
 /// order landing into the same push a locally created one sends.
+/// How far back the reconcile looks for delivered orders left open.
+const RECONCILE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
 @Injectable()
 export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(SyncedOrdersService.name);
@@ -84,12 +87,19 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
       where: {
         orderType: 'DELIVERY',
         orderStatus: { in: [...CLOSABLE_DELIVERY_STATUSES] },
+        createdAt: { gte: new Date(Date.now() - RECONCILE_WINDOW_MS) },
         OR: [
           { delivery: { status: 'DELIVERED' } },
           { orderStatus: 'DELIVERED', delivery: { is: null } },
         ],
       },
       select: { id: true },
+      // Newest first, and only the last fortnight: a delivery is handed over
+      // within hours of being placed, so anything older that is still open is
+      // an unpaid one somebody has to settle by hand — and a pile of those
+      // must not crowd today's out of the batch. createdAt, not updatedAt:
+      // nothing in this box keeps updated_at current on every write.
+      orderBy: { createdAt: 'desc' },
       take: 500,
     });
     let closed = 0;

@@ -180,6 +180,20 @@ describe('a delivery the courier pays for at pickup', () => {
       expect((await reload(id)).orderStatus).toBe('DELIVERED');
     });
 
+    it('closes a delivered card order the moment the till takes the whole total', async () => {
+      const { id, total } = await deliveryWithCourier();
+      await fixture.prisma.order.update({ where: { id }, data: { paymentMethod: 'CARD' } });
+      await engine.apply(await courierDelivered(id));
+      await settle();
+      expect((await reload(id)).orderStatus).toBe('DELIVERED');
+
+      await pay(id, { type: 'CARD', amount: total }).expect(201);
+
+      const order = await reload(id);
+      expect(order.orderStatus).toBe('CLOSED');
+      expect(order.paidAt).not.toBeNull();
+    });
+
     it('is not there for a table order', async () => {
       const res = await auth(request(server()).post('/orders'))
         .send({
@@ -468,6 +482,22 @@ describe('a delivery the courier pays for at pickup', () => {
       const closed = await fixture.app.get(SyncedOrdersService).reconcileDelivered();
 
       expect(closed).toBe(1);
+      expect((await reload(id)).orderStatus).toBe('CLOSED');
+    });
+
+    it('reaches today’s order past a pile of old unpaid ones', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await deliveredWithoutClose(id);
+      // An old delivered order nobody paid: outside the window, not looked at.
+      const old = await deliveryWithCourier('+99365000010');
+      await deliveredWithoutClose(old.id);
+      await fixture.prisma.order.update({
+        where: { id: old.id },
+        data: { createdAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
+      });
+
+      expect(await fixture.app.get(SyncedOrdersService).reconcileDelivered()).toBe(1);
       expect((await reload(id)).orderStatus).toBe('CLOSED');
     });
 
