@@ -50,7 +50,9 @@ describe('a delivery the courier pays for at pickup', () => {
   }
 
   /// A delivery the kitchen has, with a courier named on it.
-  async function deliveryWithCourier(): Promise<{ id: string; total: number; due: number }> {
+  async function deliveryWithCourier(
+    courierPhone = '+99365000001',
+  ): Promise<{ id: string; total: number; due: number }> {
     const res = await auth(request(server()).post('/orders'))
       .send({
         orderType: 'DELIVERY',
@@ -60,7 +62,7 @@ describe('a delivery the courier pays for at pickup', () => {
       .expect(201);
     const id = res.body.id as string;
     await auth(request(server()).post(`/orders/${id}/send-to-kitchen`)).expect(201);
-    const courier = await makeCourier();
+    const courier = await makeCourier(courierPhone);
     await auth(request(server()).post('/couriers/assign'))
       .send({ orderId: id, courierId: courier.id })
       .expect(201);
@@ -445,6 +447,41 @@ describe('a delivery the courier pays for at pickup', () => {
       const order = await reload(id);
       expect(order.orderStatus).toBe('CLOSED');
       expect(order.paidAt).not.toBeNull();
+    });
+  });
+
+  describe('the reconcile that catches a close that did not happen', () => {
+    // The close normally runs when the delivery row lands. If it failed then,
+    // that row is not coming again — the timer (and the boot) has to find it.
+    const deliveredWithoutClose = (orderId: string) =>
+      fixture.prisma.delivery.update({
+        where: { orderId },
+        data: { status: 'DELIVERED', deliveredAt: new Date() },
+      });
+
+    it('closes a paid, delivered order that was left open', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await deliveredWithoutClose(id);
+      expect((await reload(id)).orderStatus).not.toBe('CLOSED');
+
+      const closed = await fixture.app.get(SyncedOrdersService).reconcileDelivered();
+
+      expect(closed).toBe(1);
+      expect((await reload(id)).orderStatus).toBe('CLOSED');
+    });
+
+    it('leaves the delivered ones nobody paid for, and everything not delivered', async () => {
+      const unpaid = await deliveryWithCourier();
+      await deliveredWithoutClose(unpaid.id);
+      const onTheWay = await deliveryWithCourier('+99365000009');
+      await pay(onTheWay.id, { type: 'CASH', amount: onTheWay.due }).expect(201);
+
+      const closed = await fixture.app.get(SyncedOrdersService).reconcileDelivered();
+
+      expect(closed).toBe(0);
+      expect((await reload(unpaid.id)).orderStatus).not.toBe('CLOSED');
+      expect((await reload(onTheWay.id)).orderStatus).not.toBe('CLOSED');
     });
   });
 

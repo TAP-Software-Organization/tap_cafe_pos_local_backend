@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { keepBoxMoney } from './box-owned-money';
@@ -27,8 +27,17 @@ import { detached } from '../../common/detached';
 /// This listens to the one place that does know — the applier — and turns an
 /// order landing into the same push a locally created one sends.
 @Injectable()
-export class SyncedOrdersService implements OnModuleInit {
+export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(SyncedOrdersService.name);
+
+  /// How often paid, delivered orders that are still open are looked for.
+  /// Closing normally happens the moment the delivery row lands; this is the
+  /// net under it — a close that failed, a box restarted mid-batch.
+  private readonly reconcileEveryMs = Number(
+    process.env.DELIVERY_RECONCILE_INTERVAL_MS ?? 5 * 60 * 1000,
+  );
+
+  private reconcileTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly engine: SyncEngineService,
@@ -47,6 +56,52 @@ export class SyncedOrdersService implements OnModuleInit {
     this.engine.onApplied((entries) =>
       detached(this.log, 'announce applied orders', this.announce(entries)),
     );
+
+    // Once at boot — a till is restarted far more often than it runs for
+    // five minutes straight — and then on a timer.
+    detached(this.log, 'reconcile delivered orders', this.reconcileDelivered());
+    this.reconcileTimer = setInterval(
+      () => detached(this.log, 'reconcile delivered orders', this.reconcileDelivered()),
+      this.reconcileEveryMs,
+    );
+    this.reconcileTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    this.reconcileTimer = null;
+  }
+
+  /// Finds deliveries the courier has handed over whose order is still live,
+  /// and closes the ones that are paid. Returns how many it closed.
+  ///
+  /// The close that runs when the delivery row lands can fail — a cashier
+  /// taking money for the same order at the same instant, the box going down
+  /// mid-batch — and nothing would ever try again: that delivery row will not
+  /// arrive a second time. This is the second chance.
+  async reconcileDelivered(): Promise<number> {
+    const candidates = await this.prisma.order.findMany({
+      where: {
+        orderType: 'DELIVERY',
+        orderStatus: { in: [...CLOSABLE_DELIVERY_STATUSES] },
+        OR: [
+          { delivery: { status: 'DELIVERED' } },
+          { orderStatus: 'DELIVERED', delivery: { is: null } },
+        ],
+      },
+      select: { id: true },
+      take: 500,
+    });
+    let closed = 0;
+    for (const { id } of candidates) {
+      try {
+        if (await this.closeIfDelivered(id)) closed++;
+      } catch (err: any) {
+        this.log.warn(`reconcile: could not close delivered order ${id}: ${err?.message ?? err}`);
+      }
+    }
+    if (closed > 0) this.log.log(`reconcile: closed ${closed} paid, delivered order(s)`);
+    return closed;
   }
 
   private async announce(entries: OutboxEntry[]): Promise<void> {
@@ -171,10 +226,8 @@ export class SyncedOrdersService implements OnModuleInit {
       try {
         await this.closeIfDelivered(id);
       } catch (err: any) {
-        // A serialization failure here means the cashier was taking money for
-        // this very order at the same moment — and that path closes a
-        // delivered order itself. Anything else: the order stays delivered
-        // and unpaid-looking, which the till shows; never stall replication.
+        // Already retried on a serialization failure. Whatever is left is
+        // picked up by reconcileDelivered; never stall replication over it.
         this.log.warn(`could not close delivered order ${id}: ${err?.message ?? err}`);
       }
     }
@@ -200,6 +253,20 @@ export class SyncedOrdersService implements OnModuleInit {
   /// between wins over this one. The amount is recomputed from the payment
   /// rows, which only the box writes.
   async closeIfDelivered(orderId: string) {
+    // Serializable, so two writers on one order — this and a cashier taking
+    // the money — cannot both act; the loser gets P2034. Usually the cashier
+    // won and closed it already, and the retry finds nothing to do.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.tryClose(orderId);
+      } catch (err) {
+        if (!isSerializationFailure(err) || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 50 * attempt));
+      }
+    }
+  }
+
+  private async tryClose(orderId: string) {
     const closed = await this.prisma.$transaction(
       async (tx) => {
         const order = await tx.order.findUnique({
@@ -250,4 +317,13 @@ export class SyncedOrdersService implements OnModuleInit {
       return null;
     }
   }
+}
+
+/// Postgres refused a Serializable transaction because a concurrent one
+/// touched the same rows: P2034 from Prisma, 40001 underneath.
+export function isSerializationFailure(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    return err.code === 'P2034' || (err.meta as any)?.code === '40001';
+  }
+  return /40001|could not serialize/i.test(String((err as any)?.message ?? ''));
 }
