@@ -1,5 +1,7 @@
 import request from 'supertest';
+import { AutoPrintService } from '../src/modules/kitchen/auto-print.service';
 import { AppFixture } from './app-fixture';
+import { FakePrinter } from './fake-printer';
 import { TestWorld, buildWorld } from './seed-fixture';
 
 /// Which room the table is in.
@@ -9,15 +11,23 @@ import { TestWorld, buildWorld } from './seed-fixture';
 /// "1" could not tell the terrace from the main hall.
 describe('the hall on a kitchen ticket', () => {
   const fixture = new AppFixture();
+  const printer = new FakePrinter();
   let world: TestWorld;
   let token: string;
   let kitchenToken: string;
 
-  beforeAll(() => fixture.start());
-  afterAll(() => fixture.stop());
+  beforeAll(async () => {
+    await fixture.start();
+    await printer.start();
+  });
+  afterAll(async () => {
+    await printer.stop();
+    await fixture.stop();
+  });
 
   beforeEach(async () => {
     await fixture.reset();
+    printer.reset();
     world = await buildWorld(fixture.prisma);
     token = fixture.tokenFor(world.cashierCtx);
     kitchenToken = fixture.tokenFor(world.kitchenCtx);
@@ -109,5 +119,38 @@ describe('the hall on a kitchen ticket', () => {
     const [ticket] = await queue();
     expect(ticket.tableName).toBeNull();
     expect(ticket.hallName).toBeNull();
+  });
+
+  /// The paper on the pass is read by the same cook, so it has to say the
+  /// same thing the screen does.
+  describe('on the printed slip', () => {
+    beforeEach(() =>
+      fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { printerIp: '127.0.0.1', printerPort: printer.port },
+      }),
+    );
+
+    const printFor = async (tableId: string) => {
+      const orderId = await orderAtTable(tableId);
+      await fixture.app.get(AutoPrintService).flush(orderId);
+      return printer.printedText;
+    };
+
+    it('names the room before the table once there are two', async () => {
+      const terraceTable = await secondHall();
+
+      const paper = await printFor(terraceTable);
+
+      // The middle dot is not in the printer's code page; it prints as "-".
+      expect(paper).toContain('Терраса - Table 1');
+    });
+
+    it('prints only the table while the cafe has one room', async () => {
+      const paper = await printFor(world.assignedTableId);
+
+      expect(paper).toContain('Table 1');
+      expect(paper).not.toContain('Hall - Table 1');
+    });
   });
 });
