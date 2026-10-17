@@ -6,6 +6,7 @@ import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from '../orders/orders.service';
 import {
+  courierDelivered,
   courierDue,
   deliveryPaid,
   paidFromPayments,
@@ -389,13 +390,23 @@ export class PaymentsService {
       // courier's app hides closed orders, and the one in their bag vanished.
       // Paying marks it paid (paidAt) and leaves the status to the courier's
       // side. Only an order the courier has already delivered closes here —
-      // the delivered-but-unpaid one the cashier is now settling.
+      // the delivered-but-unpaid one the cashier is now settling. "Delivered"
+      // is read off the delivery row (see courierDelivered): the order row
+      // may still say READY when the courier delivered while this box was
+      // offline.
       const covered = deliveryPaid(order, amountPaid);
+      const delivery = await db.delivery.findUnique({
+        where: { orderId },
+        select: { status: true },
+      });
       if (covered && order.paidAt === null) data.paidAt = new Date();
       if (!covered && order.paidAt !== null && order.orderStatus !== 'CLOSED') {
         data.paidAt = null;
       }
-      const closeNow = covered && order.orderStatus === 'DELIVERED';
+      const closeNow =
+        covered &&
+        courierDelivered(order, delivery) &&
+        !TERMINAL_STATUSES.includes(order.orderStatus);
       if (closeNow) {
         data.orderStatus = 'CLOSED';
         // The server stamps closedAt when the courier delivers; that is the

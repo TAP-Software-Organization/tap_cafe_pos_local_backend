@@ -1,4 +1,10 @@
-import { courierDue, courierDueLeft, deliveryPaid, CourierDueSource } from './courier-due';
+import {
+  courierDelivered,
+  courierDue,
+  courierDueLeft,
+  deliveryPaid,
+  CourierDueSource,
+} from './courier-due';
 
 const order = (over: Partial<CourierDueSource> = {}): CourierDueSource => ({
   orderType: 'DELIVERY',
@@ -80,5 +86,18 @@ describe('whether a delivery is paid for', () => {
 
   it('is never true for an order that is not a delivery', () => {
     expect(deliveryPaid(order({ orderType: 'DINE_IN' }), '1000')).toBe(false);
+  });
+});
+
+describe('whether the courier has handed it over', () => {
+  it('goes by the delivery row, whatever the order row says', () => {
+    expect(courierDelivered({ orderStatus: 'READY' }, { status: 'DELIVERED' })).toBe(true);
+    expect(courierDelivered({ orderStatus: 'DELIVERED' }, { status: 'PICKED_UP' })).toBe(false);
+    expect(courierDelivered({ orderStatus: 'DELIVERED' }, { status: 'FAILED' })).toBe(false);
+  });
+
+  it('goes by the order when there is no delivery row', () => {
+    expect(courierDelivered({ orderStatus: 'DELIVERED' }, null)).toBe(true);
+    expect(courierDelivered({ orderStatus: 'READY' }, null)).toBe(false);
   });
 });

@@ -60,6 +60,37 @@ export function deliveryPaid(
   return money(amountPaid).gte(needed);
 }
 
+/// Whether the courier has handed a delivery over.
+///
+/// Read off the delivery row, not the order: the two arrive from the server
+/// separately, and the order row is the one a box write can beat — the
+/// courier taps Delivered while the box is offline, the cashier takes the
+/// courier's money afterwards, and the box's later READY row wins over the
+/// server's DELIVERED one on both sides. The delivery row is written only by
+/// the courier's side, so it is the one that keeps saying DELIVERED.
+///
+/// An order with no delivery row is one the cafe delivered without a courier
+/// in the system and marked delivered on the server; then the order's own
+/// status is all there is.
+export function courierDelivered(
+  order: { orderStatus: string },
+  delivery: { status: string } | null | undefined,
+): boolean {
+  return delivery ? delivery.status === 'DELIVERED' : order.orderStatus === 'DELIVERED';
+}
+
+/// Statuses a delivery can be closed from. CLOSED and CANCELLED are over.
+export const CLOSABLE_DELIVERY_STATUSES = [
+  'PENDING',
+  'OPEN',
+  'SENT_TO_KITCHEN',
+  'COOKING',
+  'READY',
+  'SERVED',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+] as const;
+
 /// The courier fields every order response carries, so the till can say
 /// "Курьер платит X TMT" without doing the sum itself.
 export function withCourierDue<T extends CourierDueSource>(order: T) {

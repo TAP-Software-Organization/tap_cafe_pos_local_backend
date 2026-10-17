@@ -386,23 +386,53 @@ describe('a delivery the courier pays for at pickup', () => {
       expect(order.orderStatus).toBe('CLOSED');
     });
 
-    it('does not write over an order the server has not finished with', async () => {
-      // Only the delivery row says DELIVERED; the order row still says the
-      // courier is on the road. The box keeps its hands off the order.
+    it('closes off the delivery row when the order row lost to a later payment', async () => {
+      // The courier taps Delivered (T3) while the box is offline; the cashier
+      // takes the courier's money afterwards (T4). The box's T4 row beats the
+      // server's T3 order row, so the order row here never says DELIVERED —
+      // only the delivery row does.
       const { id, due } = await deliveryWithCourier();
+      const [deliveryRow, orderRow] = await courierDelivered(id);
+      const t3 = new Date(Date.now() - 60_000);
       await pay(id, { type: 'CASH', amount: due }).expect(201);
-      await engine.apply([
-        await serverWrites('orders', { id }, { order_status: 'OUT_FOR_DELIVERY' }),
-      ]);
-      const [deliveryRow] = await courierDelivered(id);
+      const liveStatus = (await reload(id)).orderStatus;
 
+      await engine.apply([
+        { ...deliveryRow, occurredAt: t3 },
+        { ...orderRow, occurredAt: t3 },
+      ]);
+
+      const order = await eventually(
+        () => reload(id),
+        (o) => o.orderStatus === 'CLOSED',
+      );
+      expect(liveStatus).not.toBe('DELIVERED');
+      expect(order.orderStatus).toBe('CLOSED');
+      expect(Number(order.amountPaid)).toBeCloseTo(due, 2);
+    });
+
+    it('closes when the money comes after a delivery the order row never showed', async () => {
+      const { id, due } = await deliveryWithCourier();
+      const [deliveryRow] = await courierDelivered(id);
       await engine.apply([deliveryRow]);
       await settle();
+      expect((await reload(id)).orderStatus).not.toBe('CLOSED');
 
-      expect((await reload(id)).orderStatus).toBe('OUT_FOR_DELIVERY');
-      expect(
-        await fixture.app.get(SyncedOrdersService).closeIfDelivered(id),
-      ).toBeNull();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+
+      expect((await reload(id)).orderStatus).toBe('CLOSED');
+    });
+
+    it('does not close on an order row that says DELIVERED over a delivery that does not', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      const [, orderRow] = await courierDelivered(id);
+
+      await engine.apply([orderRow]);
+      await settle();
+
+      expect((await reload(id)).orderStatus).toBe('DELIVERED');
+      expect(await fixture.app.get(SyncedOrdersService).closeIfDelivered(id)).toBeNull();
     });
 
     it('closes a delivered order when the money comes in afterwards', async () => {

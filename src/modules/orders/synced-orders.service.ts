@@ -2,7 +2,13 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { keepBoxMoney } from './box-owned-money';
-import { deliveryPaid, paidFromPayments, withCourierDue } from './courier-due';
+import {
+  CLOSABLE_DELIVERY_STATUSES,
+  courierDelivered,
+  deliveryPaid,
+  paidFromPayments,
+  withCourierDue,
+} from './courier-due';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { OrdersService } from './orders.service';
@@ -177,20 +183,22 @@ export class SyncedOrdersService implements OnModuleInit {
   /// Closes a delivered order the courier has paid for. Returns the closed
   /// order, or null when there was nothing to do.
   ///
-  /// Sync is last-write-wins on the whole row, so the box must not write the
-  /// order while the server is still moving it along — a box write stamped
-  /// later than a courier's tap that has not arrived yet would win and undo
-  /// it. Three things keep this write behind the server's:
-  ///  - it only happens on top of the server's own DELIVERED order row
-  ///    (checked in the database, not in the entry), and DELIVERED is the last
-  ///    thing the courier's side ever writes on an order;
-  ///  - the delivery row must say DELIVERED too, so a stale order row cannot
-  ///    trigger it on its own;
-  ///  - the update is conditional on the status still being DELIVERED, so a
-  ///    cashier's write in between wins over this one, not the other way.
-  /// The amount is recomputed from the payment rows, which only the box
-  /// writes: the server's DELIVERED row carries whatever amount_paid it had,
-  /// and if the courier's payment had not reached it yet that is 0.
+  /// Decided by the delivery row (courierDelivered), not the order row. The
+  /// order row can lose to the box: the courier taps Delivered while the box
+  /// is offline, the cashier takes the courier's money afterwards, and the
+  /// box's later write (still READY) beats the server's DELIVERED order row
+  /// on both sides. The delivery row is only ever written by the courier's
+  /// side, so it keeps saying DELIVERED, and the order closes from whatever
+  /// live status it is in.
+  ///
+  /// Why writing CLOSED here does not fight the server: once the delivery is
+  /// DELIVERED the courier's side has nothing more to write on the order, and
+  /// the server no longer puts DELIVERED over CLOSED. A late copy of the
+  /// server's DELIVERED row that does reach the box is kept CLOSED by
+  /// keepBoxMoney (an order closed with money on it stays closed). The update
+  /// is conditional on the order still being live, so a cashier's write in
+  /// between wins over this one. The amount is recomputed from the payment
+  /// rows, which only the box writes.
   async closeIfDelivered(orderId: string) {
     const closed = await this.prisma.$transaction(
       async (tx) => {
@@ -199,10 +207,10 @@ export class SyncedOrdersService implements OnModuleInit {
           include: { delivery: { select: { status: true } } },
         });
         if (!order || order.orderType !== 'DELIVERY') return null;
-        if (order.orderStatus !== 'DELIVERED') return null;
-        // No delivery row at all is a delivery the cafe ran without a
-        // courier in the system, marked delivered by staff on the server.
-        if (order.delivery && order.delivery.status !== 'DELIVERED') return null;
+        if (!(CLOSABLE_DELIVERY_STATUSES as readonly string[]).includes(order.orderStatus)) {
+          return null;
+        }
+        if (!courierDelivered(order, order.delivery)) return null;
 
         const amountPaid = await paidFromPayments(tx, orderId);
         // Delivered with no money from the courier: left as it is, and the
@@ -211,7 +219,7 @@ export class SyncedOrdersService implements OnModuleInit {
 
         const now = new Date();
         const { count } = await tx.order.updateMany({
-          where: { id: orderId, orderStatus: 'DELIVERED' },
+          where: { id: orderId, orderStatus: { in: [...CLOSABLE_DELIVERY_STATUSES] } },
           data: {
             orderStatus: 'CLOSED',
             amountPaid,
