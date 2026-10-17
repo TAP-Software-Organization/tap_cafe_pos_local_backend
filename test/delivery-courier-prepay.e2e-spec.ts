@@ -581,6 +581,42 @@ describe('a delivery the courier pays for at pickup', () => {
       expect((await reload(id)).orderStatus).toBe('CANCELLED');
     });
 
+    it('needs an open shift to give the money back from', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await courierFailed(id);
+      // The shift the courier paid into is closed and counted.
+      await fixture.prisma.shift.update({
+        where: { id: world.shiftId },
+        data: { status: 'CLOSED', closedAt: new Date() },
+      });
+
+      const res = await courierReturned(id).expect(400);
+
+      expect(res.body.message).toContain('open a shift');
+      const order = await reload(id);
+      expect(order.orderStatus).not.toBe('CANCELLED');
+      expect(order.payments.map((p) => p.status)).toEqual(['CAPTURED']);
+    });
+
+    it('writes the refund into the shift open now, not the one the courier paid into', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await courierFailed(id);
+      await fixture.prisma.shift.update({
+        where: { id: world.shiftId },
+        data: { status: 'CLOSED', closedAt: new Date() },
+      });
+      const next = await fixture.prisma.shift.create({
+        data: { branchId: world.branchId, openedBy: world.cashierCtx.userId, openingCash: 0 },
+      });
+
+      await courierReturned(id).expect(201);
+
+      const refund = (await reload(id)).payments.find((p) => p.status === 'REFUNDED');
+      expect(refund?.shiftId).toBe(next.id);
+    });
+
     it('is refused while the delivery has not failed', async () => {
       const { id, due } = await deliveryWithCourier();
       await pay(id, { type: 'CASH', amount: due }).expect(201);

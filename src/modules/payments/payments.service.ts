@@ -132,7 +132,8 @@ export class PaymentsService {
   /// the courier gets the money back and the order comes off. The money goes
   /// back as refunds — new REFUNDED rows against each courier payment, written
   /// into the shift that is open now, because that is the drawer the cash
-  /// leaves. Nothing is voided or deleted: the shift still shows the courier
+  /// leaves; with money to give back and no open shift it is refused (400),
+  /// as a payment is. Nothing is voided or deleted: the shift still shows the courier
   /// paying and then being paid back.
   ///
   /// With `cancel: false` the order is kept for another courier instead: the
@@ -179,11 +180,17 @@ export class PaymentsService {
               money(payment.amount).sub(alreadyRefunded._sum.amount ?? 0),
             );
             if (refundable.lte(0)) continue;
+            // The cash leaves the drawer now, so it is the open shift's. The
+            // shift the courier paid into may be closed and counted already —
+            // writing into it would change a total somebody signed off.
+            if (!openShiftId) {
+              httpFail(400, 'No open shift to give the courier their money back from — open a shift first');
+            }
             await tx.orderPayment.create({
               data: {
                 orderId,
                 branchId: ctx.branchId,
-                shiftId: openShiftId ?? payment.shiftId,
+                shiftId: openShiftId!,
                 type: payment.type,
                 amount: refundable,
                 status: 'REFUNDED',
