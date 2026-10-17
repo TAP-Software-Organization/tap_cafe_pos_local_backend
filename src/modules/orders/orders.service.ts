@@ -23,6 +23,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
+import { CourierDueSource, withCourierDue } from './courier-due';
 import {
   buildReceipt,
   encodeTicket,
@@ -157,9 +158,9 @@ type ListedOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
 /// All three are computed from columns the client already receives, but
 /// working them out is a precedence question with a right answer — leaving it
 /// to three separate apps is how they come to disagree.
-function withItemStatus<T extends { items: OrderItemRow[] }>(order: T) {
+function withItemStatus<T extends { items: OrderItemRow[] } & CourierDueSource>(order: T) {
   return {
-    ...order,
+    ...withCourierDue(order),
     // An order can be OPEN and still be waiting for someone here to take it.
     // That is not a contradiction: the status says the order is live, and this
     // says nobody on this floor has accepted its lines. An order arriving over

@@ -1,5 +1,8 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { keepBoxMoney } from './box-owned-money';
+import { courierHasPaid, paidFromPayments, withCourierDue } from './courier-due';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { OrdersService } from './orders.service';
@@ -28,6 +31,9 @@ export class SyncedOrdersService implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
+    // The money on an order is the box's: a server row that has not seen
+    // the box's payment yet must not wipe it (see keepBoxMoney).
+    this.engine.guardApply('orders', keepBoxMoney);
     // Not `void`: the engine checks whether a handler handed back a promise
     // so it can catch what goes wrong in it, and `void` hands back undefined —
     // which left every failure in here unowned, and an unowned rejection ends
@@ -39,6 +45,7 @@ export class SyncedOrdersService implements OnModuleInit {
 
   private async announce(entries: OutboxEntry[]): Promise<void> {
     await this.numberArrivals(entries);
+    await this.closeDelivered(entries);
     // Only orders, and only ones that turned up: an order changing status on
     // the remote is not news the till needs to be interrupted for, and its
     // items arrive as rows of their own that would each announce the same
@@ -116,6 +123,7 @@ export class SyncedOrdersService implements OnModuleInit {
         await this.orders.notifyOrderChanged(order, 'DELIVERY_UPDATED', {
           orderId,
           status: delivery?.status ?? null,
+          failReason: delivery?.failReason ?? null,
           courier: delivery?.courier
             ? {
                 id: delivery.courier.id,
@@ -131,6 +139,97 @@ export class SyncedOrdersService implements OnModuleInit {
         this.log.warn(`could not announce synced delivery for ${orderId}: ${err?.message ?? err}`);
       }
     }
+  }
+
+  /// A courier's "Delivered" happens on the server and arrives here as two
+  /// rows: the delivery going DELIVERED and the order going DELIVERED. When
+  /// the courier paid for the order at pickup, that is the end of it and the
+  /// box closes the order — the box keeps the money, so the box decides.
+  ///
+  /// Either row can arrive first, in one batch or two, so each of them asks
+  /// the same question of the database and the order closes once both are in.
+  private async closeDelivered(entries: OutboxEntry[]): Promise<void> {
+    const ids = new Set<string>();
+    for (const e of entries) {
+      if (e.op === 'DELETE') continue;
+      if (e.tableName === 'deliveries' && e.payload?.['status'] === 'DELIVERED') {
+        const orderId = e.payload['order_id'];
+        if (typeof orderId === 'string') ids.add(orderId);
+      }
+      if (e.tableName === 'orders' && e.payload?.['order_status'] === 'DELIVERED') {
+        const id = this.idOf(e);
+        if (id) ids.add(id);
+      }
+    }
+    for (const id of ids) {
+      try {
+        await this.closeIfDelivered(id);
+      } catch (err: any) {
+        // A serialization failure here means the cashier was taking money for
+        // this very order at the same moment — and that path closes a
+        // delivered order itself. Anything else: the order stays delivered
+        // and unpaid-looking, which the till shows; never stall replication.
+        this.log.warn(`could not close delivered order ${id}: ${err?.message ?? err}`);
+      }
+    }
+  }
+
+  /// Closes a delivered order the courier has paid for. Returns the closed
+  /// order, or null when there was nothing to do.
+  ///
+  /// Sync is last-write-wins on the whole row, so the box must not write the
+  /// order while the server is still moving it along — a box write stamped
+  /// later than a courier's tap that has not arrived yet would win and undo
+  /// it. Three things keep this write behind the server's:
+  ///  - it only happens on top of the server's own DELIVERED order row
+  ///    (checked in the database, not in the entry), and DELIVERED is the last
+  ///    thing the courier's side ever writes on an order;
+  ///  - the delivery row must say DELIVERED too, so a stale order row cannot
+  ///    trigger it on its own;
+  ///  - the update is conditional on the status still being DELIVERED, so a
+  ///    cashier's write in between wins over this one, not the other way.
+  /// The amount is recomputed from the payment rows, which only the box
+  /// writes: the server's DELIVERED row carries whatever amount_paid it had,
+  /// and if the courier's payment had not reached it yet that is 0.
+  async closeIfDelivered(orderId: string) {
+    const closed = await this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({
+          where: { id: orderId },
+          include: { delivery: { select: { status: true } } },
+        });
+        if (!order || order.orderType !== 'DELIVERY') return null;
+        if (order.orderStatus !== 'DELIVERED') return null;
+        // No delivery row at all is a delivery the cafe ran without a
+        // courier in the system, marked delivered by staff on the server.
+        if (order.delivery && order.delivery.status !== 'DELIVERED') return null;
+
+        const amountPaid = await paidFromPayments(tx, orderId);
+        // Delivered with no money from the courier: left as it is, and the
+        // till shows a delivered order still waiting to be paid.
+        if (!courierHasPaid(order, amountPaid)) return null;
+
+        const now = new Date();
+        const { count } = await tx.order.updateMany({
+          where: { id: orderId, orderStatus: 'DELIVERED' },
+          data: {
+            orderStatus: 'CLOSED',
+            amountPaid,
+            paidAt: order.paidAt ?? now,
+            closedAt: order.closedAt ?? now,
+          },
+        });
+        if (count === 0) return null;
+        return tx.order.findUniqueOrThrow({ where: { id: orderId } });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    if (!closed) return null;
+
+    const decorated = withCourierDue(closed);
+    await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
+    this.log.log(`Delivered order #${closed.orderNumber} was paid by the courier — closed`);
+    return decorated;
   }
 
   /// The primary key travels as canonical json — `{"id": "…"}`.

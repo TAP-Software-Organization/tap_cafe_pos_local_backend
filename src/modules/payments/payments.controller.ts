@@ -8,6 +8,7 @@ import type { RequestContext } from '../../common/types/request-context';
 import { PaymentsService } from './payments.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { CloseOrderDto } from './dto/close-order.dto';
+import { CourierReturnedDto } from './dto/courier-returned.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
 @ApiTags('payments')
@@ -26,7 +27,7 @@ export class PaymentsController {
 
   @Post('orders/:id/payments')
   @RequirePermission('payments.capture')
-  @ApiOperation({ summary: 'Capture a cash or card payment — order moves to PAID once fully covered' })
+  @ApiOperation({ summary: 'Capture a cash or card payment — order closes once fully covered; a DELIVERY only gets paidAt (it closes when the courier has delivered)' })
   capturePayment(
     @CurrentContext() ctx: RequestContext,
     @Param('id') orderId: string,
@@ -51,6 +52,28 @@ export class PaymentsController {
     @Body() dto: RefundPaymentDto,
   ) {
     return this.paymentsService.refundPayment(ctx, paymentId, dto);
+  }
+
+  @Post('orders/:id/courier-returned')
+  // The same people who may take a payment back: this endpoint is a refund
+  // of the courier's money followed by a cancel.
+  @RequirePermission('payments.void', 'payments.refund')
+  @ApiOperation({
+    summary: 'Food of a failed delivery is back — refund the courier, then cancel or keep the order',
+    description:
+      'Only for a DELIVERY whose delivery is FAILED and whose order is not delivered, closed ' +
+      'or cancelled. Every captured payment is refunded in full (new REFUNDED rows in the ' +
+      'open shift, reason "Доставка не удалась — еда вернулась"). Then, with cancel=true ' +
+      '(default) the order is CANCELLED; with cancel=false it is left as it is for another ' +
+      'courier, who pays at pickup. An order paid online by card (courierDue 0) gets no ' +
+      'refunds. Returns the order with its payments.',
+  })
+  courierReturned(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') orderId: string,
+    @Body() dto: CourierReturnedDto,
+  ) {
+    return this.paymentsService.courierReturned(ctx, orderId, dto);
   }
 
   @Post('orders/:id/close')

@@ -228,6 +228,9 @@ export class CouriersService {
       pickedUpAt: delivery.pickedUpAt,
       deliveredAt: delivery.deliveredAt,
       failedAt: delivery.failedAt,
+      // Why the courier could not deliver (NO_ANSWER / WRONG_ADDRESS /
+      // REFUSED / OTHER, as the server writes it); null until it failed.
+      failReason: delivery.failReason,
       courier: delivery.courier ? this.courierDto(delivery.courier) : null,
     };
   }
@@ -250,6 +253,7 @@ export class CouriersService {
     return {
       orderId,
       status: delivery?.status ?? null,
+      failReason: delivery?.failReason ?? null,
       courier: delivery?.courier ? this.courierDto(delivery.courier) : null,
     };
   }

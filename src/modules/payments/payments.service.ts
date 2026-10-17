@@ -5,12 +5,36 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from '../orders/orders.service';
+import {
+  courierDue,
+  courierHasPaid,
+  paidFromPayments,
+  withCourierDue,
+} from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { CloseOrderDto } from './dto/close-order.dto';
+import { CourierReturnedDto } from './dto/courier-returned.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
 const TERMINAL_STATUSES = ['CLOSED', 'CANCELLED'];
+
+/// Where a delivery that never reached the guest can be when the food comes
+/// back: the server puts it back to READY when the courier reports a failed
+/// delivery. The rest are the order's cancellable states — a delivered,
+/// closed or cancelled order has nothing to take back.
+const COURIER_RETURN_STATUSES = [
+  'PENDING',
+  'OPEN',
+  'SENT_TO_KITCHEN',
+  'COOKING',
+  'READY',
+  'OUT_FOR_DELIVERY',
+];
+
+/// The reason written on the order and on each refund when the food comes
+/// back. The till shows it on the order and on the refund rows.
+const COURIER_RETURN_REASON = 'Доставка не удалась — еда вернулась';
 
 @Injectable()
 export class PaymentsService {
@@ -100,6 +124,104 @@ export class PaymentsService {
     return updated;
   }
 
+  /// The food of a failed delivery is back at the cafe (POST
+  /// /orders/:id/courier-returned).
+  ///
+  /// The courier paid for the order at pickup and could not hand it over, so
+  /// the courier gets the money back and the order comes off. The money goes
+  /// back as refunds — new REFUNDED rows against each courier payment, written
+  /// into the shift that is open now, because that is the drawer the cash
+  /// leaves. Nothing is voided or deleted: the shift still shows the courier
+  /// paying and then being paid back.
+  ///
+  /// With `cancel: false` the order is kept for another courier instead: the
+  /// first courier still gets their money back, the order is left as the
+  /// server put it (READY), and the next courier pays at pickup — so no
+  /// courier ever owes another, and there is no courier ledger to keep.
+  ///
+  /// A delivery the guest paid online by card has no courier money in it
+  /// (courierDue is 0); nothing is refunded — getting the guest's money back
+  /// is the card provider's business, not the drawer's.
+  async courierReturned(ctx: RequestContext, orderId: string, dto: CourierReturnedDto = {}) {
+    const cancel = dto.cancel ?? true;
+    const order = await this.findOwnedOrder(orderId, ctx.branchId);
+    if (order.orderType !== 'DELIVERY') httpFail(400, 'Not a delivery order');
+    const delivery = await this.prisma.delivery.findUnique({ where: { orderId } });
+    if (delivery?.status !== 'FAILED') {
+      httpFail(400, 'Only a delivery the courier could not complete can come back');
+    }
+    if (!COURIER_RETURN_STATUSES.includes(order.orderStatus)) {
+      httpFail(400, 'This order is already delivered, closed or cancelled');
+    }
+
+    const openShiftId = (
+      await this.prisma.shift.findFirst({
+        where: { branchId: ctx.branchId, status: 'OPEN' },
+        select: { id: true },
+      })
+    )?.id;
+    const courierPaidNothing = courierDue(order)?.isZero() ?? true;
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        if (!courierPaidNothing) {
+          const captured = await tx.orderPayment.findMany({
+            where: { orderId, status: 'CAPTURED' },
+            orderBy: { createdAt: 'asc' },
+          });
+          for (const payment of captured) {
+            const alreadyRefunded = await tx.orderPayment.aggregate({
+              where: { refundOf: payment.id, status: 'REFUNDED' },
+              _sum: { amount: true },
+            });
+            const refundable = round2(
+              money(payment.amount).sub(alreadyRefunded._sum.amount ?? 0),
+            );
+            if (refundable.lte(0)) continue;
+            await tx.orderPayment.create({
+              data: {
+                orderId,
+                branchId: ctx.branchId,
+                shiftId: openShiftId ?? payment.shiftId,
+                type: payment.type,
+                amount: refundable,
+                status: 'REFUNDED',
+                refundOf: payment.id,
+                refundReason: COURIER_RETURN_REASON,
+                createdBy: ctx.userId,
+                refundedAt: new Date(),
+              },
+            });
+          }
+          await this.syncAmountPaid(orderId, tx);
+        }
+
+        if (!cancel) return;
+        // Same as an ordinary cancel: the promotions this order held are
+        // released, and the reason is kept on the order.
+        await tx.orderPromotion.deleteMany({ where: { orderId } });
+        const reason = delivery!.failReason
+          ? `${COURIER_RETURN_REASON} (${delivery!.failReason})`
+          : COURIER_RETURN_REASON;
+        await tx.order.update({
+          where: { id: orderId },
+          data: {
+            orderStatus: 'CANCELLED',
+            cancelledReason: reason,
+            cancelledBy: ctx.userId,
+            cancelledAt: new Date(),
+          },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    if (cancel) await this.tables.releaseIfNoActiveOrders(order.tableId);
+    const updated = await this.findOwnedOrder(orderId, ctx.branchId);
+    await this.orders.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
   async voidPayment(ctx: RequestContext, paymentId: string) {
     const payment = await this.findOwnedPayment(paymentId, ctx.branchId);
     if (payment.status !== 'CAPTURED') {
@@ -120,21 +242,34 @@ export class PaymentsService {
     });
 
     const { amountPaid } = await this.syncAmountPaid(payment.orderId);
-    const stillCovered = amountPaid.gte(order.total);
+    const isDelivery = order.orderType === 'DELIVERY';
+    const stillCovered = isDelivery
+      ? courierHasPaid(order, amountPaid)
+      : amountPaid.gte(order.total);
     if (order.orderStatus === 'CLOSED' && !stillCovered) {
       // Voiding the payment that settled the bill puts the order back in
       // service — it isn't un-cooked, just un-paid — and the guests are
-      // evidently still at their table.
+      // evidently still at their table. A delivery that closed because it
+      // was delivered goes back to delivered-and-unpaid instead: the courier
+      // is done with it, only the money is not.
+      const delivered =
+        isDelivery &&
+        (await this.prisma.delivery.findUnique({ where: { orderId: order.id } }))?.status ===
+          'DELIVERED';
       await this.prisma.order.update({
         where: { id: payment.orderId },
-        data: { orderStatus: 'READY', paidAt: null, closedAt: null },
+        data: {
+          orderStatus: delivered ? 'DELIVERED' : 'READY',
+          paidAt: null,
+          ...(delivered ? {} : { closedAt: null }),
+        },
       });
-      await this.tables.markOccupied(order.tableId);
+      if (!isDelivery) await this.tables.markOccupied(order.tableId);
     }
 
-    const reopened = await this.prisma.order.findUniqueOrThrow({
-      where: { id: payment.orderId },
-    });
+    const reopened = withCourierDue(
+      await this.prisma.order.findUniqueOrThrow({ where: { id: payment.orderId } }),
+    );
     await this.orders.notifyOrderChanged(reopened, 'ORDER_UPDATED', reopened);
 
     return this.prisma.orderPayment.findUniqueOrThrow({ where: { id: paymentId } });
@@ -230,8 +365,9 @@ export class PaymentsService {
       },
     });
     await this.tables.releaseIfNoActiveOrders(order.tableId);
-    await this.orders.notifyOrderChanged(closed, 'ORDER_UPDATED', closed);
-    return closed;
+    const decorated = withCourierDue(closed);
+    await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
+    return decorated;
   }
 
   // ---------------------------------------------------------------------
@@ -242,22 +378,34 @@ export class PaymentsService {
     orderId: string,
     db: Prisma.TransactionClient = this.prisma,
   ): Promise<{ amountPaid: Money; closedNow: boolean; tableId: string | null }> {
-    const [captured, refunded] = await Promise.all([
-      db.orderPayment.aggregate({
-        where: { orderId, status: 'CAPTURED' },
-        _sum: { amount: true },
-      }),
-      db.orderPayment.aggregate({
-        where: { orderId, status: 'REFUNDED' },
-        _sum: { amount: true },
-      }),
-    ]);
-    const amountPaid = round2(
-      money(captured._sum.amount ?? 0).sub(refunded._sum.amount ?? 0),
-    );
+    const amountPaid = await paidFromPayments(db, orderId);
 
     const order = await db.order.findUniqueOrThrow({ where: { id: orderId } });
     const data: Record<string, unknown> = { amountPaid };
+
+    if (order.orderType === 'DELIVERY') {
+      // A delivery is paid by the courier at pickup and is not finished until
+      // the courier has handed it over, so paying does not close it: the
+      // courier's app hides closed orders, and the one in their bag vanished.
+      // Paying marks it paid (paidAt) and leaves the status to the courier's
+      // side. Only an order the courier has already delivered closes here —
+      // the delivered-but-unpaid one the cashier is now settling.
+      const covered = courierHasPaid(order, amountPaid);
+      if (covered && order.paidAt === null) data.paidAt = new Date();
+      if (!covered && order.paidAt !== null && order.orderStatus !== 'CLOSED') {
+        data.paidAt = null;
+      }
+      const closeNow = covered && order.orderStatus === 'DELIVERED';
+      if (closeNow) {
+        data.orderStatus = 'CLOSED';
+        // The server stamps closedAt when the courier delivers; that is the
+        // moment the order was finished, so it is kept.
+        data.closedAt = order.closedAt ?? new Date();
+      }
+      await db.order.update({ where: { id: orderId }, data });
+      return { amountPaid, closedNow: closeNow, tableId: order.tableId };
+    }
+
     // Taking the last of the money finishes the order. There is no separate
     // "paid but still open" step: the cashier presses pay once, and the table
     // is free the moment the bill is settled.
@@ -282,7 +430,7 @@ export class PaymentsService {
     if (!order || order.branchId !== branchId) {
       throw new NotFoundException('Order not found');
     }
-    return order;
+    return withCourierDue(order);
   }
 
   private async findOwnedPayment(id: string, branchId: string) {
