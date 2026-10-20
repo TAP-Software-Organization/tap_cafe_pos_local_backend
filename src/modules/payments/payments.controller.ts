@@ -8,7 +8,15 @@ import type { RequestContext } from '../../common/types/request-context';
 import { PaymentsService } from './payments.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { CloseOrderDto } from './dto/close-order.dto';
+import { CourierReturnedDto } from './dto/courier-returned.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
+
+/// Who may give a courier their money back for food that came back.
+export const COURIER_RETURN_PERMISSIONS = [
+  'payments.capture',
+  'payments.void',
+  'payments.refund',
+] as const;
 
 @ApiTags('payments')
 @Controller()
@@ -26,7 +34,7 @@ export class PaymentsController {
 
   @Post('orders/:id/payments')
   @RequirePermission('payments.capture')
-  @ApiOperation({ summary: 'Capture a cash or card payment — order moves to PAID once fully covered' })
+  @ApiOperation({ summary: 'Capture a cash or card payment — order closes once fully covered; a DELIVERY only gets paidAt (it closes when the courier has delivered)' })
   capturePayment(
     @CurrentContext() ctx: RequestContext,
     @Param('id') orderId: string,
@@ -51,6 +59,32 @@ export class PaymentsController {
     @Body() dto: RefundPaymentDto,
   ) {
     return this.paymentsService.refundPayment(ctx, paymentId, dto);
+  }
+
+  @Post('orders/:id/courier-returned')
+  // A cashier may press it (Rasul, 17 Oct 2026): the courier stands at the
+  // till with the food, and the money going back is exactly what that
+  // courier paid on this one failed delivery — nothing a cashier could steer
+  // elsewhere. So the right to take a payment opens it, alongside the general
+  // void/refund rights; those stay with whoever has them and are not handed
+  // to a cashier by this route. Any one of the three is enough.
+  @RequirePermission(...COURIER_RETURN_PERMISSIONS)
+  @ApiOperation({
+    summary: 'Food of a failed delivery is back — refund the courier, then cancel or keep the order',
+    description:
+      'Only for a DELIVERY whose delivery is FAILED and whose order is not delivered, closed ' +
+      'or cancelled. Every captured payment is refunded in full (new REFUNDED rows in the ' +
+      'open shift, reason "Доставка не удалась — еда вернулась"). Then, with cancel=true ' +
+      '(default) the order is CANCELLED; with cancel=false it is left as it is for another ' +
+      'courier, who pays at pickup. A CARD delivery (courierDue 0) gets no ' +
+      'refunds. Returns the order with its payments.',
+  })
+  courierReturned(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') orderId: string,
+    @Body() dto: CourierReturnedDto,
+  ) {
+    return this.paymentsService.courierReturned(ctx, orderId, dto);
   }
 
   @Post('orders/:id/close')

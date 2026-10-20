@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { readdir } from 'fs/promises';
 import { join } from 'path';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { appVersion } from '../../common/app-version';
 import { migrationWatermark } from './migration-watermark';
 import { SYNC_CONFIG } from './sync.config';
 import type { SyncConfig } from './sync.config';
@@ -10,14 +11,13 @@ import type { ApplyResult, HealthReport, OutboxEntry, SyncStatus } from './sync.
 
 type Tx = Prisma.TransactionClient;
 
-/// What this build calls itself, for the health report.
-///
-/// npm sets this when the box is started the documented way. Read once, and
-/// null rather than a guess when it is absent — the field is optional, and a
-/// wrong version in a health view is worse than none.
-function appVersion(): string | null {
-  return process.env.npm_package_version ?? null;
-}
+/// Rewrites a peer's row on its way in, inside the apply transaction. Gets the
+/// row as the peer sent it and returns the row to write.
+export type ApplyGuard = (
+  tx: Prisma.TransactionClient,
+  payload: Record<string, unknown>,
+) => Promise<Record<string, unknown>>;
+
 
 /// What every box was called before boxes had names of their own.
 const LEGACY_NODE = 'local';
@@ -169,6 +169,24 @@ export class SyncEngineService {
   }
 
   private readonly appliedHandlers: ((entries: OutboxEntry[]) => void)[] = [];
+
+  /// Lets the owner of a table keep columns this box is the authority for
+  /// when a peer's whole row replaces the local one.
+  ///
+  /// Sync is last-write-wins on the whole row, and a peer's copy can be newer
+  /// than this box's write and still not contain it — the server touched the
+  /// row before the box's change reached it. The guard runs in the same
+  /// transaction as the write, so the row never lands without it, and it is
+  /// not a local write: nothing is captured and nothing goes back to the peer.
+  /// The engine stays domain-neutral; the module that owns the table says
+  /// which columns are its own.
+  guardApply(tableName: string, guard: ApplyGuard): void {
+    const list = this.applyGuards.get(tableName) ?? [];
+    list.push(guard);
+    this.applyGuards.set(tableName, list);
+  }
+
+  private readonly applyGuards = new Map<string, ApplyGuard[]>();
 
   async apply(entries: OutboxEntry[], peerNode = this.cfg.peerNode): Promise<ApplyResult> {
     let applied = 0;
@@ -838,10 +856,14 @@ export class SyncEngineService {
     if (e.op === 'DELETE') {
       await tx.$executeRawUnsafe(`SELECT sync_apply_delete($1, $2::jsonb)`, e.tableName, e.rowPk);
     } else {
+      let payload = e.payload ?? {};
+      for (const guard of this.applyGuards.get(e.tableName) ?? []) {
+        payload = await guard(tx, payload);
+      }
       await tx.$executeRawUnsafe(
         `SELECT sync_apply_upsert($1, $2::jsonb)`,
         e.tableName,
-        JSON.stringify(e.payload ?? {}),
+        JSON.stringify(payload),
       );
     }
   }

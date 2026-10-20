@@ -1,5 +1,14 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { keepBoxMoney } from './box-owned-money';
+import {
+  CLOSABLE_DELIVERY_STATUSES,
+  courierDelivered,
+  deliveryPaid,
+  paidFromPayments,
+  withCourierDue,
+} from './courier-due';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { OrdersService } from './orders.service';
@@ -17,9 +26,21 @@ import { detached } from '../../common/detached';
 /// So the till showed a delivery order only to whoever thought to refresh.
 /// This listens to the one place that does know — the applier — and turns an
 /// order landing into the same push a locally created one sends.
+/// How far back the reconcile looks for delivered orders left open.
+const RECONCILE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
 @Injectable()
-export class SyncedOrdersService implements OnModuleInit {
+export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(SyncedOrdersService.name);
+
+  /// How often paid, delivered orders that are still open are looked for.
+  /// Closing normally happens the moment the delivery row lands; this is the
+  /// net under it — a close that failed, a box restarted mid-batch.
+  private readonly reconcileEveryMs = Number(
+    process.env.DELIVERY_RECONCILE_INTERVAL_MS ?? 5 * 60 * 1000,
+  );
+
+  private reconcileTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly engine: SyncEngineService,
@@ -28,6 +49,9 @@ export class SyncedOrdersService implements OnModuleInit {
   ) {}
 
   onModuleInit(): void {
+    // The money on an order is the box's: a server row that has not seen
+    // the box's payment yet must not wipe it (see keepBoxMoney).
+    this.engine.guardApply('orders', keepBoxMoney);
     // Not `void`: the engine checks whether a handler handed back a promise
     // so it can catch what goes wrong in it, and `void` hands back undefined —
     // which left every failure in here unowned, and an unowned rejection ends
@@ -35,10 +59,64 @@ export class SyncedOrdersService implements OnModuleInit {
     this.engine.onApplied((entries) =>
       detached(this.log, 'announce applied orders', this.announce(entries)),
     );
+
+    // Once at boot — a till is restarted far more often than it runs for
+    // five minutes straight — and then on a timer.
+    detached(this.log, 'reconcile delivered orders', this.reconcileDelivered());
+    this.reconcileTimer = setInterval(
+      () => detached(this.log, 'reconcile delivered orders', this.reconcileDelivered()),
+      this.reconcileEveryMs,
+    );
+    this.reconcileTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    this.reconcileTimer = null;
+  }
+
+  /// Finds deliveries the courier has handed over whose order is still live,
+  /// and closes the ones that are paid. Returns how many it closed.
+  ///
+  /// The close that runs when the delivery row lands can fail — a cashier
+  /// taking money for the same order at the same instant, the box going down
+  /// mid-batch — and nothing would ever try again: that delivery row will not
+  /// arrive a second time. This is the second chance.
+  async reconcileDelivered(): Promise<number> {
+    const candidates = await this.prisma.order.findMany({
+      where: {
+        orderType: 'DELIVERY',
+        orderStatus: { in: [...CLOSABLE_DELIVERY_STATUSES] },
+        createdAt: { gte: new Date(Date.now() - RECONCILE_WINDOW_MS) },
+        OR: [
+          { delivery: { status: 'DELIVERED' } },
+          { orderStatus: 'DELIVERED', delivery: { is: null } },
+        ],
+      },
+      select: { id: true },
+      // Newest first, and only the last fortnight: a delivery is handed over
+      // within hours of being placed, so anything older that is still open is
+      // an unpaid one somebody has to settle by hand — and a pile of those
+      // must not crowd today's out of the batch. createdAt, not updatedAt:
+      // nothing in this box keeps updated_at current on every write.
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+    });
+    let closed = 0;
+    for (const { id } of candidates) {
+      try {
+        if (await this.closeIfDelivered(id)) closed++;
+      } catch (err: any) {
+        this.log.warn(`reconcile: could not close delivered order ${id}: ${err?.message ?? err}`);
+      }
+    }
+    if (closed > 0) this.log.log(`reconcile: closed ${closed} paid, delivered order(s)`);
+    return closed;
   }
 
   private async announce(entries: OutboxEntry[]): Promise<void> {
     await this.numberArrivals(entries);
+    await this.closeDelivered(entries);
     // Only orders, and only ones that turned up: an order changing status on
     // the remote is not news the till needs to be interrupted for, and its
     // items arrive as rows of their own that would each announce the same
@@ -116,6 +194,7 @@ export class SyncedOrdersService implements OnModuleInit {
         await this.orders.notifyOrderChanged(order, 'DELIVERY_UPDATED', {
           orderId,
           status: delivery?.status ?? null,
+          failReason: delivery?.failReason ?? null,
           courier: delivery?.courier
             ? {
                 id: delivery.courier.id,
@@ -133,6 +212,111 @@ export class SyncedOrdersService implements OnModuleInit {
     }
   }
 
+  /// A courier's "Delivered" happens on the server and arrives here as two
+  /// rows: the delivery going DELIVERED and the order going DELIVERED. When
+  /// the courier paid for the order at pickup, that is the end of it and the
+  /// box closes the order — the box keeps the money, so the box decides.
+  ///
+  /// Either row can arrive first, in one batch or two, so each of them asks
+  /// the same question of the database and the order closes once both are in.
+  private async closeDelivered(entries: OutboxEntry[]): Promise<void> {
+    const ids = new Set<string>();
+    for (const e of entries) {
+      if (e.op === 'DELETE') continue;
+      if (e.tableName === 'deliveries' && e.payload?.['status'] === 'DELIVERED') {
+        const orderId = e.payload['order_id'];
+        if (typeof orderId === 'string') ids.add(orderId);
+      }
+      if (e.tableName === 'orders' && e.payload?.['order_status'] === 'DELIVERED') {
+        const id = this.idOf(e);
+        if (id) ids.add(id);
+      }
+    }
+    for (const id of ids) {
+      try {
+        await this.closeIfDelivered(id);
+      } catch (err: any) {
+        // Already retried on a serialization failure. Whatever is left is
+        // picked up by reconcileDelivered; never stall replication over it.
+        this.log.warn(`could not close delivered order ${id}: ${err?.message ?? err}`);
+      }
+    }
+  }
+
+  /// Closes a delivered order the courier has paid for. Returns the closed
+  /// order, or null when there was nothing to do.
+  ///
+  /// Decided by the delivery row (courierDelivered), not the order row. The
+  /// order row can lose to the box: the courier taps Delivered while the box
+  /// is offline, the cashier takes the courier's money afterwards, and the
+  /// box's later write (still READY) beats the server's DELIVERED order row
+  /// on both sides. The delivery row is only ever written by the courier's
+  /// side, so it keeps saying DELIVERED, and the order closes from whatever
+  /// live status it is in.
+  ///
+  /// Why writing CLOSED here does not fight the server: once the delivery is
+  /// DELIVERED the courier's side has nothing more to write on the order, and
+  /// the server no longer puts DELIVERED over CLOSED. A late copy of the
+  /// server's DELIVERED row that does reach the box is kept CLOSED by
+  /// keepBoxMoney (an order closed with money on it stays closed). The update
+  /// is conditional on the order still being live, so a cashier's write in
+  /// between wins over this one. The amount is recomputed from the payment
+  /// rows, which only the box writes.
+  async closeIfDelivered(orderId: string) {
+    // Serializable, so two writers on one order — this and a cashier taking
+    // the money — cannot both act; the loser gets P2034. Usually the cashier
+    // won and closed it already, and the retry finds nothing to do.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.tryClose(orderId);
+      } catch (err) {
+        if (!isSerializationFailure(err) || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 50 * attempt));
+      }
+    }
+  }
+
+  private async tryClose(orderId: string) {
+    const closed = await this.prisma.$transaction(
+      async (tx) => {
+        const order = await tx.order.findUnique({
+          where: { id: orderId },
+          include: { delivery: { select: { status: true } } },
+        });
+        if (!order || order.orderType !== 'DELIVERY') return null;
+        if (!(CLOSABLE_DELIVERY_STATUSES as readonly string[]).includes(order.orderStatus)) {
+          return null;
+        }
+        if (!courierDelivered(order, order.delivery)) return null;
+
+        const amountPaid = await paidFromPayments(tx, orderId);
+        // Delivered with no money from the courier: left as it is, and the
+        // till shows a delivered order still waiting to be paid.
+        if (!deliveryPaid(order, amountPaid)) return null;
+
+        const now = new Date();
+        const { count } = await tx.order.updateMany({
+          where: { id: orderId, orderStatus: { in: [...CLOSABLE_DELIVERY_STATUSES] } },
+          data: {
+            orderStatus: 'CLOSED',
+            amountPaid,
+            paidAt: order.paidAt ?? now,
+            closedAt: order.closedAt ?? now,
+          },
+        });
+        if (count === 0) return null;
+        return tx.order.findUniqueOrThrow({ where: { id: orderId } });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    if (!closed) return null;
+
+    const decorated = withCourierDue(closed);
+    await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
+    this.log.log(`Delivered order #${closed.orderNumber} was paid by the courier — closed`);
+    return decorated;
+  }
+
   /// The primary key travels as canonical json — `{"id": "…"}`.
   private idOf(entry: OutboxEntry): string | null {
     try {
@@ -143,4 +327,13 @@ export class SyncedOrdersService implements OnModuleInit {
       return null;
     }
   }
+}
+
+/// Postgres refused a Serializable transaction because a concurrent one
+/// touched the same rows: P2034 from Prisma, 40001 underneath.
+export function isSerializationFailure(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    return err.code === 'P2034' || (err.meta as any)?.code === '40001';
+  }
+  return /40001|could not serialize/i.test(String((err as any)?.message ?? ''));
 }
