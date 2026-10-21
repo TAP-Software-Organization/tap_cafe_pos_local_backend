@@ -17,6 +17,9 @@ export interface MovementDraft {
   storagePlaceId: string;
   /** Signed, in the product's base unit. */
   qtyDelta: Prisma.Decimal;
+  /** What that quantity was worth. Average cost is a sum of these over a sum
+   * of the quantities, so a row that carries none makes its product free. */
+  valueDelta?: Prisma.Decimal;
   reason: Prisma.StockMoveReason;
   sourceKind: Prisma.StockSourceKind;
   sourceId: string;
@@ -278,6 +281,10 @@ export class StockLedgerService {
       productId: input.productId,
       storagePlaceId: input.storagePlaceId,
       qtyDelta: input.outputQty,
+      // What the batch cost rides in with it, or the broth arrives free and
+      // every dish made of it reads as costing nothing. Average cost is
+      // value-in over quantity-in, so the value has to be on the row.
+      valueDelta: inputCost.toDecimalPlaces(2),
       reason: 'PRODUCTION_IN',
       sourceKind: 'PRODUCTION',
       sourceId: act.id,
