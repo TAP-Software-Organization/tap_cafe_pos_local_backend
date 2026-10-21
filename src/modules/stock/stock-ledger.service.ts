@@ -21,6 +21,10 @@ export interface MovementDraft {
    * of the quantities, so a row that carries none makes its product free. */
   valueDelta?: Prisma.Decimal;
   reason: $Enums.StockMoveReason;
+  /** Only on a write-off: why it went. */
+  wasteReason?: $Enums.StockWasteReason | null;
+  /** The sentence a person added, when the reason alone does not say it. */
+  note?: string | null;
   sourceKind: $Enums.StockSourceKind;
   sourceId: string;
   /** Which revision of that source this is. */

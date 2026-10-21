@@ -1986,6 +1986,14 @@ model StockRecipeLine {
 }
 
 /// What a recipe line hangs off.
+/// Why stock was written off.
+enum StockWasteReason {
+  SPOILED
+  EXPIRED
+  BROKEN
+  OTHER
+}
+
 enum StockRecipeOwner {
   DISH
   DISH_SIZE
@@ -2107,27 +2115,33 @@ model ProductionAct {
 /// quantity: a till that is offline cannot verify stock and must not refuse a
 /// guest over it, so a negative balance is a report, not a constraint.
 model StockMovement {
-  id             String          @id @db.Uuid
-  branchId       String          @map("branch_id") @db.Uuid
-  storagePlaceId String          @map("storage_place_id") @db.Uuid
-  productId      String          @map("product_id") @db.Uuid
+  id             String            @id @db.Uuid
+  branchId       String            @map("branch_id") @db.Uuid
+  storagePlaceId String            @map("storage_place_id") @db.Uuid
+  productId      String            @map("product_id") @db.Uuid
   /// Signed, in the product's base unit. Negative takes stock away.
-  qtyDelta       Decimal         @map("qty_delta") @db.Decimal(18, 6)
+  qtyDelta       Decimal           @map("qty_delta") @db.Decimal(18, 6)
   /// What this quantity was worth, so average cost is a function of the
   /// ledger (Σvalue ÷ Σqty) and not a number someone keeps up to date.
-  valueDelta     Decimal         @default(0) @map("value_delta") @db.Decimal(18, 2)
+  valueDelta     Decimal           @default(0) @map("value_delta") @db.Decimal(18, 2)
   reason         StockMoveReason
+  /// Why it was written off. Only on a WASTE row: a write-off with no reason
+  /// is a number that explains nothing, and the cafe cannot tell theft from
+  /// a power cut.
+  wasteReason    StockWasteReason? @map("waste_reason")
+  /// The sentence a person added, when the reason alone does not say it.
+  note           String?           @db.VarChar(400)
   /// What it came from. No foreign key on purpose: a movement may reach the
   /// server before the order or invoice that caused it (R3).
-  sourceKind     StockSourceKind @map("source_kind")
-  sourceId       String          @map("source_id") @db.Uuid
+  sourceKind     StockSourceKind   @map("source_kind")
+  sourceId       String            @map("source_id") @db.Uuid
   /// Which revision of that source this is. A line sold as 1, changed to 2,
   /// then cancelled is three movements of the same source, not one.
-  sourceSeq      Int             @default(0) @map("source_seq")
+  sourceSeq      Int               @default(0) @map("source_seq")
   /// When it happened, which is not when the row was written.
-  occurredAt     DateTime        @map("occurred_at") @db.Timestamptz(6)
-  createdBy      String?         @map("created_by") @db.Uuid
-  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  occurredAt     DateTime          @map("occurred_at") @db.Timestamptz(6)
+  createdBy      String?           @map("created_by") @db.Uuid
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
 
   branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
   storagePlace  StoragePlace @relation(fields: [storagePlaceId], references: [id], onDelete: Restrict)

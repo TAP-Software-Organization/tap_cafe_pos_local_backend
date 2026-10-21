@@ -8,6 +8,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
+import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
 import { StockService } from './stock.service';
 
 /// The till's window on the stock ledger.
@@ -28,6 +29,27 @@ export class StockController {
   @ApiOperation({ summary: 'Semi-finished goods the kitchen can make, with their recipe and stock' })
   producibles(@CurrentContext() ctx: RequestContext) {
     return this.stock.producibles(ctx.branchId);
+  }
+
+  @Get('balances')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'What the branch holds, what it is worth, and what is running low' })
+  balances(@CurrentContext() ctx: RequestContext) {
+    return this.stock.balances(ctx.branchId);
+  }
+
+  @Post('write-off')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Something is gone and nobody sold it' })
+  writeOff(@CurrentContext() ctx: RequestContext, @Body() dto: WriteOffDto) {
+    return this.stock.writeOff(ctx, dto);
+  }
+
+  @Post('transfer')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Stock moves from one place in the branch to another' })
+  transfer(@CurrentContext() ctx: RequestContext, @Body() dto: TransferDto) {
+    return this.stock.transfer(ctx, dto);
   }
 
   @Get('receiving-options')
