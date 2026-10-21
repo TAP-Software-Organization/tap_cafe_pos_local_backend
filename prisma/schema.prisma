@@ -328,6 +328,15 @@ model Branch {
   branchHours             BranchHours[]
   orderReviews            OrderReview[]
   customerFavorites       CustomerFavorite[]
+  storagePlaces           StoragePlace[]
+  stockProducts           StockProduct[]
+  stockProductUnits       StockProductUnit[]
+  stockRecipeLines        StockRecipeLine[]
+  suppliers               Supplier[]
+  supplyInvoices          SupplyInvoice[]
+  supplyInvoiceLines      SupplyInvoiceLine[]
+  productionActs          ProductionAct[]
+  stockMovements          StockMovement[]
 
   @@map("branches")
 }
@@ -369,6 +378,11 @@ model User {
   courier                       Courier?
   auditLogs                     AuditLog[]
   notifications                 Notification[]
+
+  storagePlacesResponsible StoragePlace[]  @relation("StoragePlaceResponsible")
+  supplyInvoicesCreated    SupplyInvoice[] @relation("SupplyInvoiceAuthor")
+  productionActsCreated    ProductionAct[] @relation("ProductionAuthor")
+  stockMovementsCreated    StockMovement[] @relation("StockMovementAuthor")
 
   @@map("users")
 }
@@ -1798,4 +1812,329 @@ model CustomerFavorite {
   @@unique([appCustomerId, dishId])
   @@index([appCustomerId])
   @@map("customer_favorites")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Склад (1.1). Остаток нигде не хранится числом: он есть сумма строк
+// StockMovement. Правило и его обоснование — docs/SYNC-CONTRACT.md, R10.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The unit a product is held and counted in. Everything in the ledger is in
+/// this unit; purchase units (a case, a sack) convert into it through
+/// StockProductUnit. Weight and volume do not convert into each other — that
+/// is a property of the product, not of the unit.
+enum StockUnit {
+  G
+  ML
+  PCS
+}
+
+/// Why a movement exists. Add-only: a new value may not be written until
+/// every box of the branch reports the migration that has it (R2).
+enum StockMoveReason {
+  /// Came in on a supplier's invoice.
+  PURCHASE
+  /// Left because a dish was sold.
+  SALE
+  /// Came back because a line was taken off the bill or the order cancelled.
+  SALE_RETURN
+  /// Ingredients consumed by a production act.
+  PRODUCTION_OUT
+  /// The semi-finished good that production act produced.
+  PRODUCTION_IN
+  /// Written off: spoiled, expired, broken.
+  WASTE
+  /// Left one storage place, within the branch.
+  TRANSFER_OUT
+  /// Arrived at another storage place, within the branch.
+  TRANSFER_IN
+  /// The difference a stocktake found, posted once when it is committed.
+  COUNT_ADJ
+}
+
+/// What kind of document a movement was derived from. Together with sourceId
+/// and sourceSeq it makes the movement's identity, so the same event can be
+/// replayed without doubling the stock.
+enum StockSourceKind {
+  ORDER_ITEM
+  PURCHASE_LINE
+  PRODUCTION
+  WASTE
+  TRANSFER
+  COUNT_LINE
+}
+
+/// Where stock physically sits: the kitchen, the bar, the store room.
+///
+/// A branch always has at least one, created with the branch itself, so "the
+/// branch as a warehouse" needs no second kind of thing. A warehouse that
+/// serves several branches belongs to the branch whose box keeps its books:
+/// a storage place with no box has nobody to write its movements offline.
+model StoragePlace {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId          String   @map("branch_id") @db.Uuid
+  nameEn            String   @map("name_en") @db.VarChar(80)
+  nameRu            String?  @map("name_ru") @db.VarChar(80)
+  nameTm            String?  @map("name_tm") @db.VarChar(80)
+  /// The one the branch was created with; receiving defaults here.
+  isDefault         Boolean  @default(false) @map("is_default")
+  /// Who signs its stocktakes and answers for its shortfalls. Not a
+  /// permission: roles are platform / company / branch, and a storage-place
+  /// level would be a change to the whole product's access model.
+  responsibleUserId String?  @map("responsible_user_id") @db.Uuid
+  isActive          Boolean  @default(true) @map("is_active")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  responsibleUser User?           @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
+  movements       StockMovement[]
+  supplyInvoices  SupplyInvoice[]
+  productionActs  ProductionAct[]
+
+  @@map("storage_places")
+}
+
+/// One catalogue for everything the kitchen holds: raw ingredients and the
+/// semi-finished goods made from them.
+///
+/// The difference between the two is a recipe, not a table. Flour has none and
+/// arrives on an invoice; stock comes from a supplier. Broth has one and
+/// arrives from a production act. A dish stays in `dishes` — it carries a
+/// price, a photo and a place on the menu, which stock knows nothing about —
+/// and its recipe points here.
+model StockProduct {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String    @map("branch_id") @db.Uuid
+  /// The network this product belongs to. The catalogue is per branch in 1.1
+  /// (a box is served only its own branch's rows, so a network-wide row would
+  /// never reach it), but reports across a network must group by an id rather
+  /// than by a matching name.
+  tenantId     String    @map("tenant_id") @db.Uuid
+  nameEn       String    @map("name_en") @db.VarChar(120)
+  nameRu       String?   @map("name_ru") @db.VarChar(120)
+  nameTm       String?   @map("name_tm") @db.VarChar(120)
+  baseUnit     StockUnit @map("base_unit")
+  /// Below this the branch is warned. Null: no warning.
+  minQty       Decimal?  @map("min_qty") @db.Decimal(18, 6)
+  /// What a single run of this product's recipe is expected to yield — «3 kg
+  /// of bones make 10 kg of broth». Filled in on the production screen and
+  /// corrected there when the cook weighs the pot. Null for anything with no
+  /// recipe.
+  plannedYield Decimal?  @map("planned_yield") @db.Decimal(18, 6)
+  isActive     Boolean   @default(true) @map("is_active")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch         Branch              @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  units          StockProductUnit[]
+  movements      StockMovement[]
+  recipeLines    StockRecipeLine[]   @relation("RecipeComponent")
+  invoiceLines   SupplyInvoiceLine[]
+  productionActs ProductionAct[]
+
+  @@map("stock_products")
+}
+
+/// A unit this product is bought in, and what it is worth in the base unit:
+/// a case is 12.5 kg is 12500 g.
+///
+/// The factor is copied onto every document line that uses it. A supplier who
+/// changes the pack size must not silently reprice last month's invoice.
+model StockProductUnit {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId          String   @map("branch_id") @db.Uuid
+  productId         String   @map("product_id") @db.Uuid
+  code              String   @db.VarChar(40)
+  factorToBase      Decimal  @map("factor_to_base") @db.Decimal(18, 6)
+  isPurchaseDefault Boolean  @default(false) @map("is_purchase_default")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch  Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  product StockProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@map("stock_product_units")
+}
+
+/// One line of a recipe: how much of a product the owner uses.
+///
+/// The owner is a dish, one of its sizes, an extra, a combo option, or another
+/// product (which is what makes that product a semi-finished good). It is a
+/// plain pair of columns rather than five nullable foreign keys, and without a
+/// FK: a recipe line may reach the server before the thing it belongs to (R3).
+///
+/// `dish_ingredients` is not this table and is not touched: it holds the menu's
+/// text list of what is in a dish, which is written for a guest, not for stock.
+model StockRecipeLine {
+  id        String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String           @map("branch_id") @db.Uuid
+  ownerKind StockRecipeOwner @map("owner_kind")
+  ownerId   String           @map("owner_id") @db.Uuid
+  productId String           @map("product_id") @db.Uuid
+  /// What goes on the board, in the product's base unit.
+  grossQty  Decimal          @map("gross_qty") @db.Decimal(18, 6)
+  /// What ends up in the dish after trimming and peeling. Defaults to gross.
+  netQty    Decimal          @map("net_qty") @db.Decimal(18, 6)
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch  Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  product StockProduct @relation("RecipeComponent", fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([ownerKind, ownerId], map: "stock_recipe_lines_owner_idx")
+  @@map("stock_recipe_lines")
+}
+
+/// What a recipe line hangs off.
+enum StockRecipeOwner {
+  DISH
+  DISH_SIZE
+  EXTRA
+  COMBO_OPTION
+  PRODUCT
+}
+
+model Supplier {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  name      String   @db.VarChar(160)
+  phone     String?  @db.VarChar(40)
+  note      String?  @db.VarChar(400)
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch   Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  invoices SupplyInvoice[]
+
+  @@map("suppliers")
+}
+
+/// Goods arriving from a supplier, into one storage place.
+model SupplyInvoice {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String   @map("branch_id") @db.Uuid
+  supplierId     String?  @map("supplier_id") @db.Uuid
+  storagePlaceId String   @map("storage_place_id") @db.Uuid
+  number         String?  @db.VarChar(60)
+  /// When the goods arrived, which is not when the row was typed.
+  receivedAt     DateTime @map("received_at") @db.Timestamptz(6)
+  total          Decimal  @default(0) @db.Decimal(18, 2)
+  note           String?  @db.VarChar(400)
+  createdBy      String?  @map("created_by") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch        Branch              @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  supplier      Supplier?           @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  storagePlace  StoragePlace        @relation(fields: [storagePlaceId], references: [id], onDelete: Restrict)
+  createdByUser User?               @relation("SupplyInvoiceAuthor", fields: [createdBy], references: [id], onDelete: SetNull)
+  lines         SupplyInvoiceLine[]
+
+  @@map("supply_invoices")
+}
+
+model SupplyInvoiceLine {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String   @map("branch_id") @db.Uuid
+  invoiceId   String   @map("invoice_id") @db.Uuid
+  productId   String   @map("product_id") @db.Uuid
+  /// As it was typed: 2 cases.
+  enteredQty  Decimal  @map("entered_qty") @db.Decimal(18, 6)
+  enteredUnit String?  @map("entered_unit") @db.VarChar(40)
+  /// The factor at the moment of typing, kept so the line stays reproducible
+  /// after the catalogue's unit is edited.
+  factorUsed  Decimal  @map("factor_used") @db.Decimal(18, 6)
+  /// What that came to in the product's base unit: 25000 g.
+  baseQty     Decimal  @map("base_qty") @db.Decimal(18, 6)
+  /// Price of one entered unit.
+  unitPrice   Decimal  @map("unit_price") @db.Decimal(18, 4)
+  lineTotal   Decimal  @map("line_total") @db.Decimal(18, 2)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch  Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  invoice SupplyInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  product StockProduct  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@map("supply_invoice_lines")
+}
+
+/// The cook recorded what they made: ingredients out, a semi-finished good in.
+///
+/// This exists because the two happen at different times from the sale. Broth
+/// boiled in the morning and sold as soup all day leaves the stock of bones
+/// right only if the bones go when the pot does.
+model ProductionAct {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String   @map("branch_id") @db.Uuid
+  productId      String   @map("product_id") @db.Uuid
+  storagePlaceId String   @map("storage_place_id") @db.Uuid
+  /// How many runs of the recipe were made.
+  batches        Decimal  @default(1) @db.Decimal(18, 6)
+  /// What actually came out, in the product's base unit. Starts at the
+  /// recipe's planned yield times the batches and is corrected by the cook.
+  outputQty      Decimal  @map("output_qty") @db.Decimal(18, 6)
+  /// What the ingredients cost, so a kilo of the result has a price:
+  /// cost ÷ outputQty.
+  inputCost      Decimal  @default(0) @map("input_cost") @db.Decimal(18, 2)
+  producedAt     DateTime @map("produced_at") @db.Timestamptz(6)
+  createdBy      String?  @map("created_by") @db.Uuid
+  note           String?  @db.VarChar(400)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  product       StockProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+  storagePlace  StoragePlace @relation(fields: [storagePlaceId], references: [id], onDelete: Restrict)
+  createdByUser User?        @relation("ProductionAuthor", fields: [createdBy], references: [id], onDelete: SetNull)
+
+  @@map("production_acts")
+}
+
+/// One line of the stock ledger. Written once, never updated, never deleted.
+///
+/// Stock on hand is the sum of these rows and is stored nowhere: a quantity
+/// column would be a last-write-wins register, and a register loses
+/// increments — a till writing «6.7 left» and a store keeper writing «17 left»
+/// overwrite each other and one of the two operations disappears whole
+/// (docs/SYNC-CONTRACT.md, R10).
+///
+/// The id is derived from the event that caused the row — see sourceKind /
+/// sourceId / sourceSeq — so a redelivered batch or a recomputed deduction
+/// lands on the same row instead of doubling the stock. It is never generated
+/// by the database.
+///
+/// A mistake is corrected by a second, opposite row. There is no CHECK on the
+/// quantity: a till that is offline cannot verify stock and must not refuse a
+/// guest over it, so a negative balance is a report, not a constraint.
+model StockMovement {
+  id             String          @id @db.Uuid
+  branchId       String          @map("branch_id") @db.Uuid
+  storagePlaceId String          @map("storage_place_id") @db.Uuid
+  productId      String          @map("product_id") @db.Uuid
+  /// Signed, in the product's base unit. Negative takes stock away.
+  qtyDelta       Decimal         @map("qty_delta") @db.Decimal(18, 6)
+  /// What this quantity was worth, so average cost is a function of the
+  /// ledger (Σvalue ÷ Σqty) and not a number someone keeps up to date.
+  valueDelta     Decimal         @default(0) @map("value_delta") @db.Decimal(18, 2)
+  reason         StockMoveReason
+  /// What it came from. No foreign key on purpose: a movement may reach the
+  /// server before the order or invoice that caused it (R3).
+  sourceKind     StockSourceKind @map("source_kind")
+  sourceId       String          @map("source_id") @db.Uuid
+  /// Which revision of that source this is. A line sold as 1, changed to 2,
+  /// then cancelled is three movements of the same source, not one.
+  sourceSeq      Int             @default(0) @map("source_seq")
+  /// When it happened, which is not when the row was written.
+  occurredAt     DateTime        @map("occurred_at") @db.Timestamptz(6)
+  createdBy      String?         @map("created_by") @db.Uuid
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch        Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  storagePlace  StoragePlace @relation(fields: [storagePlaceId], references: [id], onDelete: Restrict)
+  product       StockProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+  createdByUser User?        @relation("StockMovementAuthor", fields: [createdBy], references: [id], onDelete: SetNull)
+
+  @@unique([sourceKind, sourceId, sourceSeq, productId], map: "stock_movements_source_key")
+  @@index([branchId, productId, storagePlaceId], map: "stock_movements_balance_idx")
+  @@map("stock_movements")
 }
