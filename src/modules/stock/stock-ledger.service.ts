@@ -208,6 +208,106 @@ export class StockLedgerService {
     return this.record(tx, branchId, drafts);
   }
 
+  /**
+   * The cook made a batch: the ingredients leave, the semi-finished good
+   * arrives, in one transaction (card #130).
+   *
+   * `outputQty` is what actually came out. The screen offers the recipe's
+   * planned yield times the batches and the cook corrects it after weighing
+   * the pot; the cost of a kilo of the result is the ingredients' cost over
+   * that number, so a short yield shows up as a dearer kilo rather than as
+   * stock that never existed.
+   *
+   * Idempotent like everything else here: the movements' ids come from the
+   * act, so repeating it writes the same rows.
+   */
+  async produce(
+    tx: Tx,
+    input: {
+      branchId: string;
+      productId: string;
+      storagePlaceId: string;
+      batches: number;
+      outputQty: Prisma.Decimal;
+      producedAt?: Date;
+      createdBy?: string | null;
+      note?: string | null;
+    },
+  ): Promise<{ actId: string; movements: number; inputCost: Prisma.Decimal }> {
+    const at = input.producedAt ?? new Date();
+    const used = await this.consumed(tx, input.branchId, [
+      { kind: 'PRODUCT', id: input.productId, times: input.batches },
+    ]);
+
+    // What the batch cost: each ingredient at its average, which is itself a
+    // function of the ledger (Σvalue ÷ Σqty), never a number kept up to date.
+    let inputCost = new Prisma.Decimal(0);
+    for (const [productId, qty] of used) {
+      inputCost = inputCost.add(qty.mul(await this.averageCost(tx, productId)));
+    }
+
+    const act = await tx.productionAct.create({
+      data: {
+        branchId: input.branchId,
+        productId: input.productId,
+        storagePlaceId: input.storagePlaceId,
+        batches: input.batches,
+        outputQty: input.outputQty,
+        inputCost: inputCost.toDecimalPlaces(2),
+        producedAt: at,
+        createdBy: input.createdBy ?? null,
+        note: input.note ?? null,
+      },
+    });
+
+    const drafts: MovementDraft[] = [];
+    for (const [productId, qty] of used) {
+      drafts.push({
+        productId,
+        storagePlaceId: input.storagePlaceId,
+        qtyDelta: qty.negated(),
+        reason: 'PRODUCTION_OUT',
+        sourceKind: 'PRODUCTION',
+        sourceId: act.id,
+        sourceSeq: SALE_SEQ,
+        occurredAt: at,
+        createdBy: input.createdBy ?? null,
+      });
+    }
+    drafts.push({
+      productId: input.productId,
+      storagePlaceId: input.storagePlaceId,
+      qtyDelta: input.outputQty,
+      reason: 'PRODUCTION_IN',
+      sourceKind: 'PRODUCTION',
+      sourceId: act.id,
+      sourceSeq: SALE_SEQ,
+      occurredAt: at,
+      createdBy: input.createdBy ?? null,
+    });
+
+    const movements = await this.record(tx, input.branchId, drafts);
+    return { actId: act.id, movements, inputCost: inputCost.toDecimalPlaces(2) };
+  }
+
+  /**
+   * What a unit of this product has cost on average: the value that came in
+   * over the quantity that came in.
+   *
+   * Read from the ledger every time rather than cached on the product. A
+   * cached average is a number two sides can disagree about; this one is a
+   * question with one answer.
+   */
+  async averageCost(tx: Tx, productId: string): Promise<Prisma.Decimal> {
+    const agg = await tx.stockMovement.aggregate({
+      where: { productId, qtyDelta: { gt: 0 } },
+      _sum: { qtyDelta: true, valueDelta: true },
+    });
+    const qty = agg._sum.qtyDelta ?? new Prisma.Decimal(0);
+    if (qty.isZero()) return new Prisma.Decimal(0);
+    return (agg._sum.valueDelta ?? new Prisma.Decimal(0)).div(qty);
+  }
+
   /** The stock of a product in a place: the sum of its movements, nothing else. */
   async balance(productId: string, storagePlaceId?: string): Promise<Prisma.Decimal> {
     const agg = await this.prisma.stockMovement.aggregate({

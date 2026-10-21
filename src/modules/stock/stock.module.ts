@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
 
+import { StockController } from './stock.controller';
 import { StockLedgerService } from './stock-ledger.service';
+import { StockService } from './stock.service';
 
 /// The stock ledger: what a cafe holds, and every move it made.
 ///
@@ -8,7 +10,8 @@ import { StockLedgerService } from './stock-ledger.service';
 /// move — payments closing a bill, orders cancelling one — write through it
 /// inside their own transaction.
 @Module({
-  providers: [StockLedgerService],
+  controllers: [StockController],
+  providers: [StockLedgerService, StockService],
   exports: [StockLedgerService],
 })
 export class StockModule {}
