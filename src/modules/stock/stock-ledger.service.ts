@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { $Enums, Prisma } from '@prisma/client';
 import { v5 as uuidv5 } from 'uuid';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -20,8 +20,8 @@ export interface MovementDraft {
   /** What that quantity was worth. Average cost is a sum of these over a sum
    * of the quantities, so a row that carries none makes its product free. */
   valueDelta?: Prisma.Decimal;
-  reason: Prisma.StockMoveReason;
-  sourceKind: Prisma.StockSourceKind;
+  reason: $Enums.StockMoveReason;
+  sourceKind: $Enums.StockSourceKind;
   sourceId: string;
   /** Which revision of that source this is. */
   sourceSeq: number;
@@ -124,7 +124,7 @@ export class StockLedgerService {
     const drafts: MovementDraft[] = [];
     for (const item of order.items) {
       // Everything one line of the order consumes, as (owner, multiplier).
-      const owners: { kind: Prisma.StockRecipeOwner; id: string; times: number }[] = [];
+      const owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[] = [];
       if (item.dishId) owners.push({ kind: 'DISH', id: item.dishId, times: item.quantity });
       for (const e of item.extras) {
         if (e.extraId) owners.push({ kind: 'EXTRA', id: e.extraId, times: item.quantity });
@@ -334,7 +334,7 @@ export class StockLedgerService {
   private async consumed(
     tx: Tx,
     branchId: string,
-    owners: { kind: Prisma.StockRecipeOwner; id: string; times: number }[],
+    owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[],
   ): Promise<Map<string, Prisma.Decimal>> {
     const used = new Map<string, Prisma.Decimal>();
     if (!owners.length) return used;

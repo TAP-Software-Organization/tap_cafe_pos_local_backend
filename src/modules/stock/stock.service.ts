@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { $Enums, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -40,7 +40,7 @@ export class StockService {
       nameEn: string;
       nameRu: string | null;
       nameTm: string | null;
-      baseUnit: Prisma.StockUnit;
+      baseUnit: $Enums.StockUnit;
       plannedYield: Prisma.Decimal | null;
       onHand: Prisma.Decimal;
       recipe: {
@@ -48,7 +48,7 @@ export class StockService {
         name: string;
         nameRu: string | null;
         nameTm: string | null;
-        unit: Prisma.StockUnit | null;
+        unit: $Enums.StockUnit | null;
         grossQty: Prisma.Decimal;
       }[];
     }[] = [];
