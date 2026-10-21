@@ -6,6 +6,7 @@ import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { OrdersService } from '../orders/orders.service';
 import { TablesService } from '../tables/tables.service';
+import { StockLedgerService } from '../stock/stock-ledger.service';
 import { CapturePaymentDto } from './dto/capture-payment.dto';
 import { CloseOrderDto } from './dto/close-order.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
@@ -18,6 +19,7 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly tables: TablesService,
     private readonly orders: OrdersService,
+    private readonly stock: StockLedgerService,
   ) {}
 
   async listPayments(ctx: RequestContext, orderId: string) {
@@ -229,6 +231,10 @@ export class PaymentsService {
           : {}),
       },
     });
+    // A bill closed short is still a bill: the kitchen cooked it and the food
+    // is gone. What the guest did not pay is a write-off of money, not of
+    // stock (card #112).
+    await this.stock.deductForOrder(this.prisma, orderId);
     await this.tables.releaseIfNoActiveOrders(order.tableId);
     await this.orders.notifyOrderChanged(closed, 'ORDER_UPDATED', closed);
     return closed;
@@ -269,6 +275,11 @@ export class PaymentsService {
       data.closedAt = new Date();
     }
     await db.order.update({ where: { id: orderId }, data });
+    // Closing the bill is what takes the food off the shelves (card #112).
+    // Inside this transaction, so a till that loses power between the two
+    // cannot leave a paid order whose stock never moved; and idempotent, so a
+    // retried close writes the same rows and changes nothing.
+    if (nowClosed) await this.stock.deductForOrder(db, orderId);
 
     // Freeing the table is left to the caller, on purpose: this usually runs
     // inside a transaction, and releaseIfNoActiveOrders counts live orders

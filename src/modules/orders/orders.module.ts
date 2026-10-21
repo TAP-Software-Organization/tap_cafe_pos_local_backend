@@ -6,9 +6,10 @@ import { OrdersController } from './orders.controller';
 import { OrdersService } from './orders.service';
 import { SyncedOrdersService } from './synced-orders.service';
 import { SyncModule } from '../sync/sync.module';
+import { StockModule } from '../stock/stock.module';
 
 @Module({
-  imports: [KitchenModule, RealtimeModule, TablesModule, SyncModule],
+  imports: [KitchenModule, RealtimeModule, TablesModule, SyncModule, StockModule],
   controllers: [OrdersController],
   providers: [OrdersService, SyncedOrdersService],
   exports: [OrdersService],

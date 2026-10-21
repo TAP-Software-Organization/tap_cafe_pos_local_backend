@@ -19,6 +19,7 @@ import { ReportsModule } from './modules/reports/reports.module';
 import { ReservationsModule } from './modules/reservations/reservations.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { PaymentsModule } from './modules/payments/payments.module';
+import { StockModule } from './modules/stock/stock.module';
 import { PublicModule } from './modules/public/public.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
 import { SyncModule } from './modules/sync/sync.module';
@@ -42,6 +43,7 @@ import { SyncModule } from './modules/sync/sync.module';
     ReportsModule,
     KitchenModule,
     PaymentsModule,
+    StockModule,
     PublicModule,
     PromotionsModule,
     SyncModule,
