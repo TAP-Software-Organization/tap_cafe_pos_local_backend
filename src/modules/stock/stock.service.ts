@@ -340,12 +340,19 @@ export class StockService {
     const id = randomUUID();
     const qty = new Prisma.Decimal(dto.quantity);
     const at = new Date();
-    await this.prisma.$transaction((tx) =>
-      this.ledger.record(tx, ctx.branchId, [
+    await this.prisma.$transaction(async (tx) => {
+      // Carrying a sack across the yard neither spends money nor earns it, so
+      // both halves move the same value as well as the same quantity. Leave
+      // the value off and the arrival reads as a free one: average cost is
+      // value-in over quantity-in, and a zero-cost arrival drags it down —
+      // the stock would quietly get cheaper every time somebody moved it.
+      const value = qty.mul(await this.ledger.averageCost(tx, dto.productId)).toDecimalPlaces(2);
+      await this.ledger.record(tx, ctx.branchId, [
         {
           productId: dto.productId,
           storagePlaceId: from,
           qtyDelta: qty.negated(),
+          valueDelta: value.negated(),
           reason: 'TRANSFER_OUT',
           note: dto.note?.trim() || null,
           sourceKind: 'TRANSFER',
@@ -358,6 +365,7 @@ export class StockService {
           productId: dto.productId,
           storagePlaceId: to,
           qtyDelta: qty,
+          valueDelta: value,
           reason: 'TRANSFER_IN',
           note: dto.note?.trim() || null,
           sourceKind: 'TRANSFER',
@@ -368,8 +376,8 @@ export class StockService {
           occurredAt: at,
           createdBy: ctx.userId,
         },
-      ]),
-    );
+      ]);
+    });
     return { id };
   }
 

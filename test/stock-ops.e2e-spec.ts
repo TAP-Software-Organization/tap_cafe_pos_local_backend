@@ -197,5 +197,41 @@ describe('what the branch holds, loses and moves', () => {
       const res = await as(request(server()).get('/stock/balances')).expect(200);
       expect(Number(res.body.find((p: any) => p.nameEn === 'Rice').onHand)).toBe(50000);
     });
+
+    it('leaves what the stock is worth alone', async () => {
+      await stock(50000, 240);
+
+      await as(
+        request(server())
+          .post('/stock/transfer')
+          .send({ productId: riceId, quantity: 20000, fromPlaceId: storeId, toPlaceId: kitchenId }),
+      ).expect(201);
+
+      // Average cost is value-in over quantity-in. An arrival carrying no
+      // value is an arrival that cost nothing, so a transfer written as one
+      // would make the rice cheaper every time the kitchen fetched a sack.
+      const res = await as(request(server()).get('/stock/balances')).expect(200);
+      const rice = res.body.find((p: any) => p.nameEn === 'Rice');
+      expect(Number(rice.avgCost)).toBeCloseTo(0.0048, 6);
+      expect(Number(rice.value)).toBeCloseTo(240, 2);
+    });
+
+    it('carries the value with the quantity, both halves', async () => {
+      await stock(50000, 240);
+
+      await as(
+        request(server())
+          .post('/stock/transfer')
+          .send({ productId: riceId, quantity: 20000, fromPlaceId: storeId, toPlaceId: kitchenId }),
+      ).expect(201);
+
+      const moves = await fixture.prisma.stockMovement.findMany({
+        where: { sourceKind: 'TRANSFER' },
+        orderBy: { sourceSeq: 'asc' },
+      });
+      // 20 000 g at 0.0048 is 96, out of one place and into the other.
+      expect(Number(moves[0].valueDelta)).toBeCloseTo(-96, 2);
+      expect(Number(moves[1].valueDelta)).toBeCloseTo(96, 2);
+    });
   });
 });
