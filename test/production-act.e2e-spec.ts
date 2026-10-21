@@ -21,7 +21,7 @@ describe('recording what the kitchen made', () => {
   beforeEach(async () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
-    token = fixture.tokenFor(world.adminCtx ?? world.cashierCtx);
+    token = fixture.tokenFor(world.cashierCtx);
 
     await fixture.prisma.storagePlace.create({
       data: { branchId: world.branchId, nameEn: 'Kitchen', isDefault: true },
@@ -152,13 +152,29 @@ describe('recording what the kitchen made', () => {
     expect(await balance(brothId)).toBe(10000);
   });
 
+  it('carries what the batch cost onto the batch itself', async () => {
+    // 9 kg of bones for 36 manat, 3 kg into the pot: the broth arrives worth
+    // 12. Without it the broth is free, and every dish made of it reads as
+    // costing nothing at all.
+    await stockBones(9000, 36);
+
+    await as(
+      request(server()).post('/stock/production').send({ productId: brothId, outputQty: 10000 }),
+    ).expect(201);
+
+    const arrival = await fixture.prisma.stockMovement.findFirstOrThrow({
+      where: { productId: brothId, reason: 'PRODUCTION_IN' },
+    });
+    expect(Number(arrival.valueDelta)).toBeCloseTo(12, 2);
+  });
+
   it('records who made it and when', async () => {
     await as(
       request(server()).post('/stock/production').send({ productId: brothId, outputQty: 10000 }),
     ).expect(201);
 
     const act = await fixture.prisma.productionAct.findFirstOrThrow();
-    expect(act.createdBy).toBe(world.adminCtx?.userId ?? world.cashierCtx.userId);
+    expect(act.createdBy).toBe(world.cashierCtx.userId);
     expect(act.producedAt).toBeInstanceOf(Date);
   });
 });
