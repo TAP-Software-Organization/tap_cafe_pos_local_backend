@@ -53,6 +53,7 @@ import { CancelOrderDto } from './dto/cancel-order.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
+import { StockLedgerService } from '../stock/stock-ledger.service';
 import {
   deliveryFeeFor,
   pausedUntil,
@@ -287,6 +288,7 @@ export class OrdersService {
     private readonly events: OrderEventsService,
     private readonly tables: TablesService,
     private readonly receiptLogo: ReceiptLogoService,
+    private readonly stock: StockLedgerService,
   ) {}
 
   /// Paged, filtered and searched on the server.
@@ -1731,6 +1733,11 @@ export class OrdersService {
       // Releasing the promotions this order held frees their global max_uses
       // budget — a cancelled order never consumed the promotion.
       await tx.orderPromotion.deleteMany({ where: { orderId: order.id } });
+      // If this order had already taken stock off the shelves — it was closed
+      // and is being cancelled after the fact — put it back. A second,
+      // opposite movement, never an edit of the first (R10). An order that
+      // never closed deducted nothing, and this finds nothing to undo.
+      await this.stock.returnForOrder(tx, order.id);
       return tx.order.update({
         where: { id: order.id },
         data: {

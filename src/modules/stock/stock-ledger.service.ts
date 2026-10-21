@@ -1,0 +1,364 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { v5 as uuidv5 } from 'uuid';
+
+import { PrismaService } from '../../common/prisma/prisma.service';
+
+/**
+ * Fixed namespace for movement ids. Any constant uuid does, as long as it
+ * never changes: the id of a movement must be the same every time the same
+ * event is turned into one, on either side of the sync.
+ */
+const MOVEMENT_NS = '6f0f5b4e-6c1a-5a3e-9a2a-4f0b9c7d1e20';
+
+/** A movement about to be written. */
+export interface MovementDraft {
+  productId: string;
+  storagePlaceId: string;
+  /** Signed, in the product's base unit. */
+  qtyDelta: Prisma.Decimal;
+  reason: Prisma.StockMoveReason;
+  sourceKind: Prisma.StockSourceKind;
+  sourceId: string;
+  /** Which revision of that source this is. */
+  sourceSeq: number;
+  occurredAt: Date;
+  createdBy?: string | null;
+}
+
+/** The id this movement must always have. */
+export function movementId(d: Pick<MovementDraft, 'sourceKind' | 'sourceId' | 'sourceSeq' | 'productId'>): string {
+  return uuidv5(`${d.sourceKind}:${d.sourceId}:${d.sourceSeq}:${d.productId}`, MOVEMENT_NS);
+}
+
+/** Which revision of a line a sale and its undo are. */
+export const SALE_SEQ = 0;
+export const RETURN_SEQ = 1;
+
+type Tx = Prisma.TransactionClient;
+
+/**
+ * Writing to the stock ledger, and working out what a sale took off it.
+ *
+ * Nothing here ever updates or deletes a movement: an undo is a second,
+ * opposite row (SYNC-CONTRACT R10). Nor does anything here hold a balance —
+ * the balance is the sum of the rows, and asking for it is a SELECT.
+ */
+@Injectable()
+export class StockLedgerService {
+  private readonly log = new Logger(StockLedgerService.name);
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Write these movements, once.
+   *
+   * The id is derived from the event, so running the same deduction twice —
+   * a retried close, a replayed batch — writes the same rows and changes
+   * nothing. That is the whole reason the id is not generated.
+   */
+  async record(tx: Tx, branchId: string, drafts: MovementDraft[]): Promise<number> {
+    if (!drafts.length) return 0;
+    let written = 0;
+    for (const d of drafts) {
+      if (d.qtyDelta.isZero()) continue;
+      const created = await tx.stockMovement.createMany({
+        data: [{ id: movementId(d), branchId, ...d }],
+        skipDuplicates: true,
+      });
+      written += created.count;
+    }
+    return written;
+  }
+
+  /**
+   * What an order took off the shelves, line by line.
+   *
+   * A semi-finished good in a recipe is deducted **as itself**: the broth
+   * leaves stock, not the bones it was made from. The bones left when the cook
+   * recorded the production — which is the point of recording it, and why a
+   * pot boiled but not sold still shows up (card #130).
+   *
+   * A line that was cancelled is left out. If the kitchen had already cooked
+   * it, the food is gone but it is not a sale — that is a write-off with a
+   * reason, and it belongs to the waste screen, not here.
+   */
+  async saleDrafts(tx: Tx, orderId: string): Promise<MovementDraft[]> {
+    const order = await tx.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        branchId: true,
+        closedAt: true,
+        items: {
+          where: { cancelledAt: null },
+          select: {
+            id: true,
+            dishId: true,
+            quantity: true,
+            extras: { select: { extraId: true } },
+            comboSlots: {
+              select: {
+                options: {
+                  select: {
+                    dishId: true,
+                    pick: true,
+                    extras: { select: { extraId: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!order) return [];
+
+    const place = await this.defaultPlace(tx, order.branchId);
+    if (!place) return [];
+
+    const at = order.closedAt ?? new Date();
+    const drafts: MovementDraft[] = [];
+    for (const item of order.items) {
+      // Everything one line of the order consumes, as (owner, multiplier).
+      const owners: { kind: Prisma.StockRecipeOwner; id: string; times: number }[] = [];
+      if (item.dishId) owners.push({ kind: 'DISH', id: item.dishId, times: item.quantity });
+      for (const e of item.extras) {
+        if (e.extraId) owners.push({ kind: 'EXTRA', id: e.extraId, times: item.quantity });
+      }
+      for (const slot of item.comboSlots) {
+        for (const opt of slot.options) {
+          // A combo's slot holds a dish, so it consumes that dish's recipe.
+          if (opt.dishId) owners.push({ kind: 'DISH', id: opt.dishId, times: item.quantity * opt.pick });
+          for (const e of opt.extras) {
+            if (e.extraId) owners.push({ kind: 'EXTRA', id: e.extraId, times: item.quantity * opt.pick });
+          }
+        }
+      }
+
+      const used = await this.consumed(tx, order.branchId, owners);
+      for (const [productId, qty] of used) {
+        drafts.push({
+          productId,
+          storagePlaceId: place,
+          qtyDelta: qty.negated(),
+          reason: 'SALE',
+          sourceKind: 'ORDER_ITEM',
+          sourceId: item.id,
+          sourceSeq: SALE_SEQ,
+          occurredAt: at,
+        });
+      }
+    }
+    return drafts;
+  }
+
+  /**
+   * Put back what a sale took — but only for food that was never made.
+   *
+   * A bill can be closed, the payment voided (which puts the order back in
+   * service: un-paid is not un-cooked) and the order then cancelled. If the
+   * kitchen had the line, the ingredients are gone whatever happens to the
+   * bill, and putting them back on the shelf would be a lie the next
+   * stocktake has to pay for. That loss is a write-off with a reason, which
+   * the waste screen records (card #114).
+   *
+   * A line the kitchen never saw — closed by mistake, on the wrong table — is
+   * a different thing, and that stock does come back.
+   */
+  async returnDrafts(tx: Tx, orderId: string, at = new Date()): Promise<MovementDraft[]> {
+    const neverCooked = (
+      await tx.orderItem.findMany({
+        where: { orderId, printedAt: null },
+        select: { id: true },
+      })
+    ).map((i) => i.id);
+    if (!neverCooked.length) return [];
+    const sold = await tx.stockMovement.findMany({
+      where: { sourceKind: 'ORDER_ITEM', sourceSeq: SALE_SEQ, sourceId: { in: neverCooked } },
+      select: { productId: true, storagePlaceId: true, qtyDelta: true, sourceId: true },
+    });
+    return sold.map((m) => ({
+      productId: m.productId,
+      storagePlaceId: m.storagePlaceId,
+      qtyDelta: m.qtyDelta.negated(),
+      reason: 'SALE_RETURN' as const,
+      sourceKind: 'ORDER_ITEM' as const,
+      sourceId: m.sourceId,
+      sourceSeq: RETURN_SEQ,
+      occurredAt: at,
+    }));
+  }
+
+  /** Deduct an order's lines. Safe to call again: the ids are the same. */
+  async deductForOrder(tx: Tx, orderId: string): Promise<number> {
+    const drafts = await this.saleDrafts(tx, orderId);
+    if (!drafts.length) return 0;
+    const branchId = (await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { branchId: true } })).branchId;
+    const n = await this.record(tx, branchId, drafts);
+    if (n) this.log.log(`order ${orderId}: ${n} stock movement(s) written`);
+    return n;
+  }
+
+  /** Undo an order's deduction. Safe to call again. */
+  async returnForOrder(tx: Tx, orderId: string): Promise<number> {
+    const drafts = await this.returnDrafts(tx, orderId);
+    if (!drafts.length) return 0;
+    const branchId = (await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { branchId: true } })).branchId;
+    return this.record(tx, branchId, drafts);
+  }
+
+  /**
+   * The cook made a batch: the ingredients leave, the semi-finished good
+   * arrives, in one transaction (card #130).
+   *
+   * `outputQty` is what actually came out. The screen offers the recipe's
+   * planned yield times the batches and the cook corrects it after weighing
+   * the pot; the cost of a kilo of the result is the ingredients' cost over
+   * that number, so a short yield shows up as a dearer kilo rather than as
+   * stock that never existed.
+   *
+   * Idempotent like everything else here: the movements' ids come from the
+   * act, so repeating it writes the same rows.
+   */
+  async produce(
+    tx: Tx,
+    input: {
+      branchId: string;
+      productId: string;
+      storagePlaceId: string;
+      batches: number;
+      outputQty: Prisma.Decimal;
+      producedAt?: Date;
+      createdBy?: string | null;
+      note?: string | null;
+    },
+  ): Promise<{ actId: string; movements: number; inputCost: Prisma.Decimal }> {
+    const at = input.producedAt ?? new Date();
+    const used = await this.consumed(tx, input.branchId, [
+      { kind: 'PRODUCT', id: input.productId, times: input.batches },
+    ]);
+
+    // What the batch cost: each ingredient at its average, which is itself a
+    // function of the ledger (Σvalue ÷ Σqty), never a number kept up to date.
+    let inputCost = new Prisma.Decimal(0);
+    for (const [productId, qty] of used) {
+      inputCost = inputCost.add(qty.mul(await this.averageCost(tx, productId)));
+    }
+
+    const act = await tx.productionAct.create({
+      data: {
+        branchId: input.branchId,
+        productId: input.productId,
+        storagePlaceId: input.storagePlaceId,
+        batches: input.batches,
+        outputQty: input.outputQty,
+        inputCost: inputCost.toDecimalPlaces(2),
+        producedAt: at,
+        createdBy: input.createdBy ?? null,
+        note: input.note ?? null,
+      },
+    });
+
+    const drafts: MovementDraft[] = [];
+    for (const [productId, qty] of used) {
+      drafts.push({
+        productId,
+        storagePlaceId: input.storagePlaceId,
+        qtyDelta: qty.negated(),
+        reason: 'PRODUCTION_OUT',
+        sourceKind: 'PRODUCTION',
+        sourceId: act.id,
+        sourceSeq: SALE_SEQ,
+        occurredAt: at,
+        createdBy: input.createdBy ?? null,
+      });
+    }
+    drafts.push({
+      productId: input.productId,
+      storagePlaceId: input.storagePlaceId,
+      qtyDelta: input.outputQty,
+      reason: 'PRODUCTION_IN',
+      sourceKind: 'PRODUCTION',
+      sourceId: act.id,
+      sourceSeq: SALE_SEQ,
+      occurredAt: at,
+      createdBy: input.createdBy ?? null,
+    });
+
+    const movements = await this.record(tx, input.branchId, drafts);
+    return { actId: act.id, movements, inputCost: inputCost.toDecimalPlaces(2) };
+  }
+
+  /**
+   * What a unit of this product has cost on average: the value that came in
+   * over the quantity that came in.
+   *
+   * Read from the ledger every time rather than cached on the product. A
+   * cached average is a number two sides can disagree about; this one is a
+   * question with one answer.
+   */
+  async averageCost(tx: Tx, productId: string): Promise<Prisma.Decimal> {
+    const agg = await tx.stockMovement.aggregate({
+      where: { productId, qtyDelta: { gt: 0 } },
+      _sum: { qtyDelta: true, valueDelta: true },
+    });
+    const qty = agg._sum.qtyDelta ?? new Prisma.Decimal(0);
+    if (qty.isZero()) return new Prisma.Decimal(0);
+    return (agg._sum.valueDelta ?? new Prisma.Decimal(0)).div(qty);
+  }
+
+  /** The stock of a product in a place: the sum of its movements, nothing else. */
+  async balance(productId: string, storagePlaceId?: string): Promise<Prisma.Decimal> {
+    const agg = await this.prisma.stockMovement.aggregate({
+      where: { productId, ...(storagePlaceId ? { storagePlaceId } : {}) },
+      _sum: { qtyDelta: true },
+    });
+    return agg._sum.qtyDelta ?? new Prisma.Decimal(0);
+  }
+
+  /**
+   * Products and how much of each these owners use, added up.
+   *
+   * Gross, not net: what leaves the shelf includes the trimmings. A recipe
+   * line pointing at a semi-finished good stops there and is not expanded —
+   * see saleDrafts.
+   */
+  private async consumed(
+    tx: Tx,
+    branchId: string,
+    owners: { kind: Prisma.StockRecipeOwner; id: string; times: number }[],
+  ): Promise<Map<string, Prisma.Decimal>> {
+    const used = new Map<string, Prisma.Decimal>();
+    if (!owners.length) return used;
+
+    const lines = await tx.stockRecipeLine.findMany({
+      where: { branchId, OR: owners.map((o) => ({ ownerKind: o.kind, ownerId: o.id })) },
+      select: { ownerKind: true, ownerId: true, productId: true, grossQty: true },
+    });
+    for (const o of owners) {
+      for (const l of lines) {
+        if (l.ownerKind !== o.kind || l.ownerId !== o.id) continue;
+        const add = l.grossQty.mul(o.times);
+        used.set(l.productId, (used.get(l.productId) ?? new Prisma.Decimal(0)).add(add));
+      }
+    }
+    return used;
+  }
+
+  /**
+   * Where a sale takes stock from.
+   *
+   * One place per branch for now — the one it was created with. Which station
+   * holds what is the subject of card #114 (receiving, write-offs, transfers);
+   * until a cafe has more than one place, asking is noise.
+   */
+  private async defaultPlace(tx: Tx, branchId: string): Promise<string | null> {
+    const place = await tx.storagePlace.findFirst({
+      where: { branchId, isActive: true },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+      select: { id: true },
+    });
+    return place?.id ?? null;
+  }
+}
