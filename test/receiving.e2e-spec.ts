@@ -1,0 +1,177 @@
+import request from 'supertest';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// Goods arriving on a supplier's invoice (card #114).
+///
+/// This is where a product first gets a price. Until something priced comes
+/// in, average cost is zero and every dish made of it reads as free — so the
+/// invoice is not paperwork, it is the input to the whole cost side.
+describe('receiving goods', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let token: string;
+  let placeId: string;
+  let riceId: string;
+  let caseId: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    token = fixture.tokenFor(world.cashierCtx);
+
+    placeId = (
+      await fixture.prisma.storagePlace.create({
+        data: { branchId: world.branchId, nameEn: 'Kitchen', isDefault: true },
+      })
+    ).id;
+    const rice = await fixture.prisma.stockProduct.create({
+      data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Rice', baseUnit: 'G' },
+    });
+    riceId = rice.id;
+    // The cafe buys rice by the sack; it counts it in grams.
+    caseId = (
+      await fixture.prisma.stockProductUnit.create({
+        data: {
+          branchId: world.branchId,
+          productId: riceId,
+          code: 'sack',
+          factorToBase: 25000,
+          isPurchaseDefault: true,
+        },
+      })
+    ).id;
+  });
+
+  const server = () => fixture.app.getHttpServer();
+  const as = (r: request.Test) => r.set('Authorization', `Bearer ${token}`);
+
+  const balance = async (productId: string) => {
+    const agg = await fixture.prisma.stockMovement.aggregate({
+      where: { productId },
+      _sum: { qtyDelta: true, valueDelta: true },
+    });
+    return {
+      qty: Number(agg._sum.qtyDelta ?? 0),
+      value: Number(agg._sum.valueDelta ?? 0),
+    };
+  };
+
+  it('offers what a line can name', async () => {
+    const res = await as(request(server()).get('/stock/receiving-options')).expect(200);
+
+    expect(res.body.products).toHaveLength(1);
+    expect(res.body.products[0].units[0].code).toBe('sack');
+    expect(Number(res.body.products[0].units[0].factorToBase)).toBe(25000);
+    expect(res.body.places[0].isDefault).toBe(true);
+  });
+
+  it('turns two sacks into grams on the shelf, and money on the row', async () => {
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({
+          number: 'A-17',
+          lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }],
+        }),
+    ).expect(201);
+
+    // 2 sacks × 25 kg = 50 000 g, for 240.
+    expect(await balance(riceId)).toEqual({ qty: 50000, value: 240 });
+  });
+
+  it('keeps both numbers and the factor between them', async () => {
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }] }),
+    ).expect(201);
+
+    const line = await fixture.prisma.supplyInvoiceLine.findFirstOrThrow();
+    // What was typed, what it came to, and the factor used at that moment —
+    // so a supplier changing the pack size cannot reprice this invoice later.
+    expect(Number(line.enteredQty)).toBe(2);
+    expect(Number(line.factorUsed)).toBe(25000);
+    expect(Number(line.baseQty)).toBe(50000);
+    expect(Number(line.lineTotal)).toBe(240);
+  });
+
+  it('takes a product with no purchase unit one to one', async () => {
+    const salt = await fixture.prisma.stockProduct.create({
+      data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Salt', baseUnit: 'G' },
+    });
+
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: salt.id, quantity: 500, unitPrice: 0.02 }] }),
+    ).expect(201);
+
+    expect((await balance(salt.id)).qty).toBe(500);
+  });
+
+  it('refuses a purchase unit that belongs to another product', async () => {
+    const oil = await fixture.prisma.stockProduct.create({
+      data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Oil', baseUnit: 'ML' },
+    });
+
+    const res = await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: oil.id, quantity: 1, unitId: caseId, unitPrice: 10 }] }),
+    ).expect(400);
+
+    // A sack of rice priced as a litre of oil is how stock quietly doubles.
+    expect(String(res.body.message)).toMatch(/purchase unit/i);
+    expect((await balance(oil.id)).qty).toBe(0);
+  });
+
+  it('writes nothing at all when one line is bad', async () => {
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({
+          lines: [
+            { productId: riceId, quantity: 1, unitId: caseId, unitPrice: 120 },
+            { productId: '11111111-1111-4111-8111-111111111111', quantity: 1, unitPrice: 1 },
+          ],
+        }),
+    ).expect(404);
+
+    // Half an invoice is worse than none: the stock would be right and the
+    // paperwork wrong, and nobody would know which.
+    expect((await balance(riceId)).qty).toBe(0);
+    expect(await fixture.prisma.supplyInvoice.count()).toBe(0);
+  });
+
+  it('gives a product its cost, which the dish then inherits', async () => {
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }] }),
+    ).expect(201);
+
+    // 240 over 50 000 g is 0.0048 a gram; a 300 g portion costs 1.44.
+    const { qty, value } = await balance(riceId);
+    expect((value / qty) * 300).toBeCloseTo(1.44, 2);
+  });
+
+  it('records when the goods came, not when they were typed in', async () => {
+    const yesterday = new Date(Date.now() - 24 * 3600_000).toISOString();
+
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({
+          receivedAt: yesterday,
+          lines: [{ productId: riceId, quantity: 1, unitId: caseId, unitPrice: 120 }],
+        }),
+    ).expect(201);
+
+    const move = await fixture.prisma.stockMovement.findFirstOrThrow();
+    expect(move.occurredAt.toISOString()).toBe(yesterday);
+  });
+});
