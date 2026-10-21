@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { $Enums, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -6,6 +7,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
+import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
 import { StockLedgerService } from './stock-ledger.service';
 
 /// What the production screen asks for and what it posts back.
@@ -232,6 +234,152 @@ export class StockService {
         note: dto.note ?? null,
       }),
     );
+  }
+
+  /**
+   * What the branch holds: every product, what its movements add up to, and
+   * what a unit of it has cost.
+   *
+   * The balance is a sum over the ledger every time it is asked for. Nobody
+   * keeps a number up to date, so nobody can be wrong about it.
+   */
+  async balances(branchId: string) {
+    const [products, sums, costs] = await Promise.all([
+      this.prisma.stockProduct.findMany({
+        where: { branchId, isActive: true },
+        orderBy: { nameEn: 'asc' },
+        select: {
+          id: true,
+          nameEn: true,
+          nameRu: true,
+          nameTm: true,
+          baseUnit: true,
+          minQty: true,
+        },
+      }),
+      this.prisma.stockMovement.groupBy({
+        by: ['productId'],
+        where: { branchId },
+        _sum: { qtyDelta: true },
+      }),
+      this.prisma.stockMovement.groupBy({
+        by: ['productId'],
+        where: { branchId, qtyDelta: { gt: 0 } },
+        _sum: { qtyDelta: true, valueDelta: true },
+      }),
+    ]);
+    const onHand = new Map(sums.map((r) => [r.productId, r._sum.qtyDelta ?? new Prisma.Decimal(0)]));
+    const avg = new Map(
+      costs
+        .filter((r) => !(r._sum.qtyDelta ?? new Prisma.Decimal(0)).isZero())
+        .map((r) => [r.productId, (r._sum.valueDelta ?? new Prisma.Decimal(0)).div(r._sum.qtyDelta!)]),
+    );
+    return products.map((p) => {
+      const qty = onHand.get(p.id) ?? new Prisma.Decimal(0);
+      const unitCost = avg.get(p.id) ?? new Prisma.Decimal(0);
+      return {
+        ...p,
+        onHand: qty,
+        avgCost: unitCost,
+        value: qty.mul(unitCost).toDecimalPlaces(2),
+        // Below the minimum the cafe set for it. Null minimum means nobody
+        // asked to be warned.
+        low: p.minQty != null && qty.lt(p.minQty),
+      };
+    });
+  }
+
+  /**
+   * Something is gone and nobody sold it.
+   *
+   * The reason is required, because a write-off without one is a number that
+   * explains nothing: two kilos of mince left the fridge and the cafe cannot
+   * tell theft from a power cut.
+   */
+  async writeOff(ctx: RequestContext, dto: WriteOffDto) {
+    const place = await this.placeFor(ctx.branchId, dto.storagePlaceId);
+    await this.ownedProduct(ctx.branchId, dto.productId);
+    const id = randomUUID();
+    await this.prisma.$transaction((tx) =>
+      this.ledger.record(tx, ctx.branchId, [
+        {
+          productId: dto.productId,
+          storagePlaceId: place,
+          qtyDelta: new Prisma.Decimal(dto.quantity).negated(),
+          reason: 'WASTE',
+          wasteReason: dto.reason,
+          note: dto.note?.trim() || null,
+          sourceKind: 'WASTE',
+          sourceId: id,
+          sourceSeq: 0,
+          occurredAt: new Date(),
+          createdBy: ctx.userId,
+        },
+      ]),
+    );
+    return { id };
+  }
+
+  /**
+   * Stock moving from one place in the branch to another: out of the store
+   * room, into the kitchen.
+   *
+   * One action, two rows, one transaction. Within a branch there is nothing to
+   * confirm — the store room and the kitchen are the same building and the
+   * same box. Between branches it would have to be two steps with the goods
+   * in transit, because the sending box cannot write the receiving branch's
+   * rows; that is not in 1.1.
+   */
+  async transfer(ctx: RequestContext, dto: TransferDto) {
+    if (dto.fromPlaceId === dto.toPlaceId) {
+      httpFail(400, 'Moving it to where it already is changes nothing');
+    }
+    await this.ownedProduct(ctx.branchId, dto.productId);
+    const from = await this.placeFor(ctx.branchId, dto.fromPlaceId);
+    const to = await this.placeFor(ctx.branchId, dto.toPlaceId);
+    const id = randomUUID();
+    const qty = new Prisma.Decimal(dto.quantity);
+    const at = new Date();
+    await this.prisma.$transaction((tx) =>
+      this.ledger.record(tx, ctx.branchId, [
+        {
+          productId: dto.productId,
+          storagePlaceId: from,
+          qtyDelta: qty.negated(),
+          reason: 'TRANSFER_OUT',
+          note: dto.note?.trim() || null,
+          sourceKind: 'TRANSFER',
+          sourceId: id,
+          sourceSeq: 0,
+          occurredAt: at,
+          createdBy: ctx.userId,
+        },
+        {
+          productId: dto.productId,
+          storagePlaceId: to,
+          qtyDelta: qty,
+          reason: 'TRANSFER_IN',
+          note: dto.note?.trim() || null,
+          sourceKind: 'TRANSFER',
+          sourceId: id,
+          // The other half of the same event: same source, next revision, so
+          // the pair keeps one identity and neither can be written twice.
+          sourceSeq: 1,
+          occurredAt: at,
+          createdBy: ctx.userId,
+        },
+      ]),
+    );
+    return { id };
+  }
+
+  /** The product belongs to this branch, or there is nothing to do. */
+  private async ownedProduct(branchId: string, productId: string) {
+    const found = await this.prisma.stockProduct.findFirst({
+      where: { id: productId, branchId },
+      select: { id: true },
+    });
+    if (!found) throw new NotFoundException('Product not found');
   }
 
   /**
