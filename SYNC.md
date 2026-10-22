@@ -96,7 +96,7 @@ Set these on the **local backend** (client):
 | `SYNC_NODE` | `local` | this node's origin label |
 | `SYNC_PEER` | `remote` | the peer's origin label |
 | `SYNC_ENABLED` | `true` | master switch for the client loops |
-| `REMOTE_SYNC_URL` | — | remote base URL, e.g. `https://api.shuglabilim.com/api` |
+| `REMOTE_SYNC_URL` | — | remote base URL, e.g. `https://pos.zakazet.com/api` |
 | `BRANCH_SYNC_TOKEN` | — | this branch's own credential (see below) |
 | `SYNC_BRANCH_ID` | — | this branch's id; scopes the downstream pull on a shared remote |
 | `SYNC_TRANSPORT` | `socket` | `socket` or `http` |
