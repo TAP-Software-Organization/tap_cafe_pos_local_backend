@@ -337,6 +337,8 @@ model Branch {
   supplyInvoiceLines      SupplyInvoiceLine[]
   productionActs          ProductionAct[]
   stockMovements          StockMovement[]
+  stockCounts             StockCount[]
+  stockCountLines         StockCountLine[]
 
   @@map("branches")
 }
@@ -383,6 +385,8 @@ model User {
   supplyInvoicesCreated    SupplyInvoice[] @relation("SupplyInvoiceAuthor")
   productionActsCreated    ProductionAct[] @relation("ProductionAuthor")
   stockMovementsCreated    StockMovement[] @relation("StockMovementAuthor")
+  stockCountsCreated       StockCount[]    @relation("StockCountAuthor")
+  stockCountsPosted        StockCount[]    @relation("StockCountPoster")
 
   @@map("users")
 }
@@ -1831,6 +1835,83 @@ enum StockUnit {
 
 /// Why a movement exists. Add-only: a new value may not be written until
 /// every box of the branch reports the migration that has it (R2).
+/// A stocktake: what somebody walked round and counted.
+///
+/// A document, not a correction. The counted number stays here for the audit;
+/// the difference it caused goes into the ledger as an ordinary movement and
+/// is never recomputed. Movements are not frozen while a count runs — in a
+/// working kitchen that is impossible, and on a box there is no lock the till,
+/// the cloud and the tablet share — so `countedAt` says what moment the count
+/// refers to, and everything after it belongs to the next one.
+model StockCount {
+  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String           @map("branch_id") @db.Uuid
+  /// Null counts the whole branch; a place counts that place alone.
+  storagePlaceId String?          @map("storage_place_id") @db.Uuid
+  status         StockCountStatus @default(DRAFT)
+  countedAt      DateTime         @map("counted_at") @db.Timestamptz(6)
+  postedAt       DateTime?        @map("posted_at") @db.Timestamptz(6)
+  createdBy      String?          @map("created_by") @db.Uuid
+  postedBy       String?          @map("posted_by") @db.Uuid
+  note           String?          @db.VarChar(400)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch        Branch           @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  storagePlace  StoragePlace?    @relation(fields: [storagePlaceId], references: [id], onDelete: Restrict)
+  createdByUser User?            @relation("StockCountAuthor", fields: [createdBy], references: [id], onDelete: SetNull)
+  postedByUser  User?            @relation("StockCountPoster", fields: [postedBy], references: [id], onDelete: SetNull)
+  lines         StockCountLine[]
+
+  @@index([branchId, countedAt], map: "stock_counts_branch_idx")
+  @@map("stock_counts")
+}
+
+/// One product on one count.
+///
+/// `expectedQty` and `diffQty` are written at posting and never recomputed: a
+/// purchase typed in two days late must not rewrite what was counted on
+/// Monday, it has to surface as a difference on the next count.
+model StockCountLine {
+  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String            @map("branch_id") @db.Uuid
+  countId     String            @map("count_id") @db.Uuid
+  productId   String            @map("product_id") @db.Uuid
+  countedQty  Decimal           @map("counted_qty") @db.Decimal(18, 6)
+  expectedQty Decimal?          @map("expected_qty") @db.Decimal(18, 6)
+  diffQty     Decimal?          @map("diff_qty") @db.Decimal(18, 6)
+  /// Why the books and the shelf disagreed. Required on a line that moved
+  /// something: a correction with no reason explains nothing.
+  reason      StockCountReason?
+  note        String?           @db.VarChar(400)
+  createdAt   DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch  Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  count   StockCount   @relation(fields: [countId], references: [id], onDelete: Cascade)
+  product StockProduct @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([countId, productId], map: "stock_count_lines_product_key")
+  @@map("stock_count_lines")
+}
+
+/// Where a count is in its life. A posted one is history and is not edited.
+enum StockCountStatus {
+  DRAFT
+  POSTED
+}
+
+/// Why the shelf and the books disagreed.
+enum StockCountReason {
+  /// Somebody typed an arrival or a sale wrong.
+  MISPOSTED
+  /// It dried out, evaporated, stuck to the pot.
+  SHRINKAGE
+  SPOILED
+  BROKEN
+  OTHER
+}
+
 enum StockMoveReason {
   /// Came in on a supplier's invoice.
   PURCHASE
@@ -1891,6 +1972,7 @@ model StoragePlace {
   movements       StockMovement[]
   supplyInvoices  SupplyInvoice[]
   productionActs  ProductionAct[]
+  stockCounts     StockCount[]
 
   @@map("storage_places")
 }
@@ -1932,6 +2014,7 @@ model StockProduct {
   recipeLines    StockRecipeLine[]   @relation("RecipeComponent")
   invoiceLines   SupplyInvoiceLine[]
   productionActs ProductionAct[]
+  countLines     StockCountLine[]
 
   @@map("stock_products")
 }
