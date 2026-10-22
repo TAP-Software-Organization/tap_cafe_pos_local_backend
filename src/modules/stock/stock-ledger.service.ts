@@ -3,6 +3,7 @@ import { $Enums, Prisma } from '@prisma/client';
 import { v5 as uuidv5 } from 'uuid';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { StockAvailabilityService } from './stock-availability.service';
 
 /**
  * Fixed namespace for movement ids. Any constant uuid does, as long as it
@@ -55,7 +56,10 @@ type Tx = Prisma.TransactionClient;
 export class StockLedgerService {
   private readonly log = new Logger(StockLedgerService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly availability: StockAvailabilityService,
+  ) {}
 
   /**
    * Write these movements, once.
@@ -75,6 +79,8 @@ export class StockLedgerService {
       });
       written += created.count;
     }
+    // The shelf just changed, so last answer about what can be made is stale.
+    if (written > 0) this.availability.invalidate(branchId);
     return written;
   }
 

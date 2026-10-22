@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
+import { StockAvailabilityService } from '../stock/stock-availability.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
@@ -87,6 +88,7 @@ export class MenuService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
+    private readonly availability: StockAvailabilityService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -599,7 +601,7 @@ export class MenuService {
   /// since a combo could belong to zero categories and would otherwise be
   /// undiscoverable.
   async getCatalog(ctx: RequestContext) {
-    const [categories, dishes, combos, promotions] = await Promise.all([
+    const [categories, dishes, combos, promotions, short] = await Promise.all([
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
@@ -641,6 +643,8 @@ export class MenuService {
         where: { branchId: ctx.branchId, isActive: true },
         include: { targets: true },
       }),
+      // What the ledger says the kitchen has run out of (card #115).
+      this.availability.shortOfStock(ctx.branchId),
     ]);
 
     // Display-only promotions active right now (by schedule) — used to badge
@@ -662,7 +666,14 @@ export class MenuService {
         // The sizes this dish is sold in. Empty for a dish sold one way only;
         // where there are any, the till must make the guest pick one.
         variants: toVariantResponses(variants),
-        extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
+        // Not a flag anybody sets: the dish is orderable while its tech card's
+        // products are on the shelf, and it comes back by itself when a
+        // delivery lands, because the ledger's answer changed.
+        isAvailable: !short.dishes.has(rest.id),
+        extras: dishesExtras
+          .filter((de) => de.extra.isActive)
+          // «Double cheese» is food too — without cheese it is not on offer.
+          .map((de) => ({ ...de.extra, isAvailable: !short.extras.has(de.extra.id) })),
         // Display-only discount badge (null when nothing applies right now).
         discount: bestDishDiscount(rest.price, rest.id, categoryIds, activePromos),
         // A buy-x-get-y the dish counts towards. Changes no price — the badge
@@ -682,15 +693,26 @@ export class MenuService {
         ...c,
         slots: c.slots.map((slot) => ({
           ...slot,
-          options: slot.options.filter(
-            (o) => o.dish && o.dish.isActive && o.dish.deletedAt === null,
-          ),
+          options: slot.options
+            .filter((o) => o.dish && o.dish.isActive && o.dish.deletedAt === null)
+            .map((o) => ({
+              ...o,
+              dish: { ...o.dish, isAvailable: !short.dishes.has(o.dish.id) },
+            })),
         })),
       }))
       .filter((c) =>
         c.slots.every((slot) => !slot.isRequired || slot.options.length > 0),
       )
-      .map((c) => this.toComboResponse(c));
+      .map((c) => ({
+        ...this.toComboResponse(c),
+        // A combo is only as orderable as the slots a guest has to fill: one
+        // required slot with nothing left in it and there is no combo.
+        isAvailable: c.slots.every(
+          (slot) =>
+            !slot.isRequired || slot.options.some((o) => !short.dishes.has(o.dish.id)),
+        ),
+      }));
 
     const dishesByCategory = new Map<string, typeof dishesWithExtras>();
     const uncategorized: typeof dishesWithExtras = [];

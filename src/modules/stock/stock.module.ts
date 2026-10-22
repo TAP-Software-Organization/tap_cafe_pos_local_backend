@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 
+import { StockAvailabilityService } from './stock-availability.service';
 import { StockController } from './stock.controller';
 import { StockLedgerService } from './stock-ledger.service';
 import { StockService } from './stock.service';
@@ -11,7 +12,9 @@ import { StockService } from './stock.service';
 /// inside their own transaction.
 @Module({
   controllers: [StockController],
-  providers: [StockLedgerService, StockService],
-  exports: [StockLedgerService],
+  providers: [StockAvailabilityService, StockLedgerService, StockService],
+  // The menu asks what the kitchen can still make; everything that moves
+  // stock writes through the ledger inside its own transaction.
+  exports: [StockAvailabilityService, StockLedgerService],
 })
 export class StockModule {}
