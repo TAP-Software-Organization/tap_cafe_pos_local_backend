@@ -53,6 +53,7 @@ import { CancelOrderDto } from './dto/cancel-order.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
+import { menuBaseUrl } from '../../common/utils/menu-base-url';
 import {
   deliveryFeeFor,
   pausedUntil,
@@ -1518,7 +1519,7 @@ export class OrdersService {
       // Scan the receipt QR to add this bill to your app account (cashback).
       // The order id is the same UUID that syncs to the cloud, so the cloud
       // /claim/<id> resolves it.
-      qrUrl: `${process.env.MENU_BASE_URL || 'https://menu.shuglabilim.com'}/claim/${order.id}`,
+      qrUrl: `${menuBaseUrl()}/claim/${order.id}`,
       design: {
         slogan: branch.receiptSlogan,
         address: branch.receiptAddress,

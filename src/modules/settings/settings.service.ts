@@ -16,6 +16,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { pausedUntil } from './branch-settings';
 import { SetBranchHoursDto } from './dto/branch-hours.dto';
 import { evaluateOpen, hoursProblem, sanitizeSpecialDays } from './opening-hours';
+import { menuBaseUrl } from '../../common/utils/menu-base-url';
 import {
   ReceiptPlacementMap,
   ReceiptStylesMap,
@@ -177,7 +178,9 @@ export class SettingsService {
       serviceChargePercent: servicePercent,
       total: (subtotal + serviceCharge).toFixed(2),
       currency: 'TMT',
-      qrUrl: 'https://menu.shuglabilim.com/claim/preview',
+      // The same address the printed receipt uses, so a cafe previewing its
+      // slip sees what a guest will actually scan.
+      qrUrl: `${menuBaseUrl()}/claim/preview`,
       design: {
         slogan: pick(dto.receiptSlogan, saved.receiptSlogan),
         address: pick(dto.receiptAddress, saved.receiptAddress),
