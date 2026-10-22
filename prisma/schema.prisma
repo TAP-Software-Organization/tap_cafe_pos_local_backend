@@ -1056,6 +1056,10 @@ model OrderItem {
   image             Image?               @relation(fields: [imageIdSnapshot], references: [id], onDelete: SetNull)
   extras            OrderItemExtra[]
   comboSlots        OrderItemComboSlot[]
+  /// Which size was sold. The names beside it are a snapshot for the receipt;
+  /// this is the one thing a deduction can look a tech card up by, because a
+  /// renamed portion must not quietly switch recipes (card #131).
+  variantId         String?              @map("variant_id") @db.Uuid
   variantName       String?              @map("variant_name") @db.VarChar(120)
   /// The portion in the other two languages, snapshotted like the dish's own
   /// name beside it: a ticket prints in its printer's language, and by then
