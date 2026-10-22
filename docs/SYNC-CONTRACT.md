@@ -180,7 +180,10 @@ apply failure on the side that is stricter, later, or older.
   Склад, 21 Oct 2026 — cards #109, #112, #130.)
 - **A movement is INSERT only.** Never UPDATE, never DELETE, on either side. A mistake is
   corrected by a reversing movement, the way a ledger is corrected. The cloud never updates or
-  deletes a movement a box wrote (R9 in a different coat).
+  deletes a movement a box wrote (R9 in a different coat). Enforced on the push path by
+  `APPEND_ONLY` in `apps/gateway/src/modules/sync/push-scope.ts`: an UPDATE or DELETE on
+  `stock_movements` is refused and logged, and the stream moves on (R4). A rule only a document
+  knows is a rule that gets broken on a bad night. (Card #113, 22 Oct 2026.)
 - **Its key comes from the event, not from a generator.** A movement's id is derived from what
   caused it — the kind of source, the source row, its revision, the product — so a redelivered
   batch, a re-pushed outbox or a recomputed deduction upsert onto the same row instead of
