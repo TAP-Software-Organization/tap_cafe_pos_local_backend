@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
@@ -8,7 +8,9 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
+import { SaveCountDto, StartCountDto } from './dto/stock-count.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
+import { StockCountService } from './stock-count.service';
 import { StockService } from './stock.service';
 
 /// The till's window on the stock ledger.
@@ -22,7 +24,10 @@ import { StockService } from './stock.service';
 @UseGuards(AuthGuard, PermissionGuard)
 @ApiBearerAuth()
 export class StockController {
-  constructor(private readonly stock: StockService) {}
+  constructor(
+    private readonly stock: StockService,
+    private readonly counts: StockCountService,
+  ) {}
 
   @Get('producibles')
   @RequirePermission('menu.manage')
@@ -71,5 +76,46 @@ export class StockController {
   @ApiOperation({ summary: 'Record a batch: ingredients out, the semi-finished good in' })
   produce(@CurrentContext() ctx: RequestContext, @Body() dto: CreateProductionDto) {
     return this.stock.produce(ctx, dto);
+  }
+
+  // ----- stocktaking (card #115) -----
+
+  @Get('counts')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Counts this branch has made, newest first' })
+  listCounts(@CurrentContext() ctx: RequestContext) {
+    return this.counts.list(ctx.branchId);
+  }
+
+  @Post('counts')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Open a count sheet: every product, and what the books say' })
+  startCount(@CurrentContext() ctx: RequestContext, @Body() dto: StartCountDto) {
+    return this.counts.start(ctx, dto);
+  }
+
+  @Get('counts/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'A count and what has been typed into it' })
+  getCount(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.counts.get(ctx.branchId, id);
+  }
+
+  @Patch('counts/:id')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Save the sheet as it stands — the whole sheet, every time' })
+  saveCount(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SaveCountDto,
+  ) {
+    return this.counts.save(ctx, id, dto);
+  }
+
+  @Post('counts/:id/post')
+  @RequirePermission('menu.manage')
+  @ApiOperation({ summary: 'Post it: one movement per difference, with its reason' })
+  postCount(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.counts.post(ctx, id);
   }
 }
