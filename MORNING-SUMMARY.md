@@ -51,7 +51,7 @@ and `/sync/status` responds.
 Sync is idle until pointed at a running remote. When the big backend is deployed
 to the server:
 1. Run it with `SYNC_ROLE=server`, `SYNC_NODE=remote`, and a `BRANCH_SYNC_TOKEN`.
-2. On the local box, uncomment in `.env`: `REMOTE_SYNC_URL=https://api.shuglabilim.com/api`,
+2. On the local box, uncomment in `.env`: `REMOTE_SYNC_URL=https://pos.zakazet.com/api`,
    the same `BRANCH_SYNC_TOKEN`, and `SYNC_BRANCH_ID=<this branch's id>`.
 3. Restart the local backend — it full-syncs on first boot, then stays live.
 
