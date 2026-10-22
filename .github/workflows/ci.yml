@@ -1,0 +1,55 @@
+# The QA gate for the box. Runs on every push to dev and main and on every PR
+# into them — this repo holds half the stock system, and its e2e suite is the
+# only thing that proves a sale deducts what the tech card says.
+#
+# The e2e tests need a real Postgres: the rules worth protecting live in SQL
+# and Prisma, and a mocked client would only prove the mocks agree with
+# themselves (see test/test-database.ts).
+name: CI
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  box:
+    name: Box — types, unit tests, e2e
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # The same major the cafe machines run (docker-compose.yml).
+        image: postgres:16
+        env:
+          POSTGRES_USER: pos_local
+          POSTGRES_PASSWORD: pos_local
+          POSTGRES_DB: pos_local
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U pos_local" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # test/test-database.ts rewrites the path to pos_local_test, creates it
+      # and applies every migration from zero — which also catches a broken or
+      # mis-ordered migration before a cafe does.
+      DATABASE_URL: postgresql://pos_local:pos_local@localhost:5432/pos_local
+      JWT_SECRET: ci-secret-that-is-long-enough-for-the-boot-check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # The lockfile is written by npm 11.6; later 11.x reads optional peers
+      # (@napi-rs/wasm-runtime → @emnapi/*) as missing on Linux.
+      - run: npm i -g npm@11.6.1
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx tsc --noEmit
+      - run: npx jest --ci
+      # --runInBand comes from the e2e config: one database, one worker.
+      - run: npm run test:e2e -- --ci
