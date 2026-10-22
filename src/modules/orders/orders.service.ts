@@ -2380,6 +2380,10 @@ export class OrdersService {
         ...nameSnapshots(dish),
         priceSnapshot: dish.price,
         imageIdSnapshot: dish.imageId,
+        // Which size, as an id: the names below are for the receipt, and a
+        // deduction that matched them by name would switch recipes the day a
+        // cafe renamed a portion (card #131).
+        variantId: variant?.id ?? null,
         // The portion is snapshotted like the name and the price, in all
         // three languages: renaming "Large" to "XL" tomorrow must not rewrite
         // what was sold today, and the ticket prints in its printer's tongue.

@@ -108,6 +108,7 @@ export class StockLedgerService {
           select: {
             id: true,
             dishId: true,
+            variantId: true,
             quantity: true,
             extras: { select: { extraId: true } },
             comboSlots: {
@@ -130,12 +131,33 @@ export class StockLedgerService {
     const place = await this.defaultPlace(tx, order.branchId);
     if (!place) return [];
 
+    // Sizes that have a tech card of their own. A large plov is a different
+    // recipe, not a bigger helping of the same one — but only where the cafe
+    // has written that card; everywhere else the dish's own card stands
+    // (card #131).
+    const sized = new Set(
+      (
+        await tx.stockRecipeLine.findMany({
+          where: { branchId: order.branchId, ownerKind: 'DISH_SIZE' },
+          select: { ownerId: true },
+          distinct: ['ownerId'],
+        })
+      ).map((r) => r.ownerId),
+    );
+
     const at = order.closedAt ?? new Date();
     const drafts: MovementDraft[] = [];
     for (const item of order.items) {
       // Everything one line of the order consumes, as (owner, multiplier).
       const owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[] = [];
-      if (item.dishId) owners.push({ kind: 'DISH', id: item.dishId, times: item.quantity });
+      if (item.dishId) {
+        const size = item.variantId && sized.has(item.variantId) ? item.variantId : null;
+        owners.push(
+          size
+            ? { kind: 'DISH_SIZE', id: size, times: item.quantity }
+            : { kind: 'DISH', id: item.dishId, times: item.quantity },
+        );
+      }
       for (const e of item.extras) {
         if (e.extraId) owners.push({ kind: 'EXTRA', id: e.extraId, times: item.quantity });
       }
