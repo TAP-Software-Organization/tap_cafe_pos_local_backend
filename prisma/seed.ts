@@ -119,6 +119,11 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'gift_cards.manage', groupName: 'gift_cards' },
   { name: 'customers.manage', groupName: 'customers' },
   { name: 'settings.manage', groupName: 'settings' },
+  // The store room, split three ways (card #134): looking at it, moving goods
+  // through it, and naming what it holds.
+  { name: 'stock.view', groupName: 'stock' },
+  { name: 'stock.move', groupName: 'stock' },
+  { name: 'stock.manage', groupName: 'stock' },
   { name: 'reports.view', groupName: 'reports' },
   { name: 'audit.view', groupName: 'audit' },
   { name: 'iam.manage_users', groupName: 'iam' },
@@ -135,6 +140,10 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'shifts.close',
     'menu.view',
     'menu.set_active',
+    // Sees what is on the shelf — a dish goes off the menu when an ingredient
+    // runs out, and the person at the till is the one asked why. Moving it or
+    // naming new ingredients is the branch admin's (Rasul, 23 Oct 2026).
+    'stock.view',
     // The orders tab opens on the floor grid, so a cashier has to be able to
     // see the tables before they can see any bills. Waiters already had this.
     'tables.view',
