@@ -24,7 +24,7 @@ describe('recording what the kitchen made', () => {
     token = fixture.tokenFor(world.cashierCtx);
 
     await fixture.prisma.storagePlace.create({
-      data: { branchId: world.branchId, nameEn: 'Kitchen', isDefault: true },
+      data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Kitchen', isDefault: true },
     });
     const bones = await fixture.prisma.stockProduct.create({
       data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Bones', baseUnit: 'G' },

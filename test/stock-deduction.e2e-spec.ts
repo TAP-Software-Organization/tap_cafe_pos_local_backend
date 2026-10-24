@@ -25,7 +25,7 @@ describe('what a sale takes off the stock', () => {
     token = fixture.tokenFor(world.cashierCtx);
 
     const place = await fixture.prisma.storagePlace.create({
-      data: { branchId: world.branchId, nameEn: 'Kitchen', isDefault: true },
+      data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Kitchen', isDefault: true },
     });
     placeId = place.id;
 

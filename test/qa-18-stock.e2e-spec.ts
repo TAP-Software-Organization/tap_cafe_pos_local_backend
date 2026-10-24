@@ -26,7 +26,7 @@ describe('qa/18 — stock, end to end', () => {
 
     placeId = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Store room', isDefault: true },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Store room', isDefault: true },
       })
     ).id;
     bonesId = (

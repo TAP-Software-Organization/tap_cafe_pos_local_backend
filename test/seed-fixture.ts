@@ -25,6 +25,9 @@ export interface TestWorld {
   comboId: string;
   comboSlotId: string;
   stationId: string;
+  /// The door the branch's shelves are behind (card #138). Every storage
+  /// place needs one, so the world hands out a ready one.
+  warehouseId: string;
 }
 
 export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
@@ -195,9 +198,14 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     data: { branchId: branch.id, openedBy: cashier.id, openingCash: 0, status: 'OPEN' },
   });
 
+  const warehouse = await prisma.warehouse.create({
+    data: { tenantId: tenant.id, branchId: branch.id, nameEn: 'Warehouse', nameRu: 'Склад' },
+  });
+
   return {
     tenantId: tenant.id,
     branchId: branch.id,
+    warehouseId: warehouse.id,
     shiftId: shift.id,
     waiterId: waiter.id,
     waiterCtx: {

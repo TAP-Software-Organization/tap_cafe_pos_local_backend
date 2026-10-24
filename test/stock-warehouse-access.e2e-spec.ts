@@ -2,22 +2,25 @@ import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { TestWorld, buildWorld } from './seed-fixture';
 
-/// Who may work which storage place (card #135).
+/// Who may work which warehouse (cards #135, #138).
 ///
 /// Card #114 said a place has a responsible person and nothing more. A network
 /// with a store room, a kitchen and a bar made that too little: a tenant admin
 /// wants to say that this cook runs the bar, and the bar only.
 ///
-/// The rule is one line — no rows means every place, rows mean those places —
-/// and it has to hold on both sides of every stock screen: what a person sees,
-/// and what they are allowed to move.
-describe('who may work which storage place', () => {
+/// The grant is on the warehouse, not the shelf (card #138): a person is put
+/// in charge of a store, and the shelves behind that door follow. The rule is
+/// one line — no rows means every warehouse, rows mean those — and it has to
+/// hold on both sides of every stock screen: what a person sees, and what
+/// they are allowed to move.
+describe('who may work which warehouse', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
 
   let store: string;
   let bar: string;
   let rice: string;
+  let barWarehouseId: string;
 
   /** The cook who runs the bar, and nothing else. */
   let barman: string;
@@ -27,7 +30,7 @@ describe('who may work which storage place', () => {
   beforeAll(() => fixture.start());
   afterAll(() => fixture.stop());
 
-  async function userWith(name: string, places: string[]): Promise<string> {
+  async function userWith(name: string, warehouses: string[]): Promise<string> {
     const role = await fixture.prisma.role.create({ data: { name, scope: 'BRANCH' } });
     for (const permissionName of ['stock.view', 'stock.move', 'stock.manage']) {
       const permission = await fixture.prisma.permission.upsert({
@@ -49,9 +52,9 @@ describe('who may work which storage place', () => {
     await fixture.prisma.userRole.create({
       data: { userId: user.id, roleId: role.id, branchId: world.branchId },
     });
-    for (const storagePlaceId of places) {
-      await fixture.prisma.storagePlaceAccess.create({
-        data: { branchId: world.branchId, storagePlaceId, userId: user.id },
+    for (const warehouseId of warehouses) {
+      await fixture.prisma.warehouseAccess.create({
+        data: { branchId: world.branchId, warehouseId, userId: user.id },
       });
     }
     return fixture.tokenFor({
@@ -66,23 +69,29 @@ describe('who may work which storage place', () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
 
+    // Two doors, a shelf behind each: the bar is its own store, which is what
+    // makes «runs the bar and nothing else» a thing that can be said at all.
+    const barWarehouse = await fixture.prisma.warehouse.create({
+      data: { tenantId: world.tenantId, branchId: world.branchId, nameEn: 'Bar store' },
+    });
     store = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Store room', isDefault: true },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Store room', isDefault: true },
       })
     ).id;
     bar = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Bar' },
+        data: { branchId: world.branchId, warehouseId: barWarehouse.id, nameEn: 'Bar' },
       })
     ).id;
+    barWarehouseId = barWarehouse.id;
     rice = (
       await fixture.prisma.stockProduct.create({
         data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Rice', baseUnit: 'G' },
       })
     ).id;
 
-    barman = await userWith('BARMAN', [bar]);
+    barman = await userWith('BARMAN', [barWarehouseId]);
     anyone = await userWith('ANYONE', []);
   });
 

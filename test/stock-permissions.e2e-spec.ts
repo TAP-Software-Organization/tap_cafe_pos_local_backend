@@ -64,12 +64,12 @@ describe('who may do what to the store room', () => {
 
     storeId = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Store room', isDefault: true },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Store room', isDefault: true },
       })
     ).id;
     kitchenId = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Kitchen' },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Kitchen' },
       })
     ).id;
   });

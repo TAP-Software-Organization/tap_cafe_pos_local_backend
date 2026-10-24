@@ -31,11 +31,18 @@ export class StockAccessService {
    * the cheaper one.
    */
   async placesFor(userId: string, branchId: string): Promise<string[] | null> {
-    const rows = await this.prisma.storagePlaceAccess.findMany({
+    // The grant is on the warehouse, not the shelf (card #138): a person is
+    // put in charge of a store, and the shelves behind that door follow.
+    const grants = await this.prisma.warehouseAccess.findMany({
       where: { userId, branchId },
-      select: { storagePlaceId: true },
+      select: { warehouseId: true },
     });
-    return rows.length === 0 ? null : rows.map((r) => r.storagePlaceId);
+    if (grants.length === 0) return null;
+    const rows = await this.prisma.storagePlace.findMany({
+      where: { branchId, warehouseId: { in: grants.map((g) => g.warehouseId) } },
+      select: { id: true },
+    });
+    return rows.map((r) => r.id);
   }
 
   /** A Prisma filter for `storagePlaceId`, empty when the user may see all. */

@@ -25,7 +25,7 @@ describe('a dish sold in sizes', () => {
     token = fixture.tokenFor(world.cashierCtx);
 
     const place = await fixture.prisma.storagePlace.create({
-      data: { branchId: world.branchId, nameEn: 'Store room', isDefault: true },
+      data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Store room', isDefault: true },
     });
     riceId = (
       await fixture.prisma.stockProduct.create({

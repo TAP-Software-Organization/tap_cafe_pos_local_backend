@@ -25,7 +25,7 @@ describe('what the kitchen can still make', () => {
 
     placeId = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Store room', isDefault: true },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Store room', isDefault: true },
       })
     ).id;
     milkId = (

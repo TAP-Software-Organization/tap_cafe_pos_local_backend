@@ -181,6 +181,8 @@ model Tenant {
   orders    Order[]
   userRoles UserRole[]
 
+  warehouses      Warehouse[]
+
   @@map("tenants")
 }
 
@@ -190,6 +192,8 @@ model Tenant {
 model Branch {
   id                      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   tenantId                String  @map("tenant_id") @db.Uuid
+  /// A cafe sells; a warehouse only keeps and hands out (card #138).
+  kind                    BranchKind @default(CAFE)
   name                    String  @db.VarChar(250)
   address                 String? @db.VarChar(250)
   latitude                Float?
@@ -329,7 +333,6 @@ model Branch {
   orderReviews            OrderReview[]
   customerFavorites       CustomerFavorite[]
   storagePlaces           StoragePlace[]
-  storagePlaceAccess      StoragePlaceAccess[]
   stockProducts           StockProduct[]
   stockProductUnits       StockProductUnit[]
   stockRecipeLines        StockRecipeLine[]
@@ -340,6 +343,9 @@ model Branch {
   stockMovements          StockMovement[]
   stockCounts             StockCount[]
   stockCountLines         StockCountLine[]
+
+  warehouses      Warehouse[]
+  warehouseAccess WarehouseAccess[]
 
   @@map("branches")
 }
@@ -383,12 +389,13 @@ model User {
   notifications                 Notification[]
 
   storagePlacesResponsible StoragePlace[]       @relation("StoragePlaceResponsible")
-  storagePlaceAccess       StoragePlaceAccess[] @relation("StoragePlaceAccessUser")
   supplyInvoicesCreated    SupplyInvoice[]      @relation("SupplyInvoiceAuthor")
   productionActsCreated    ProductionAct[]      @relation("ProductionAuthor")
   stockMovementsCreated    StockMovement[]      @relation("StockMovementAuthor")
   stockCountsCreated       StockCount[]         @relation("StockCountAuthor")
   stockCountsPosted        StockCount[]         @relation("StockCountPoster")
+
+  warehouseAccess WarehouseAccess[] @relation("WarehouseAccessUser")
 
   @@map("users")
 }
@@ -1833,6 +1840,15 @@ model CustomerFavorite {
 /// this unit; purchase units (a case, a sack) convert into it through
 /// StockProductUnit. Weight and volume do not convert into each other — that
 /// is a property of the product, not of the unit.
+enum BranchKind {
+  /// Sells: menu, tables, orders, a till, guests.
+  CAFE
+
+  /// Keeps and hands out. No menu, no guests, no till — the stock machinery
+  /// is keyed by branch, so a warehouse is a branch that does not sell.
+  WAREHOUSE
+}
+
 enum StockUnit {
   G
   ML
@@ -1951,15 +1967,63 @@ enum StockSourceKind {
   COUNT_LINE
 }
 
-/// Where stock physically sits: the kitchen, the bar, the store room.
+/// A door with shelves behind it (card #138).
 ///
-/// A branch always has at least one, created with the branch itself, so "the
-/// branch as a warehouse" needs no second kind of thing. A warehouse that
-/// serves several branches belongs to the branch whose box keeps its books:
-/// a storage place with no box has nobody to write its movements offline.
+/// Two shapes, one table: a cafe's warehouse, whose stock is that cafe's and
+/// whose till sells from it, and an independent one — the network's own store,
+/// which sells nothing and hands goods out to the cafes.
+model Warehouse {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  /// Set for both shapes: a cafe's warehouse points at the cafe, an
+  /// independent one at the non-selling branch that is the warehouse.
+  branchId  String   @map("branch_id") @db.Uuid
+  nameEn    String   @map("name_en") @db.VarChar(120)
+  nameRu    String?  @map("name_ru") @db.VarChar(120)
+  nameTm    String?  @map("name_tm") @db.VarChar(120)
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  places StoragePlace[]
+  access WarehouseAccess[]
+
+  @@index([branchId], map: "warehouses_branch_idx")
+  @@index([tenantId], map: "warehouses_tenant_idx")
+  @@map("warehouses")
+}
+
+/// Who may work a warehouse (card #138).
+///
+/// No rows for a user means every active warehouse of their branch; rows mean
+/// exactly those. Empty is «everything», not «nothing» — every cafe already
+/// running has no rows, and an upgrade must not lock a kitchen out of its own
+/// store.
+model WarehouseAccess {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String   @map("branch_id") @db.Uuid
+  warehouseId String   @map("warehouse_id") @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch    Branch    @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  user      User      @relation("WarehouseAccessUser", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([warehouseId, userId], map: "warehouse_access_warehouse_user_key")
+  @@index([userId, branchId], map: "warehouse_access_user_idx")
+  @@map("warehouse_access")
+}
+
+/// Where stock physically sits: a shelf, a fridge, a room. Always inside a
+/// warehouse, which is what gives it a branch and a person who answers for it.
 model StoragePlace {
   id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId          String   @map("branch_id") @db.Uuid
+  /// Every shelf is behind a door (card #138).
+  warehouseId       String   @map("warehouse_id") @db.Uuid
   nameEn            String   @map("name_en") @db.VarChar(80)
   nameRu            String?  @map("name_ru") @db.VarChar(80)
   nameTm            String?  @map("name_tm") @db.VarChar(80)
@@ -1974,13 +2038,14 @@ model StoragePlace {
   updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   branch          Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  warehouse       Warehouse            @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
   responsibleUser User?                @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
   movements       StockMovement[]
   supplyInvoices  SupplyInvoice[]
   productionActs  ProductionAct[]
   stockCounts     StockCount[]
-  access          StoragePlaceAccess[]
 
+  @@index([warehouseId], map: "storage_places_warehouse_idx")
   @@map("storage_places")
 }
 
@@ -2001,22 +2066,6 @@ model StoragePlace {
 /// Not the same as [StoragePlace.responsibleUserId], which says whose name is
 /// on the stocktake. Signing for a place and being allowed into it are two
 /// different statements.
-model StoragePlaceAccess {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId       String   @map("branch_id") @db.Uuid
-  storagePlaceId String   @map("storage_place_id") @db.Uuid
-  userId         String   @map("user_id") @db.Uuid
-  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-
-  branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  storagePlace StoragePlace @relation(fields: [storagePlaceId], references: [id], onDelete: Cascade)
-  user         User         @relation("StoragePlaceAccessUser", fields: [userId], references: [id], onDelete: Cascade)
-
-  @@unique([storagePlaceId, userId], map: "storage_place_access_place_user_key")
-  @@index([userId, branchId], map: "storage_place_access_user_idx")
-  @@map("storage_place_access")
-}
-
 model StockProduct {
   id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId     String    @map("branch_id") @db.Uuid

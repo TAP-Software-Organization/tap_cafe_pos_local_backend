@@ -181,11 +181,38 @@ export class StockCatalogService {
     });
   }
 
+  /**
+   * The warehouse a new shelf goes into (card #138).
+   *
+   * A branch always ends up with one: the migration gave every branch that
+   * kept anything a «Warehouse», and a branch that kept nothing gets one the
+   * first time somebody names a shelf. A cook should not have to create a
+   * door before they can name a shelf.
+   */
+  private async defaultWarehouse(branchId: string): Promise<string> {
+    const found = await this.prisma.warehouse.findFirst({
+      where: { branchId, isActive: true },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (found) return found.id;
+    const branch = await this.prisma.branch.findUniqueOrThrow({
+      where: { id: branchId },
+      select: { tenantId: true },
+    });
+    const made = await this.prisma.warehouse.create({
+      data: { branchId, tenantId: branch.tenantId, nameEn: 'Warehouse', nameRu: 'Склад', nameTm: 'Ammar' },
+      select: { id: true },
+    });
+    return made.id;
+  }
+
   async createPlace(branchId: string, dto: CreateStoragePlaceDto) {
     const first = (await this.prisma.storagePlace.count({ where: { branchId } })) === 0;
     return this.prisma.storagePlace.create({
       data: {
         branchId,
+        warehouseId: await this.defaultWarehouse(branchId),
         nameEn: dto.nameEn.trim(),
         nameRu: dto.nameRu?.trim() || null,
         nameTm: dto.nameTm?.trim() || null,

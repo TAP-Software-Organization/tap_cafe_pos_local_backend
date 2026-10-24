@@ -25,7 +25,7 @@ describe('receiving goods', () => {
 
     placeId = (
       await fixture.prisma.storagePlace.create({
-        data: { branchId: world.branchId, nameEn: 'Kitchen', isDefault: true },
+        data: { branchId: world.branchId, warehouseId: world.warehouseId, nameEn: 'Kitchen', isDefault: true },
       })
     ).id;
     const rice = await fixture.prisma.stockProduct.create({
