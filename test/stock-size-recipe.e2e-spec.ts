@@ -66,7 +66,6 @@ describe('a dish sold in sizes', () => {
         ownerId: world.dishId,
         productId: riceId,
         grossQty: 250,
-        netQty: 250,
       },
     });
   });
@@ -82,7 +81,6 @@ describe('a dish sold in sizes', () => {
         ownerId: variantId,
         productId: riceId,
         grossQty,
-        netQty: grossQty,
       },
     });
 
@@ -174,7 +172,6 @@ describe('a dish sold in sizes', () => {
         ownerId: plain.id,
         productId: riceId,
         grossQty: 10,
-        netQty: 10,
       },
     });
 

@@ -54,7 +54,6 @@ describe('qa/18 — stock, end to end', () => {
         ownerId: brothId,
         productId: bonesId,
         grossQty: 3000,
-        netQty: 3000,
       },
     });
     await fixture.prisma.stockRecipeLine.create({
@@ -64,7 +63,6 @@ describe('qa/18 — stock, end to end', () => {
         ownerId: world.dishId,
         productId: brothId,
         grossQty: 300,
-        netQty: 300,
       },
     });
   });

@@ -273,7 +273,6 @@ export class StockCatalogService {
             ownerId: dto.ownerId,
             productId: line.productId,
             grossQty: line.grossQty,
-            netQty: line.netQty ?? line.grossQty,
           },
         });
       }

@@ -113,14 +113,6 @@ export class RecipeLineDto {
   @IsNumber()
   @Min(0)
   grossQty!: number;
-
-  @ApiPropertyOptional({
-    description: 'What ends up in the dish after trimming. Defaults to gross.',
-  })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  netQty?: number;
 }
 
 /** A whole recipe, replacing whatever the owner had. */

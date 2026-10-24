@@ -47,7 +47,6 @@ describe('recording what the kitchen made', () => {
         ownerId: brothId,
         productId: bonesId,
         grossQty: 3000,
-        netQty: 3000,
       },
     });
   });

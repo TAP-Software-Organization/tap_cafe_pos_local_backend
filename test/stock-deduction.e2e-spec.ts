@@ -63,7 +63,6 @@ describe('what a sale takes off the stock', () => {
         ownerId,
         productId,
         grossQty: qty,
-        netQty: qty,
       },
     });
 
@@ -126,7 +125,6 @@ describe('what a sale takes off the stock', () => {
         ownerId: brothId,
         productId: riceId,
         grossQty: 2000,
-        netQty: 2000,
       },
     });
 

@@ -1,0 +1,17 @@
+-- A tech card keeps one quantity, not two (card #111).
+--
+-- The line carried gross and net: what leaves the shelf, and what is left of
+-- it after peeling and trimming. Nothing ever read the second one. Food cost,
+-- the write-off a sale makes, and whether a dish can still be sold are all
+-- counted from gross, in both backends, and always were.
+--
+-- So net was a number a cook had to think about and type, which then sat in
+-- the table and changed nothing. Worse, it reads like a promise: somebody
+-- filling it in is entitled to believe the cost is counted from the yield.
+-- Either the promise gets kept — which is a different feature, with a
+-- different conversation about waste — or the field goes. It goes.
+--
+-- No cafe loses anything: the stock tables arrived in 1.1 and are held from
+-- every box below 20261021120000_stock_ledger, so nothing shipped has ever
+-- written this column.
+ALTER TABLE "stock_recipe_lines" DROP COLUMN "net_qty";

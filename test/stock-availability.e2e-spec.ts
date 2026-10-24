@@ -46,7 +46,7 @@ describe('what the kitchen can still make', () => {
   /** A tech card: one product, this much of it per portion. */
   const recipe = (ownerKind: 'DISH' | 'EXTRA', ownerId: string, grossQty: number) =>
     fixture.prisma.stockRecipeLine.create({
-      data: { branchId: world.branchId, ownerKind, ownerId, productId: milkId, grossQty, netQty: grossQty },
+      data: { branchId: world.branchId, ownerKind, ownerId, productId: milkId, grossQty },
     });
 
   /** What sync would have carried up from a delivery, or a sale taking it away. */
@@ -160,10 +160,10 @@ describe('what the kitchen can still make', () => {
     });
     // The soup needs broth; the broth has a card of its own made of milk.
     await fixture.prisma.stockRecipeLine.create({
-      data: { branchId: world.branchId, ownerKind: 'DISH', ownerId: world.dishId, productId: broth.id, grossQty: 300, netQty: 300 },
+      data: { branchId: world.branchId, ownerKind: 'DISH', ownerId: world.dishId, productId: broth.id, grossQty: 300 },
     });
     await fixture.prisma.stockRecipeLine.create({
-      data: { branchId: world.branchId, ownerKind: 'PRODUCT', ownerId: broth.id, productId: milkId, grossQty: 100, netQty: 100 },
+      data: { branchId: world.branchId, ownerKind: 'PRODUCT', ownerId: broth.id, productId: milkId, grossQty: 100 },
     });
     await move(100000);
 
@@ -192,7 +192,7 @@ describe('what the kitchen can still make', () => {
     // Both dishes in the one required slot are made of milk there is none of.
     await recipe('DISH', world.dishId, 200);
     await fixture.prisma.stockRecipeLine.create({
-      data: { branchId: world.branchId, ownerKind: 'DISH', ownerId: world.altDishId, productId: milkId, grossQty: 200, netQty: 200 },
+      data: { branchId: world.branchId, ownerKind: 'DISH', ownerId: world.altDishId, productId: milkId, grossQty: 200 },
     });
 
     const { combo } = await catalog();

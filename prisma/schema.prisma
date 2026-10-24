@@ -2089,7 +2089,6 @@ model StockRecipeLine {
   /// What goes on the board, in the product's base unit.
   grossQty  Decimal          @map("gross_qty") @db.Decimal(18, 6)
   /// What ends up in the dish after trimming and peeling. Defaults to gross.
-  netQty    Decimal          @map("net_qty") @db.Decimal(18, 6)
   createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
