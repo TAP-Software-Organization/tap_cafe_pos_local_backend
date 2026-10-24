@@ -184,6 +184,38 @@ describe('who may do what to the store room', () => {
     expect(saved.status).toBe(400);
   });
 
+  it('stock.manage keeps the two short lists the store room leans on', async () => {
+    // Who delivers and where it is kept: the till writes both now, and the
+    // receiving sheet is the thing that reads them back.
+    const supplier = await as(request(server()).post('/stock/suppliers'), keeper)
+      .send({ name: 'Ak Ýol', phone: '+99365000001', note: 'Sişenbe günleri' })
+      .expect(201);
+    const place = await as(request(server()).post('/stock/places'), keeper)
+      .send({ nameEn: 'Bar', nameRu: 'Бар' })
+      .expect(201);
+    // Not the branch's first place — two were made in beforeEach — so the
+    // default stays where deliveries already land.
+    expect(place.body.isDefault).toBe(false);
+
+    const renamed = await as(
+      request(server()).patch(`/stock/suppliers/${supplier.body.id}`),
+      keeper,
+    ).send({ name: 'Ak Ýol söwda', isActive: false });
+    expect(renamed.status).toBe(200);
+    expect(renamed.body.isActive).toBe(false);
+
+    const suppliers = await as(request(server()).get('/stock/suppliers'), looker);
+    expect(suppliers.body.map((s: { name: string }) => s.name)).toContain('Ak Ýol söwda');
+
+    const places = await as(request(server()).get('/stock/places'), looker);
+    expect(places.body.map((p: { nameEn: string }) => p.nameEn)).toContain('Bar');
+
+    // Looking is not keeping.
+    const refused = await as(request(server()).post('/stock/suppliers'), mover)
+      .send({ name: 'Nobody' });
+    expect(refused.status).toBe(403);
+  });
+
   it('an old install still runs on menu.manage until its roles are re-seeded', async () => {
     // Every stock route answered to `menu.manage` before this card. A branch
     // whose roles have not been updated must not find its store room locked.
