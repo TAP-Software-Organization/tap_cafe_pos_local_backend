@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 
+import { StockAccessService } from './stock-access.service';
 import { StockAvailabilityService } from './stock-availability.service';
 import { StockCatalogController } from './stock-catalog.controller';
 import { StockCatalogService } from './stock-catalog.service';
@@ -16,6 +17,7 @@ import { StockService } from './stock.service';
 @Module({
   controllers: [StockController, StockCatalogController],
   providers: [
+    StockAccessService,
     StockAvailabilityService,
     StockCatalogService,
     StockCountService,

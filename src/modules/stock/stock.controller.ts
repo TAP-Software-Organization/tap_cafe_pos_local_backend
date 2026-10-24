@@ -38,14 +38,14 @@ export class StockController {
   @RequirePermission('stock.view', 'stock.move', 'menu.manage')
   @ApiOperation({ summary: 'Semi-finished goods the kitchen can make, with their recipe and stock' })
   producibles(@CurrentContext() ctx: RequestContext) {
-    return this.stock.producibles(ctx.branchId);
+    return this.stock.producibles(ctx);
   }
 
   @Get('balances')
   @RequirePermission('stock.view', 'stock.move', 'menu.manage')
   @ApiOperation({ summary: 'What the branch holds, what it is worth, and what is running low' })
   balances(@CurrentContext() ctx: RequestContext) {
-    return this.stock.balances(ctx.branchId);
+    return this.stock.balances(ctx);
   }
 
   @Post('write-off')
@@ -66,7 +66,7 @@ export class StockController {
   @RequirePermission('stock.view', 'stock.move', 'menu.manage')
   @ApiOperation({ summary: 'What a receiving line can name: products, their purchase units, suppliers, places' })
   receivingOptions(@CurrentContext() ctx: RequestContext) {
-    return this.stock.receivingOptions(ctx.branchId);
+    return this.stock.receivingOptions(ctx);
   }
 
   @Post('receive')
@@ -89,7 +89,7 @@ export class StockController {
   @RequirePermission('stock.view', 'stock.move', 'menu.manage')
   @ApiOperation({ summary: 'Counts this branch has made, newest first' })
   listCounts(@CurrentContext() ctx: RequestContext) {
-    return this.counts.list(ctx.branchId);
+    return this.counts.list(ctx);
   }
 
   @Post('counts')
@@ -103,7 +103,7 @@ export class StockController {
   @RequirePermission('stock.view', 'stock.move', 'menu.manage')
   @ApiOperation({ summary: 'A count and what has been typed into it' })
   getCount(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
-    return this.counts.get(ctx.branchId, id);
+    return this.counts.get(ctx, id);
   }
 
   @Patch('counts/:id')

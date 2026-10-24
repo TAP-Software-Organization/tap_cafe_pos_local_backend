@@ -8,6 +8,7 @@ import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
+import { StockAccessService } from './stock-access.service';
 import { StockLedgerService } from './stock-ledger.service';
 
 /// What the production screen asks for and what it posts back.
@@ -16,6 +17,9 @@ export class StockService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: StockLedgerService,
+    // Which places this person may work at all (card #135). Everything that
+    // reads a quantity or writes a movement goes through it.
+    private readonly access: StockAccessService,
   ) {}
 
   /**
@@ -23,7 +27,9 @@ export class StockService {
    * own. The screen shows what one batch takes off the shelf, so the cook can
    * see it before pressing the button.
    */
-  async producibles(branchId: string) {
+  async producibles(ctx: RequestContext) {
+    const branchId = ctx.branchId;
+    const place = await this.access.placeFilter(ctx.userId, branchId);
     const lines = await this.prisma.stockRecipeLine.findMany({
       where: { branchId, ownerKind: 'PRODUCT' },
       select: { ownerId: true, productId: true, grossQty: true },
@@ -31,6 +37,7 @@ export class StockService {
     if (!lines.length) return [];
 
     const ids = [...new Set(lines.map((l) => l.ownerId))];
+    void place;
     const products = await this.prisma.stockProduct.findMany({
       where: { branchId, isActive: true, id: { in: [...ids, ...lines.map((l) => l.productId)] } },
       select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true, plannedYield: true },
@@ -80,7 +87,9 @@ export class StockService {
    * What the cashier can put on an invoice: the products, their purchase
    * units, and who sells them.
    */
-  async receivingOptions(branchId: string) {
+  async receivingOptions(ctx: RequestContext) {
+    const branchId = ctx.branchId;
+    const allowed = await this.access.placesFor(ctx.userId, branchId);
     const [products, suppliers, places] = await Promise.all([
       this.prisma.stockProduct.findMany({
         where: { branchId, isActive: true },
@@ -103,7 +112,9 @@ export class StockService {
         select: { id: true, name: true },
       }),
       this.prisma.storagePlace.findMany({
-        where: { branchId, isActive: true },
+        // Only the places this person may work: the picker must not offer a
+        // place the server is going to refuse.
+        where: { branchId, isActive: true, ...(allowed ? { id: { in: allowed } } : {}) },
         orderBy: [{ isDefault: 'desc' }, { nameEn: 'asc' }],
         select: { id: true, nameEn: true, nameRu: true, nameTm: true, isDefault: true },
       }),
@@ -125,7 +136,8 @@ export class StockService {
    * maintains.
    */
   async receive(ctx: RequestContext, dto: ReceiveGoodsDto) {
-    const place = await this.placeFor(ctx.branchId, dto.storagePlaceId);
+    await this.access.assertMay(ctx.userId, ctx.branchId, dto.storagePlaceId);
+    const place = await this.placeFor(ctx.branchId, dto.storagePlaceId, await this.access.placesFor(ctx.userId, ctx.branchId));
     const productIds = [...new Set(dto.lines.map((l) => l.productId))];
     const products = await this.prisma.stockProduct.findMany({
       where: { branchId: ctx.branchId, id: { in: productIds } },
@@ -207,13 +219,14 @@ export class StockService {
 
   /** Record a batch. Everything lands together or not at all. */
   async produce(ctx: RequestContext, dto: CreateProductionDto) {
+    await this.access.assertMay(ctx.userId, ctx.branchId, dto.storagePlaceId);
     const product = await this.prisma.stockProduct.findFirst({
       where: { id: dto.productId, branchId: ctx.branchId },
       select: { id: true, plannedYield: true },
     });
     if (!product) throw new NotFoundException('Product not found');
 
-    const placeId = await this.placeFor(ctx.branchId, dto.storagePlaceId);
+    const placeId = await this.placeFor(ctx.branchId, dto.storagePlaceId, await this.access.placesFor(ctx.userId, ctx.branchId));
 
     const batches = dto.batches ?? 1;
     const outputQty = new Prisma.Decimal(dto.outputQty);
@@ -243,7 +256,12 @@ export class StockService {
    * The balance is a sum over the ledger every time it is asked for. Nobody
    * keeps a number up to date, so nobody can be wrong about it.
    */
-  async balances(branchId: string) {
+  async balances(ctx: RequestContext) {
+    const branchId = ctx.branchId;
+    // What is on the shelves this person may look at. A cook who runs the bar
+    // is not shown the store room's rice, and the arithmetic behind the number
+    // is the same sum over the same ledger, narrowed by place.
+    const place = await this.access.placeFilter(ctx.userId, branchId);
     const [products, sums, costs] = await Promise.all([
       this.prisma.stockProduct.findMany({
         where: { branchId, isActive: true },
@@ -259,12 +277,12 @@ export class StockService {
       }),
       this.prisma.stockMovement.groupBy({
         by: ['productId'],
-        where: { branchId },
+        where: { branchId, ...place },
         _sum: { qtyDelta: true },
       }),
       this.prisma.stockMovement.groupBy({
         by: ['productId'],
-        where: { branchId, qtyDelta: { gt: 0 } },
+        where: { branchId, qtyDelta: { gt: 0 }, ...place },
         _sum: { qtyDelta: true, valueDelta: true },
       }),
     ]);
@@ -297,7 +315,8 @@ export class StockService {
    * tell theft from a power cut.
    */
   async writeOff(ctx: RequestContext, dto: WriteOffDto) {
-    const place = await this.placeFor(ctx.branchId, dto.storagePlaceId);
+    await this.access.assertMay(ctx.userId, ctx.branchId, dto.storagePlaceId);
+    const place = await this.placeFor(ctx.branchId, dto.storagePlaceId, await this.access.placesFor(ctx.userId, ctx.branchId));
     await this.ownedProduct(ctx.branchId, dto.productId);
     const id = randomUUID();
     await this.prisma.$transaction((tx) =>
@@ -331,6 +350,10 @@ export class StockService {
    * rows; that is not in 1.1.
    */
   async transfer(ctx: RequestContext, dto: TransferDto) {
+    // Both ends, not just the one goods leave: carrying a sack into a place
+    // somebody else answers for is as much a change to their shelf as taking
+    // one out of it.
+    await this.access.assertMay(ctx.userId, ctx.branchId, dto.fromPlaceId, dto.toPlaceId);
     if (dto.fromPlaceId === dto.toPlaceId) {
       httpFail(400, 'Moving it to where it already is changes nothing');
     }
@@ -394,14 +417,17 @@ export class StockService {
    * Where this lands. A branch always has at least one place, created with
    * the branch; asking the cashier to choose while there is only one is noise.
    */
-  private async placeFor(branchId: string, wanted?: string): Promise<string> {
+  private async placeFor(branchId: string, wanted?: string, allowed?: string[] | null): Promise<string> {
+    // Nobody is defaulted into a place they may not work: a person who holds
+    // the bar alone gets the bar, not the branch's default store room.
+    const mine = allowed ? { id: { in: allowed } } : {};
     const place = wanted
       ? await this.prisma.storagePlace.findFirst({
           where: { id: wanted, branchId, isActive: true },
           select: { id: true },
         })
       : await this.prisma.storagePlace.findFirst({
-          where: { branchId, isActive: true },
+          where: { branchId, isActive: true, ...mine },
           orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
           select: { id: true },
         });

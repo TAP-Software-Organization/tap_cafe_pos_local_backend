@@ -1,10 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { $Enums, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import type { RequestContext } from '../../common/types/request-context';
 import { SaveCountDto, StartCountDto } from './dto/stock-count.dto';
+import { StockAccessService } from './stock-access.service';
 import { StockLedgerService } from './stock-ledger.service';
 
 /**
@@ -32,6 +33,7 @@ export class StockCountService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: StockLedgerService,
+    private readonly access: StockAccessService,
   ) {}
 
   /**
@@ -44,6 +46,17 @@ export class StockCountService {
    */
   async start(ctx: RequestContext, dto: StartCountDto) {
     const at = new Date();
+    const allowed = await this.access.placesFor(ctx.userId, ctx.branchId);
+    if (allowed) {
+      // Somebody who holds two of the branch's five places cannot count the
+      // branch: a sheet of everything would ask them for numbers they are
+      // not allowed to see, and post differences on shelves that are not
+      // theirs. They count a place, and it has to be one of theirs.
+      if (!dto.storagePlaceId) {
+        throw new ForbiddenException('Choose one of your storage places to count');
+      }
+      await this.access.assertMay(ctx.userId, ctx.branchId, dto.storagePlaceId);
+    }
     const placeId: string | null = dto.storagePlaceId
       ? ((
           await this.prisma.storagePlace.findFirst({
@@ -68,12 +81,14 @@ export class StockCountService {
   }
 
   /** A count and what has been typed into it so far. */
-  async get(branchId: string, id: string) {
+  async get(ctx: RequestContext, id: string) {
+    const branchId = ctx.branchId;
     const count = await this.prisma.stockCount.findFirst({
       where: { id, branchId },
       include: { lines: true },
     });
     if (!count) throw new NotFoundException('Count not found');
+    await this.access.assertMay(ctx.userId, branchId, count.storagePlaceId);
 
     const products = await this.products(branchId);
     const typed = new Map(count.lines.map((l) => [l.productId, l]));
@@ -131,7 +146,7 @@ export class StockCountService {
       await tx.stockCount.update({ where: { id: count.id }, data: { updatedAt: new Date() } });
     });
 
-    return this.get(ctx.branchId, id);
+    return this.get(ctx, id);
   }
 
   /**
@@ -208,13 +223,21 @@ export class StockCountService {
       });
     });
 
-    return this.get(ctx.branchId, id);
+    return this.get(ctx, id);
   }
 
   /** The counts this branch has made, newest first. */
-  list(branchId: string) {
+  async list(ctx: RequestContext) {
+    const branchId = ctx.branchId;
+    const allowed = await this.access.placesFor(ctx.userId, branchId);
+    return this.listFor(branchId, allowed);
+  }
+
+  private listFor(branchId: string, allowed: string[] | null) {
     return this.prisma.stockCount.findMany({
-      where: { branchId },
+      // A count of the whole branch (no place) belongs to whoever may work
+      // all of it; a narrowed person sees the counts of their own places.
+      where: { branchId, ...(allowed ? { storagePlaceId: { in: allowed } } : {}) },
       orderBy: { countedAt: 'desc' },
       take: 50,
       include: { storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } } },

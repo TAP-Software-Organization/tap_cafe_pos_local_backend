@@ -329,6 +329,7 @@ model Branch {
   orderReviews            OrderReview[]
   customerFavorites       CustomerFavorite[]
   storagePlaces           StoragePlace[]
+  storagePlaceAccess      StoragePlaceAccess[]
   stockProducts           StockProduct[]
   stockProductUnits       StockProductUnit[]
   stockRecipeLines        StockRecipeLine[]
@@ -381,12 +382,13 @@ model User {
   auditLogs                     AuditLog[]
   notifications                 Notification[]
 
-  storagePlacesResponsible StoragePlace[]  @relation("StoragePlaceResponsible")
-  supplyInvoicesCreated    SupplyInvoice[] @relation("SupplyInvoiceAuthor")
-  productionActsCreated    ProductionAct[] @relation("ProductionAuthor")
-  stockMovementsCreated    StockMovement[] @relation("StockMovementAuthor")
-  stockCountsCreated       StockCount[]    @relation("StockCountAuthor")
-  stockCountsPosted        StockCount[]    @relation("StockCountPoster")
+  storagePlacesResponsible StoragePlace[]       @relation("StoragePlaceResponsible")
+  storagePlaceAccess       StoragePlaceAccess[] @relation("StoragePlaceAccessUser")
+  supplyInvoicesCreated    SupplyInvoice[]      @relation("SupplyInvoiceAuthor")
+  productionActsCreated    ProductionAct[]      @relation("ProductionAuthor")
+  stockMovementsCreated    StockMovement[]      @relation("StockMovementAuthor")
+  stockCountsCreated       StockCount[]         @relation("StockCountAuthor")
+  stockCountsPosted        StockCount[]         @relation("StockCountPoster")
 
   @@map("users")
 }
@@ -1971,12 +1973,13 @@ model StoragePlace {
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  responsibleUser User?           @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
+  branch          Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  responsibleUser User?                @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
   movements       StockMovement[]
   supplyInvoices  SupplyInvoice[]
   productionActs  ProductionAct[]
   stockCounts     StockCount[]
+  access          StoragePlaceAccess[]
 
   @@map("storage_places")
 }
@@ -1989,6 +1992,31 @@ model StoragePlace {
 /// arrives from a production act. A dish stays in `dishes` — it carries a
 /// price, a photo and a place on the menu, which stock knows nothing about —
 /// and its recipe points here.
+/// Who may work a storage place (card #135).
+///
+/// No rows for a user means every place of their branch; rows mean exactly
+/// those. Empty is «everything», not «nothing» — a cafe that never assigns
+/// anything goes on as before, and an upgrade locks nobody out.
+///
+/// Not the same as [StoragePlace.responsibleUserId], which says whose name is
+/// on the stocktake. Signing for a place and being allowed into it are two
+/// different statements.
+model StoragePlaceAccess {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String   @map("branch_id") @db.Uuid
+  storagePlaceId String   @map("storage_place_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  storagePlace StoragePlace @relation(fields: [storagePlaceId], references: [id], onDelete: Cascade)
+  user         User         @relation("StoragePlaceAccessUser", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([storagePlaceId, userId], map: "storage_place_access_place_user_key")
+  @@index([userId, branchId], map: "storage_place_access_user_idx")
+  @@map("storage_place_access")
+}
+
 model StockProduct {
   id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId     String    @map("branch_id") @db.Uuid
