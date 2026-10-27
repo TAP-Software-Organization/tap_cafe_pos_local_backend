@@ -174,10 +174,20 @@ export class StockCatalogService {
     });
   }
 
+  /**
+   * The branch's storage places, each saying which warehouse it is in.
+   *
+   * A cafe with one warehouse never notices; a cafe with a cellar as well as
+   * a kitchen store would otherwise show a cook two lists of names with
+   * nothing to tell them apart (card #138).
+   */
   listPlaces(branchId: string) {
     return this.prisma.storagePlace.findMany({
       where: { branchId },
-      orderBy: [{ isDefault: 'desc' }, { nameEn: 'asc' }],
+      include: {
+        warehouse: { select: { id: true, nameEn: true, nameRu: true, nameTm: true } },
+      },
+      orderBy: [{ warehouse: { nameEn: 'asc' } }, { isDefault: 'desc' }, { nameEn: 'asc' }],
     });
   }
 
