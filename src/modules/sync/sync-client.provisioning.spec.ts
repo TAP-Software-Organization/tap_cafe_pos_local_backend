@@ -1,6 +1,6 @@
 import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { SyncClientService } from './sync-client.service';
 import type { SyncConfig } from './sync.config';
 
@@ -336,6 +336,51 @@ describe('SyncClientService provisioning file', () => {
       expect(() => bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')))).toThrow();
 
       expect(readFileSync(path, 'utf8')).toBe(before);
+    });
+
+    it('writes all of it even when the disk takes it in pieces', () => {
+      // A full disk can accept part of a write. Renaming that over the record
+      // would leave a box that reads as never bound.
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const writeSync = real.writeSync;
+      jest.spyOn(real, 'writeSync').mockImplementation((fd: any, data: any) =>
+        writeSync(fd, String(data).slice(0, 10)),
+      );
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(JSON.parse(readFileSync(path, 'utf8')).branchToken).toBe('new-one');
+    });
+
+    it('flushes the directory after the rename, or a power cut can undo it', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const open = jest.spyOn(real, 'openSync');
+      const rename = jest.spyOn(real, 'renameSync');
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      const dirOpen = open.mock.calls.findIndex(([p]) => p === dirname(path));
+      expect(dirOpen).toBeGreaterThanOrEqual(0);
+      expect(open.mock.invocationCallOrder[dirOpen]).toBeGreaterThan(rename.mock.invocationCallOrder[0]);
+    });
+
+    it('does not call the write failed if the directory will not flush', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const openSync = real.openSync;
+      jest.spyOn(real, 'openSync').mockImplementation((p: any, ...rest: any[]) => {
+        if (p === dirname(path)) throw Object.assign(new Error('nope'), { code: 'EINVAL' });
+        return openSync(p, ...rest);
+      });
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(JSON.parse(readFileSync(path, 'utf8')).branchToken).toBe('new-one');
     });
 
     it('is readable by the box alone, because it holds the sync token', () => {

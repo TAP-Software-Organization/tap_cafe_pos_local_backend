@@ -327,6 +327,22 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       fs.closeSync(fd);
     }
     fs.renameSync(temp, target);
+    this.flushDirectory(path.dirname(target));
+  }
+
+  /** The rename is not durable until the directory is. A failure is not a failed
+   *  write, which has already happened, and some filesystems refuse this. */
+  private flushDirectory(dir: string): void {
+    try {
+      const fd = fs.openSync(dir, 'r');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e: any) {
+      this.log.warn(`could not flush ${dir}: ${e?.message ?? e}`);
+    }
   }
 
   /**
