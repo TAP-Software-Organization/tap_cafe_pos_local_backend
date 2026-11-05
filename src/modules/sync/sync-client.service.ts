@@ -285,6 +285,25 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Does this box already speak for a branch, by either route: through the app,
+   * or the older way with the branch in its environment?
+   *
+   * The file alone cannot answer. A box can hold one with nothing but its node
+   * id, and an env-configured till has none at all. A record that is there but
+   * cannot be read counts as bound, so that damaging the file never opens a
+   * working box to being wiped.
+   */
+  isBound(): boolean {
+    if (this.cfg.branchId || this.cfg.branchToken) return true;
+    try {
+      const c = JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
+      return !!(c.branchId || c.branchToken);
+    } catch (e: any) {
+      return e?.code !== 'ENOENT';
+    }
+  }
+
+  /**
    * Decide what this box is called, once, and make it stick.
    *
    * Every box shipped so far answers to `local`. The server serves a box every

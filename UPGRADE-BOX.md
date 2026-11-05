@@ -205,6 +205,9 @@ GRANT SET ON PARAMETER session_replication_role TO pos_local;   -- PostgreSQL 15
 POST /setup/provision   { "username": "...", "password": "...", "branchId": "..." }
 ```
 Это стирает базу бокса и загружает снимок филиала, поэтому на уже работающем боксе — никогда.
+На новом боксе запрос идёт без входа: достаточно логина владельца. На уже привязанном боксе нужен
+ещё заголовок `Authorization: Bearer <токен>` сотрудника с правом `settings.manage`, иначе ответ 403.
+Не больше пяти неверных паролей на бокс за 15 минут, дальше ответ 429.
 Привязка ложится в `sync-config.json` и переживает перезапуски; `branchId` в ней должен
 существовать на сервере, иначе приложения увидят
 `LOCAL_BRANCH_ID it not a branch in this database`.
