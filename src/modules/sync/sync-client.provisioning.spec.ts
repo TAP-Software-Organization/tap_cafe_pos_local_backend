@@ -421,6 +421,10 @@ describe('SyncClientService provisioning file', () => {
     it('fixes a file an older build left open, as soon as the box starts', async () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
       process.env.SYNC_CONFIG_PATH = path;
+      // With its name already on it, so start-up has no reason to rewrite the
+      // file, which would tighten it by accident.
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...record, nodeId: 'till-1' }), 'utf8');
       chmodSync(path, 0o644);
 
       await new SyncClientService(engine, notify, images, cfgFor('client')).onModuleInit();
