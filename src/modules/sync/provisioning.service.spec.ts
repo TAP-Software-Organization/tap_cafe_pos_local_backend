@@ -112,4 +112,67 @@ describe('ProvisioningService, when a bind is refused', () => {
     expect(urls).toHaveLength(1);
     expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
   });
+
+  /// The box is one caller however many addresses the wifi hands out, so the
+  /// limit belongs to the box. Nothing here varies by caller: there is no
+  /// request in sight at this level, which is the point.
+  describe('how many passwords one box may try', () => {
+    const tryFive = async (service: ProvisioningService) => {
+      for (let i = 0; i < 5; i++) {
+        await expect(service.provision(attempt)).rejects.toMatchObject({ status: 401 });
+      }
+    };
+    const bindCalls = () => urls.filter((u) => u.includes('/auth/branch/provision')).length;
+
+    afterEach(() => jest.useRealTimers());
+
+    it('stops at five, without asking the server a sixth time', async () => {
+      const service = serviceWith(wrongPassword, undefined, {});
+      await tryFive(service);
+
+      const refused = await service.provision(attempt).catch((e) => e);
+
+      expect(refused.status).toBe(429);
+      expect(refused.message).toContain('15 минут');
+      expect(bindCalls()).toBe(5);
+    });
+
+    it('holds when the attempts arrive side by side', async () => {
+      const service = serviceWith(wrongPassword, undefined, {});
+
+      await Promise.allSettled(Array.from({ length: 20 }, () => service.provision(attempt)));
+
+      expect(bindCalls()).toBe(5);
+    });
+
+    it('lets the owner try again once the window has passed', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      const service = serviceWith(wrongPassword, undefined, {});
+      await tryFive(service);
+
+      jest.advanceTimersByTime(15 * 60 * 1000 + 1);
+
+      await expect(service.provision(attempt)).rejects.toMatchObject({ status: 401 });
+    });
+
+    it('does not count a link that dropped', async () => {
+      // Cafe LTE drops. Five of those must not lock the owner out of a box
+      // nobody has guessed at.
+      const service = serviceWith(() => {
+        throw new Error('ECONNRESET');
+      }, undefined, {});
+      for (let i = 0; i < 8; i++) {
+        await expect(service.provision(attempt)).rejects.toMatchObject({ status: 502 });
+      }
+    });
+
+    it('does not count a password the server accepted', async () => {
+      // The first pass of an owner with several branches, then the second
+      // once they pick: right password both times, so no guess at all.
+      const service = serviceWith(() => json(200, { choices: [{ id: 'b', name: 'Mado' }] }), undefined, {});
+      for (let i = 0; i < 8; i++) {
+        await expect(service.provision(attempt)).resolves.toMatchObject({ needsBranch: true });
+      }
+    });
+  });
 });

@@ -1,5 +1,7 @@
 import {
   BadGatewayException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   Logger,
@@ -22,6 +24,14 @@ export interface ProvisionRequest {
 /// refused bind on a server that has stopped responding.
 const TOKEN_CHECK_TIMEOUT_MS = 10_000;
 
+/// Passwords one box may try against the owner's account. Counted for the whole
+/// box, not per address: on the cafe wifi a new address costs nothing. Binding
+/// is a once-in-the-life-of-a-box job, so an owner who needs more than five
+/// tries in a quarter of an hour can wait; someone guessing gets under 500 a
+/// day. Held in memory, so a restart clears it.
+const BIND_ATTEMPTS = 5;
+const BIND_WINDOW_MS = 15 * 60 * 1000;
+
 /**
  * Binds this local box to a branch from the frontend. The owner signs in with
  * their remote username + password; we ask the remote to authenticate them and
@@ -31,6 +41,7 @@ const TOKEN_CHECK_TIMEOUT_MS = 10_000;
 @Injectable()
 export class ProvisioningService {
   private readonly log = new Logger(ProvisioningService.name);
+  private bindAttempts: number[] = [];
 
   constructor(
     private readonly client: SyncClientService,
@@ -43,6 +54,7 @@ export class ProvisioningService {
     if (!this.cfg.remoteUrl) {
       throw new BadGatewayException('REMOTE_SYNC_URL is not configured on this box');
     }
+    this.countBindAttempt();
     const url = `${this.cfg.remoteUrl}/auth/branch/provision`;
     let res: Response;
     try {
@@ -52,8 +64,12 @@ export class ProvisioningService {
         body: JSON.stringify({ phone: req.username, password: req.password, branchId: req.branchId }),
       });
     } catch (e: any) {
+      this.forgiveBindAttempt();
       throw new BadGatewayException(`Could not reach the server: ${e?.message ?? e}`);
     }
+    // Only a password the server turned down was a guess. Anything else tried
+    // nothing, and a bad link must not use up the owner's attempts.
+    if (res.status !== 401) this.forgiveBindAttempt();
 
     const body: any = await res.json().catch(() => ({}));
     // A refusal here is about the person, not this box: the route answers for
@@ -124,6 +140,25 @@ export class ProvisioningService {
       branchName: body.branchName,
       tenantName: body.tenantName ?? null,
     };
+  }
+
+  /** Counted before the password leaves the box, so requests sent side by side
+   *  cannot all slip past the limit while the first is still in flight. */
+  private countBindAttempt(): void {
+    const now = Date.now();
+    this.bindAttempts = this.bindAttempts.filter((at) => now - at < BIND_WINDOW_MS);
+    if (this.bindAttempts.length >= BIND_ATTEMPTS) {
+      // In Russian because the app shows it as it stands, under its own title.
+      throw new HttpException(
+        'Слишком много попыток привязки. Подождите 15 минут и попробуйте снова.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    this.bindAttempts.push(now);
+  }
+
+  private forgiveBindAttempt(): void {
+    this.bindAttempts.pop();
   }
 
   /**
