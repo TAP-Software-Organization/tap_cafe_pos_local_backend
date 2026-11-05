@@ -171,9 +171,9 @@ export class ProvisioningService {
    * mid-question all leave a working till syncing, because none of them says
    * anything about the binding.
    *
-   * `/sync/rows` is the read every box already makes, and looking up one row
-   * has no effect on the server. Anything else it answers, 404 included,
-   * means the token got through.
+   * `/sync/rows` is a read boxes already make: one row, ignored here, and no
+   * cursor moved. Anything else it answers, 404 included, means the token got
+   * through.
    */
   private async suspendIfTokenRefused(): Promise<void> {
     if (!this.cfg.branchToken) return;
