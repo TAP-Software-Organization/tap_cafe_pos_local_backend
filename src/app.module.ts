@@ -22,6 +22,7 @@ import { PaymentsModule } from './modules/payments/payments.module';
 import { PublicModule } from './modules/public/public.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
 import { SyncModule } from './modules/sync/sync.module';
+import { LicenceModule } from './modules/licence/licence.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { SyncModule } from './modules/sync/sync.module';
     PrismaModule,
     LocalBranchModule,
     JwtConfigModule,
+    LicenceModule,
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 100 }]),
     AuthModule,
     IamModule,
