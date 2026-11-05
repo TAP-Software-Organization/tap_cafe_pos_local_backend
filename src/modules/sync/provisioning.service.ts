@@ -1,13 +1,17 @@
 import {
   BadGatewayException,
+  ConflictException,
   HttpException,
   HttpStatus,
   Inject,
   Injectable,
   Logger,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
   PreconditionFailedException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { detached } from '../../common/detached';
 import { SyncClientService } from './sync-client.service';
 import { SyncEngineService } from './sync-engine.service';
 import { ImageMirrorService } from './image-mirror.service';
@@ -23,6 +27,17 @@ export interface ProvisionRequest {
 /// Long enough for a slow link, short enough not to hold the answer to a
 /// refused bind on a server that has stopped responding.
 const TOKEN_CHECK_TIMEOUT_MS = 10_000;
+/// Asking the server about the owner. A hung call must not hold the one bind
+/// that can run at a time.
+const OWNER_CHECK_TIMEOUT_MS = 30_000;
+/// How often a stopped box asks again when it got no answer at start-up. Boxes
+/// boot with the link down, and nobody is coming to reboot them.
+const SUSPENSION_RECHECK_MS = 5 * 60 * 1000;
+
+/// What the server says about the token, read strictly, because one of these
+/// stops a box for good. `alive` means the request got past the token check.
+/// `unknown` is everything that does not say either way.
+type TokenAnswer = { state: 'alive' | 'unknown' } | { state: 'refused'; reason: string };
 
 /// Passwords one box may try against the owner's account. Counted for the whole
 /// box, not per address: on the cafe wifi a new address costs nothing. Binding
@@ -39,9 +54,12 @@ const BIND_WINDOW_MS = 15 * 60 * 1000;
  * branch from zero — no env editing, no restart.
  */
 @Injectable()
-export class ProvisioningService {
+export class ProvisioningService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly log = new Logger(ProvisioningService.name);
   private bindAttempts: number[] = [];
+  /// One thing at a time may decide what this box is bound to. See provision().
+  private binding = false;
+  private recheckTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly client: SyncClientService,
@@ -50,7 +68,77 @@ export class ProvisioningService {
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
+  /**
+   * A box left stopped by an older build gets looked at again. v1.0.0 stopped a
+   * box on any refused password and a retyped password undid it; that retype
+   * now meets a guard, so a box stopped that way would never come back. If the
+   * server still accepts its token, nothing was ever wrong with the binding.
+   *
+   * Not awaited: Nest waits for this before the box listens, and a till must
+   * not wait on the internet to take orders.
+   */
+  onApplicationBootstrap(): void {
+    if (this.cfg.role !== 'client' || !this.cfg.enabled) return;
+    detached(this.log, 'suspension recheck', this.recheckSuspension());
+  }
+
+  onModuleDestroy(): void {
+    clearTimeout(this.recheckTimer);
+  }
+
+  private async recheckSuspension(): Promise<void> {
+    if (!this.client.suspendedReason()) return;
+    if (!this.cfg.remoteUrl || !this.cfg.branchToken) return;
+    if (!this.binding && (await this.settleSuspension())) return;
+    this.recheckTimer = setTimeout(
+      () => detached(this.log, 'suspension recheck', this.recheckSuspension()),
+      SUSPENSION_RECHECK_MS,
+    );
+    this.recheckTimer.unref();
+  }
+
+  /** Returns false when the server gave no clear answer. Holds the bind lock,
+   *  because restarting sync under a bind in progress would sync into a wipe. */
+  private async settleSuspension(): Promise<boolean> {
+    this.binding = true;
+    try {
+      const answer = await this.askAboutToken();
+      if (answer.state === 'unknown') return false;
+      if (answer.state === 'refused') {
+        this.log.error(`this box stays stopped, the server refused its token (${answer.reason})`);
+        return true;
+      }
+      this.log.warn('the server still accepts this box\'s token — lifting the stop and syncing again');
+      this.client.liftSuspension();
+      await this.client.start();
+      return true;
+    } finally {
+      this.binding = false;
+    }
+  }
+
+  /**
+   * One at a time. A bind takes minutes and ends by writing a token, so a
+   * second one running alongside it can do real damage: a stray wrong password
+   * checks the token this bind has just replaced, gets 410 and stops the new
+   * binding; and when the till gives up and the owner retries, the server
+   * issues a second token and the first can reach the disk last. Refused ahead
+   * of the attempt count, because it tried no password.
+   */
   async provision(req: ProvisionRequest) {
+    if (this.binding) {
+      // In Russian because the app shows it as it stands, under its own title.
+      throw new ConflictException('Касса уже привязывается. Подождите пару минут и обновите экран.');
+    }
+    this.binding = true;
+    try {
+      return await this.bind(req);
+    } finally {
+      this.binding = false;
+    }
+  }
+
+  private async bind(req: ProvisionRequest) {
     if (!this.cfg.remoteUrl) {
       throw new BadGatewayException('REMOTE_SYNC_URL is not configured on this box');
     }
@@ -62,6 +150,7 @@ export class ProvisioningService {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: req.username, password: req.password, branchId: req.branchId }),
+        signal: AbortSignal.timeout(OWNER_CHECK_TIMEOUT_MS),
       });
     } catch (e: any) {
       this.forgiveBindAttempt();
@@ -145,7 +234,9 @@ export class ProvisioningService {
   /** Counted before the password leaves the box, so requests sent side by side
    *  cannot all slip past the limit while the first is still in flight. */
   private countBindAttempt(): void {
-    const now = Date.now();
+    // Not Date.now(): box clocks have been hours off, and a clock put right
+    // must not hand out a fresh set of attempts.
+    const now = performance.now();
     this.bindAttempts = this.bindAttempts.filter((at) => now - at < BIND_WINDOW_MS);
     if (this.bindAttempts.length >= BIND_ATTEMPTS) {
       // In Russian because the app shows it as it stands, under its own title.
@@ -161,35 +252,53 @@ export class ProvisioningService {
     this.bindAttempts.pop();
   }
 
-  /**
-   * Is the binding this box holds still in force? Asked after a refused bind,
-   * and the only thing that can suspend sync from here.
-   *
-   * It stops the box only when the server turns down the box's own token:
-   * 401 once it is revoked, 410 once another box has taken the branch. A
-   * mistyped password, a server having a bad minute or a link that drops
-   * mid-question all leave a working till syncing, because none of them says
-   * anything about the binding.
-   *
-   * `/sync/rows` is a read boxes already make: one row, ignored here, and no
-   * cursor moved. Anything else it answers, 404 included, means the token got
-   * through.
-   */
+  /** After a refused bind: stop only if the server refuses this box's own token. */
   private async suspendIfTokenRefused(): Promise<void> {
-    if (!this.cfg.branchToken) return;
+    const answer = await this.askAboutToken();
+    if (answer.state === 'refused') await this.client.suspendAfterRefusedBinding(answer.reason);
+  }
+
+  /**
+   * Is the binding this box holds still in force? This is what can stop a box
+   * for good, and the only thing that can lift that.
+   *
+   * A 401 is asked twice, because a single one proves little: a proxy or a
+   * half-deployed gateway can give one, and there is nobody on site to undo it.
+   */
+  private async askAboutToken(): Promise<TokenAnswer> {
+    if (!this.cfg.branchToken) return { state: 'unknown' };
+    const first = await this.tokenCheck();
+    if (first.state !== 'refused' || !first.reason.startsWith('401')) return first;
+    return this.tokenCheck();
+  }
+
+  /**
+   * One `/sync/rows` lookup, a read boxes already make: one row, ignored here,
+   * and no cursor moved.
+   *
+   * Only the gateway's own words count as a refusal: `invalid sync token` on a
+   * 401 and `REPLACED` on a 410. Redirects are not followed, because `fetch`
+   * drops the Authorization header when one crosses to another host, and the
+   * real gateway would then answer a healthy token with exactly that 401. The
+   * sync domain is being moved, so this is not hypothetical.
+   */
+  private async tokenCheck(): Promise<TokenAnswer> {
     const query = `table=branches&id=${encodeURIComponent(this.cfg.branchId ?? '')}`;
     try {
       const res = await fetch(`${this.cfg.remoteUrl}/sync/rows?${query}`, {
         headers: { Authorization: `Bearer ${this.cfg.branchToken}` },
+        redirect: 'manual',
         signal: AbortSignal.timeout(TOKEN_CHECK_TIMEOUT_MS),
       });
-      if (res.status !== 401 && res.status !== 410) return;
+      if (res.ok || res.status === 400 || res.status === 404) return { state: 'alive' };
       const body: any = await res.json().catch(() => ({}));
-      await this.client.suspendAfterRefusedBinding(
-        body?.message ? `${res.status}: ${body.message}` : `HTTP ${res.status}`,
-      );
+      const refused =
+        (res.status === 401 && body?.message === 'invalid sync token') ||
+        (res.status === 410 && body?.code === 'REPLACED');
+      return refused ? { state: 'refused', reason: `${res.status}: ${body.message}` } : { state: 'unknown' };
     } catch (e: any) {
       this.log.warn(`could not check this box's sync token: ${e?.message ?? e}`);
+      return { state: 'unknown' };
     }
   }
 

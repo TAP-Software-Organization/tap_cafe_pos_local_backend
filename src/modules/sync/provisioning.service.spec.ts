@@ -1,3 +1,6 @@
+import { createServer } from 'http';
+import type { RequestListener } from 'http';
+import type { AddressInfo } from 'net';
 import { ProvisioningService } from './provisioning.service';
 import type { SyncConfig } from './sync.config';
 
@@ -14,7 +17,13 @@ describe('ProvisioningService, when a bind is refused', () => {
   const wrongPassword = () => json(401, { message: 'Invalid credentials' });
   const tokenAlive = () => json(200, { entry: null });
 
-  let client: { suspendAfterRefusedBinding: jest.Mock; stop: jest.Mock };
+  let client: {
+    suspendAfterRefusedBinding: jest.Mock;
+    stop: jest.Mock;
+    suspendedReason: jest.Mock;
+    liftSuspension: jest.Mock;
+    start: jest.Mock;
+  };
   let urls: string[];
 
   /// A service against a scripted server. Each answer can be a function, so a
@@ -38,7 +47,13 @@ describe('ProvisioningService, when a bind is refused', () => {
 
   beforeEach(() => {
     urls = [];
-    client = { suspendAfterRefusedBinding: jest.fn(), stop: jest.fn() };
+    client = {
+      suspendAfterRefusedBinding: jest.fn(),
+      stop: jest.fn(),
+      suspendedReason: jest.fn().mockReturnValue(null),
+      liftSuspension: jest.fn(),
+      start: jest.fn().mockResolvedValue('started'),
+    };
   });
   afterEach(() => {
     global.fetch = realFetch;
@@ -124,7 +139,10 @@ describe('ProvisioningService, when a bind is refused', () => {
     };
     const bindCalls = () => urls.filter((u) => u.includes('/auth/branch/provision')).length;
 
-    afterEach(() => jest.useRealTimers());
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
 
     it('stops at five, without asking the server a sixth time', async () => {
       const service = serviceWith(wrongPassword, undefined, {});
@@ -137,12 +155,15 @@ describe('ProvisioningService, when a bind is refused', () => {
       expect(bindCalls()).toBe(5);
     });
 
-    it('holds when the attempts arrive side by side', async () => {
+    it('does not lose count when the box clock is put right', async () => {
+      // Box clocks have been hours off. Moving one forward must not read as
+      // the window having passed.
       const service = serviceWith(wrongPassword, undefined, {});
+      await tryFive(service);
 
-      await Promise.allSettled(Array.from({ length: 20 }, () => service.provision(attempt)));
+      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 3600 * 1000);
 
-      expect(bindCalls()).toBe(5);
+      await expect(service.provision(attempt)).rejects.toMatchObject({ status: 429 });
     });
 
     it('lets the owner try again once the window has passed', async () => {
@@ -175,4 +196,284 @@ describe('ProvisioningService, when a bind is refused', () => {
       }
     });
   });
+
+  it('does not wait forever on the server', async () => {
+    const service = serviceWith(() => json(200, { choices: [] }), undefined, {});
+
+    await service.provision(attempt);
+
+    const [, init] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  /// A bind takes minutes and ends by writing a token; a second one running
+  /// beside it can write an older token last, or check one just replaced.
+  describe('two binds at once', () => {
+    /// A server holding the first request open until the test lets it go.
+    const heldBind = () => {
+      let release: (r: Response) => void = () => undefined;
+      const held = new Promise<Response>((r) => (release = r));
+      global.fetch = jest.fn((url: string) => {
+        urls.push(url);
+        return url.includes('/auth/branch/provision') ? held : Promise.resolve(tokenAlive());
+      }) as unknown as typeof fetch;
+      return release;
+    };
+    const service = () =>
+      new ProvisioningService(client as any, {} as any, {} as any, {
+        remoteUrl: 'https://cloud.test/api',
+        branchToken: 'in-force',
+      } as SyncConfig);
+
+    it('turns the second away before it reaches the server', async () => {
+      const release = heldBind();
+      const box = service();
+      const first = box.provision(attempt);
+
+      await expect(box.provision(attempt)).rejects.toMatchObject({ status: 409 });
+
+      release(wrongPassword());
+      await expect(first).rejects.toMatchObject({ status: 401 });
+      expect(urls.filter((u) => u.includes('/auth/branch/provision'))).toHaveLength(1);
+    });
+
+    it('does not check the old token under a bind in progress', async () => {
+      const release = heldBind();
+      const box = service();
+      const first = box.provision(attempt);
+
+      await box.provision(attempt).catch(() => undefined);
+
+      expect(urls.some((u) => u.includes('/sync/rows'))).toBe(false);
+      expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+      release(json(200, { choices: [] }));
+      await first;
+    });
+
+    it('does not use up an attempt, because it tried no password', async () => {
+      const release = heldBind();
+      const box = service();
+      const first = box.provision(attempt);
+      for (let i = 0; i < 20; i++) await box.provision(attempt).catch(() => undefined);
+      release(json(200, { choices: [] }));
+      await first;
+
+      global.fetch = jest.fn(async () => wrongPassword()) as unknown as typeof fetch;
+      await expect(box.provision(attempt)).rejects.toMatchObject({ status: 401 });
+    });
+
+    it('frees the box when a bind fails', async () => {
+      const box = serviceWith(() => {
+        throw new Error('ECONNRESET');
+      });
+
+      await expect(box.provision(attempt)).rejects.toMatchObject({ status: 502 });
+      await expect(box.provision(attempt)).rejects.toMatchObject({ status: 502 });
+    });
+  });
+
+  /// A permanent stop must rest on the gateway's own words. Everything here is
+  /// an answer that looks like a refusal and is not one.
+  describe('what does not count as a refused token', () => {
+    const refusedBind = wrongPassword;
+
+    it.each([
+      ['a bare 401 with no body', () => new Response('', { status: 401 })],
+      ['a 401 from something other than the sync check', () => json(401, { message: 'Unauthorized' })],
+      ['a 410 that is not the box being replaced', () => json(410, { message: 'Gone' })],
+      ['a redirect', () => new Response(null, { status: 301, headers: { location: 'https://new.test/' } })],
+      ['a 429', () => json(429, { message: 'Too Many Requests' })],
+    ])('%s', async (_what, token) => {
+      const service = serviceWith(refusedBind, token);
+
+      await expect(service.provision(attempt)).rejects.toMatchObject({ status: 401 });
+
+      expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+    });
+
+    it('a single 401 that does not repeat', async () => {
+      const answers = [json(401, { message: 'invalid sync token' }), tokenAlive()];
+      const service = serviceWith(refusedBind, () => answers.shift()!);
+
+      await expect(service.provision(attempt)).rejects.toMatchObject({ status: 401 });
+
+      expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+    });
+
+    it('a 401 from behind a redirect to another host, against real sockets', async () => {
+      // The live case: pos.shuglabilim.com sending boxes to its new name.
+      // `fetch` drops Authorization across hosts, so the real gateway refuses
+      // a healthy token. Two local servers, because a stub cannot show that.
+      global.fetch = realFetch;
+      const gateway = await serveOn((_req, res) => {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'invalid sync token', error: 'Unauthorized', statusCode: 401 }));
+      });
+      const oldHost = await serveOn((req, res) => {
+        if (req.url?.startsWith('/auth/')) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Invalid credentials' }));
+          return;
+        }
+        res.writeHead(301, { location: `${gateway.url}${req.url}` });
+        res.end();
+      });
+      try {
+        const service = new ProvisioningService(client as any, {} as any, {} as any, {
+          remoteUrl: oldHost.url,
+          branchToken: 'in-force',
+        } as SyncConfig);
+
+        await expect(service.provision(attempt)).rejects.toMatchObject({ status: 401 });
+
+        expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+      } finally {
+        await gateway.close();
+        await oldHost.close();
+      }
+    });
+  });
+
+  /// What boxes stopped by v1.0.0 wake up to. There a retyped password undid a
+  /// mistyped one; here the retype meets a guard, so this is their way back.
+  describe('a box that starts up stopped', () => {
+    const fiveMinutes = 5 * 60 * 1000;
+    const stoppedBox = (token: () => Response, cfg: Partial<SyncConfig> = {}) => {
+      client.suspendedReason.mockReturnValue('401: Invalid phone or password');
+      global.fetch = jest.fn(async (url: string) => {
+        urls.push(url);
+        return token();
+      }) as unknown as typeof fetch;
+      return new ProvisioningService(client as any, {} as any, {} as any, {
+        role: 'client',
+        enabled: true,
+        remoteUrl: 'https://cloud.test/api',
+        branchToken: 'in-force',
+        branchId: 'branch-1',
+        ...cfg,
+      } as SyncConfig);
+    };
+    /// Lets the detached check run to its end.
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    let box: ProvisioningService | undefined;
+    afterEach(() => {
+      box?.onModuleDestroy();
+      box = undefined;
+      jest.useRealTimers();
+    });
+
+    it('lifts the stop and syncs again if the server still accepts its token', async () => {
+      box = stoppedBox(tokenAlive);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.liftSuspension).toHaveBeenCalled();
+      expect(client.start).toHaveBeenCalled();
+    });
+
+    it('stays stopped if the token really was revoked', async () => {
+      box = stoppedBox(() => json(401, { message: 'invalid sync token' }));
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+      expect(client.start).not.toHaveBeenCalled();
+    });
+
+    it('stays stopped if another box took the branch', async () => {
+      box = stoppedBox(() => json(410, { code: 'REPLACED', message: 'Another device' }));
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+    });
+
+    it('asks again later when it started with no link', async () => {
+      // A one-shot check would leave a box that booted offline stopped until
+      // somebody reboots it, which is the site visit this exists to avoid.
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      let online = false;
+      box = stoppedBox(() => {
+        if (!online) throw new Error('ENETUNREACH');
+        return tokenAlive();
+      });
+
+      box.onApplicationBootstrap();
+      await settle();
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+
+      online = true;
+      await jest.advanceTimersByTimeAsync(fiveMinutes);
+      await settle();
+
+      expect(client.liftSuspension).toHaveBeenCalled();
+    });
+
+    it('does not take a 502 as the token being fine', async () => {
+      box = stoppedBox(() => json(502, { message: 'Bad gateway' }));
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+    });
+
+    it('does not hold up the box while it asks', () => {
+      box = stoppedBox(tokenAlive);
+
+      expect(box.onApplicationBootstrap()).toBeUndefined();
+    });
+
+    it('leaves alone a box that is not stopped', async () => {
+      box = stoppedBox(tokenAlive);
+      client.suspendedReason.mockReturnValue(null);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(urls).toEqual([]);
+    });
+
+    it('does not restart sync under a bind in progress', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      let release: (r: Response) => void = () => undefined;
+      const held = new Promise<Response>((r) => (release = r));
+      client.suspendedReason.mockReturnValue('401: Invalid phone or password');
+      global.fetch = jest.fn((url: string) => {
+        urls.push(url);
+        return url.includes('/auth/branch/provision') ? held : Promise.resolve(tokenAlive());
+      }) as unknown as typeof fetch;
+      box = new ProvisioningService(client as any, {} as any, {} as any, {
+        role: 'client',
+        enabled: true,
+        remoteUrl: 'https://cloud.test/api',
+        branchToken: 'in-force',
+      } as SyncConfig);
+      const bind = box.provision(attempt);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.start).not.toHaveBeenCalled();
+      release(json(200, { choices: [] }));
+      await bind;
+    });
+  });
 });
+
+/// A throwaway HTTP server on a port of its own, which to `fetch` is another host.
+async function serveOn(
+  handler: RequestListener,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer(handler);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise((r) => server.close(() => r())),
+  };
+}
