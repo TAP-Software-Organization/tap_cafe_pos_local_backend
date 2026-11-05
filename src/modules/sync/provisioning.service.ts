@@ -18,6 +18,10 @@ export interface ProvisionRequest {
   branchId?: string;
 }
 
+/// Long enough for a slow link, short enough not to hold the answer to a
+/// refused bind on a server that has stopped responding.
+const TOKEN_CHECK_TIMEOUT_MS = 10_000;
+
 /**
  * Binds this local box to a branch from the frontend. The owner signs in with
  * their remote username + password; we ask the remote to authenticate them and
@@ -52,17 +56,10 @@ export class ProvisioningService {
     }
 
     const body: any = await res.json().catch(() => ({}));
-    // The server answered and refused. Not the same as not reaching it: a box
-    // that cannot see the server is already not syncing and will be fine when
-    // the link returns, whereas this box has been told, by the server, that
-    // the binding it is asking for is not its own. It stops speaking for the
-    // branch it still holds until that is settled — which is the half of the
-    // 8 October incident that happened on this side.
-    if (!res.ok) {
-      await this.client.suspendAfterRefusedBinding(
-        body?.message ? `${res.status}: ${body.message}` : `HTTP ${res.status}`,
-      );
-    }
+    // A refusal here is about the person, not this box: the route answers for
+    // the password and never sees the token this box syncs with. So it decides
+    // nothing on its own, and the token is what gets asked.
+    if (!res.ok) await this.suspendIfTokenRefused();
     if (res.status === 401) throw new UnauthorizedException(body?.message ?? 'Invalid username or password');
     if (!res.ok) throw new BadGatewayException(body?.message ?? `Provisioning failed (${res.status})`);
 
@@ -127,6 +124,38 @@ export class ProvisioningService {
       branchName: body.branchName,
       tenantName: body.tenantName ?? null,
     };
+  }
+
+  /**
+   * Is the binding this box holds still in force? Asked after a refused bind,
+   * and the only thing that can suspend sync from here.
+   *
+   * It stops the box only when the server turns down the box's own token:
+   * 401 once it is revoked, 410 once another box has taken the branch. A
+   * mistyped password, a server having a bad minute or a link that drops
+   * mid-question all leave a working till syncing, because none of them says
+   * anything about the binding.
+   *
+   * `/sync/rows` is the read every box already makes, and looking up one row
+   * has no effect on the server. Anything else it answers, 404 included,
+   * means the token got through.
+   */
+  private async suspendIfTokenRefused(): Promise<void> {
+    if (!this.cfg.branchToken) return;
+    const query = `table=branches&id=${encodeURIComponent(this.cfg.branchId ?? '')}`;
+    try {
+      const res = await fetch(`${this.cfg.remoteUrl}/sync/rows?${query}`, {
+        headers: { Authorization: `Bearer ${this.cfg.branchToken}` },
+        signal: AbortSignal.timeout(TOKEN_CHECK_TIMEOUT_MS),
+      });
+      if (res.status !== 401 && res.status !== 410) return;
+      const body: any = await res.json().catch(() => ({}));
+      await this.client.suspendAfterRefusedBinding(
+        body?.message ? `${res.status}: ${body.message}` : `HTTP ${res.status}`,
+      );
+    } catch (e: any) {
+      this.log.warn(`could not check this box's sync token: ${e?.message ?? e}`);
+    }
   }
 
   /** Pull the branch snapshot from the remote sync surface. Returns null if the

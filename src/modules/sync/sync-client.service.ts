@@ -192,19 +192,22 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The server was asked to bind this box to a branch and said no. Stop
-   * syncing until it says yes.
+   * The server has turned down the binding this box holds: its token was
+   * revoked, or another box took the branch. Stop syncing until it is bound
+   * again.
    *
-   * Someone standing at this till is telling it that it is not the box it
-   * thinks it is. Until that is settled it must not go on speaking for the
-   * branch it used to hold: on 8 October a box in exactly this state — a
-   * refused binding, and a database that had been re-seeded under it — pushed
-   * demo rows over a real cafe's tenant and branch on the server.
+   * It must not go on speaking for a branch that is no longer its own: on
+   * 8 October a box in exactly this state, on a database that had been
+   * re-seeded under it, pushed demo rows over a real cafe's tenant and branch
+   * on the server.
    *
-   * The token is kept, not deleted. It is the only way back to that branch if
-   * the refusal was a mistyped password, and the operator standing there will
-   * simply try again. The till itself keeps working; only the conversation
-   * with the server is paused.
+   * A refused password is not a reason to be here. {@link ProvisioningService}
+   * checks the token first, because a guess at the owner's password says
+   * nothing about the box.
+   *
+   * The token is kept, not deleted. It is the only record of which branch this
+   * box was serving. The till itself keeps working; only the conversation with
+   * the server is paused.
    *
    * Written down, because a suspension that a restart undoes is not a
    * suspension — the box would come back up pushing.

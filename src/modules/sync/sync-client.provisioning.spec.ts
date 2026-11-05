@@ -177,8 +177,8 @@ describe('SyncClientService provisioning file', () => {
   ///
   /// On 8 October one in exactly this state — refused binding, database
   /// re-seeded under it — pushed demo rows over a real cafe's tenant and
-  /// branch. The token is kept: a refusal is often a mistyped password, and
-  /// the way back must not be thrown away with it.
+  /// branch. The token is kept: it is the only record of which branch this
+  /// was. A refused password never reaches this; see provisioning.service.spec.
   describe('a box told it is not the box it thinks it is', () => {
     it('stops syncing, and says why', async () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
@@ -195,7 +195,7 @@ describe('SyncClientService provisioning file', () => {
       process.env.SYNC_CONFIG_PATH = path;
       const client = new SyncClientService(engine, notify, images, cfgFor('client'));
 
-      await client.suspendAfterRefusedBinding('401: wrong password');
+      await client.suspendAfterRefusedBinding('401: invalid sync token');
 
       const onDisk = JSON.parse(readFileSync(path, 'utf8'));
       expect(onDisk.branchId).toBe('11111111-1111-4111-8111-111111111111');
@@ -253,7 +253,7 @@ describe('SyncClientService provisioning file', () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
       process.env.SYNC_CONFIG_PATH = path;
       const client = new SyncClientService(engine, notify, images, cfgFor('client'));
-      await client.suspendAfterRefusedBinding('401: wrong password');
+      await client.suspendAfterRefusedBinding('401: invalid sync token');
 
       client.applyProvisionedConfig({
         branchId: '22222222-2222-4222-8222-222222222222',
