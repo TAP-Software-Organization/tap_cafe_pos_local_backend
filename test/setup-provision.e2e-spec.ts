@@ -1,5 +1,5 @@
 import request from 'supertest';
-import { rmSync, writeFileSync } from 'fs';
+import { chmodSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { AppFixture } from './app-fixture';
@@ -73,6 +73,7 @@ describe('binding a box', () => {
     // A fresh count for every test: the limit has its own spec, and five
     // requests across this file must not trip it.
     (fixture.app.get(ProvisioningService) as any).bindAttempts = [];
+    jest.restoreAllMocks();
   });
   afterEach(() => {
     global.fetch = realFetch;
@@ -128,6 +129,8 @@ describe('binding a box', () => {
       const res = await provision().expect(403);
 
       expect(res.body.message).toContain('уже привязана');
+      // Promising a fix the till may not have yet would send people looking.
+      expect(res.body.message).toContain('владельцу');
     });
 
     it('refuses a token that does not verify', async () => {
@@ -175,9 +178,88 @@ describe('binding a box', () => {
       await provision().expect(403);
     });
 
-    it('a record that cannot be read, so a damaged file does not open the box', async () => {
-      writeFileSync(configPath, '{"branchId":"half-writ');
+    it('a record the box has no permission to read, which may be perfectly good', async () => {
+      writeFileSync(configPath, JSON.stringify({ branchId: world.branchId }));
+      chmodSync(configPath, 0o000);
 
+      await provision().expect(403);
+    });
+  });
+
+  describe('a till whose record a power cut left empty or half written', () => {
+    // It has staff, but it no longer knows its branch, so nobody can log in.
+    // The app sends it to the setup screen, and that has to be a way out.
+    for (const [what, contents] of [
+      ['empty', ''],
+      ['half written', '{"branchId":"half-writ'],
+      ['the word null', 'null'],
+    ]) {
+      it(`binds again from the setup screen with no token: ${what}`, async () => {
+        writeFileSync(configPath, contents);
+        cloudAcceptsPassword();
+
+        const status = await request(fixture.app.getHttpServer()).get('/setup/status').expect(200);
+        expect(status.body.provisioned).toBe(false);
+
+        const res = await provision().expect(201);
+        expect(res.body.needsBranch).toBe(true);
+      });
+    }
+
+    it('still answers to the password, which is what stands in the way now', async () => {
+      writeFileSync(configPath, '');
+      cloudRefusesPassword();
+
+      await provision().expect(401);
+    });
+  });
+
+  describe('a box that has been stopped', () => {
+    const stopped = () =>
+      writeFileSync(
+        configPath,
+        JSON.stringify({ branchId: world.branchId, branchToken: 'revoked', suspended: '401: invalid sync token' }),
+      );
+
+    it('can be bound again with no token, which is the way out of being stopped', async () => {
+      stopped();
+      cloudAcceptsPassword();
+
+      const res = await provision().expect(201);
+
+      expect(res.body.needsBranch).toBe(true);
+    });
+
+    it('still needs the owner password', async () => {
+      stopped();
+      cloudRefusesPassword();
+
+      await provision().expect(401);
+    });
+
+    it('a box a mistyped password stopped on v1.0.0 comes back, and is closed again', async () => {
+      // The whole journey on a real record: the stop on disk is the one v1.0.0
+      // wrote, the server still accepts the token, and once the box has lifted
+      // it the route is back behind the login.
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          branchId: world.branchId,
+          branchToken: 'in-force',
+          suspended: '401: Invalid phone or password',
+        }),
+      );
+      cfg.branchToken = 'in-force';
+      const client = fixture.app.get(SyncClientService);
+      const start = jest.spyOn(client, 'start').mockResolvedValue('started');
+      cloudRefusesPassword();
+
+      const boxes = fixture.app.get(ProvisioningService);
+      boxes.onApplicationBootstrap();
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(client.suspendedReason()).toBeNull();
+      expect(start).toHaveBeenCalled();
       await provision().expect(403);
     });
   });

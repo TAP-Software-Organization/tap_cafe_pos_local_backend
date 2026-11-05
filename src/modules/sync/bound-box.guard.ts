@@ -16,7 +16,7 @@ import { SyncClientService } from './sync-client.service';
  * is what the route checks, so the door stays open and the worst a stranger on
  * the wifi can do is use up the five attempts for a quarter of an hour. Once a
  * box is bound, a successful bind wipes a working cafe, and it takes
- * `settings.manage` to get that far.
+ * `settings.manage` to get that far, unless the box is already stopped.
  *
  * Put the permission on the route with `@RequirePermission`, as anywhere else.
  */
@@ -40,7 +40,7 @@ export class BoundBoxGuard implements CanActivate {
     if (!request.headers.authorization) {
       throw new ForbiddenException(
         'Эта касса уже привязана к филиалу. Перепривязать её может только вошедший ' +
-          'сотрудник с правом управления настройками. Обновите приложение или обратитесь в поддержку.',
+          'сотрудник с правом управления настройками. Обратитесь к владельцу.',
       );
     }
 
@@ -52,13 +52,24 @@ export class BoundBoxGuard implements CanActivate {
   }
 
   /**
-   * True for a box that was never bound, and for a bound one with nobody left
-   * on it. The second is a re-bind that wiped the box and then failed to load
-   * the new branch: the old binding is still on disk, no one can sign in to
-   * get a token, and retrying is the only way back without shell access.
+   * The cases where no token can be asked for.
+   *
+   * Never bound: no staff exist yet. Bound with nobody left on it: a re-bind
+   * wiped the box and then failed to load the new branch, so no one can sign in
+   * to get a token, and retrying is the only way back without shell access.
+   *
+   * Stopped: the server refused this box's token, so it is not syncing and
+   * being bound again is the way out. That box still holds a cafe's data, so a
+   * correct owner password wipes it here, exactly as it did on every box in
+   * v1.0.0. A guest gains nothing else from this. A wrong password cannot change
+   * anything on a box that is already stopped, the attempt limit still applies,
+   * and a guest cannot put a healthy box in this state: only a refusal of the
+   * box's own token does that, and on a bound box the request has to get past
+   * this guard before anything asks about the token.
    */
   private async nothingToProtect(): Promise<boolean> {
     if (!this.client.isBound()) return true;
+    if (this.client.suspendedReason() !== null) return true;
     return (await this.prisma.user.count({ where: { isActive: true } })) === 0;
   }
 }
