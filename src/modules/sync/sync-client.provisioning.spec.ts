@@ -338,14 +338,47 @@ describe('SyncClientService provisioning file', () => {
       expect(readFileSync(path, 'utf8')).toBe(before);
     });
 
-    it('keeps the permissions someone put on it', () => {
+    it('is readable by the box alone, because it holds the sync token', () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
       process.env.SYNC_CONFIG_PATH = path;
-      chmodSync(path, 0o600);
+      chmodSync(path, 0o644);
 
       bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
 
       expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('does not inherit a loose mode from a temp file a crash left behind', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const leftover = `${path}.${process.pid}.tmp`;
+      writeFileSync(leftover, 'half', { mode: 0o644 });
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('fixes a file an older build left open, as soon as the box starts', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      chmodSync(path, 0o644);
+
+      await new SyncClientService(engine, notify, images, cfgFor('client')).onModuleInit();
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('starts anyway if the file cannot be changed', async () => {
+      process.env.SYNC_CONFIG_PATH = configWith('11111111-1111-4111-8111-111111111111', 'f');
+      jest.spyOn(jest.requireActual('fs'), 'chmodSync').mockImplementation(() => {
+        throw Object.assign(new Error('not yours'), { code: 'EPERM' });
+      });
+      const cfg = cfgFor('client');
+
+      await new SyncClientService(engine, notify, images, cfg).onModuleInit();
+
+      expect(cfg.branchToken).toBe('f');
     });
   });
 

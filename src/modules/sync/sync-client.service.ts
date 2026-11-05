@@ -61,6 +61,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // as the server that found such a file in its working directory would take
     // all four as its own, and serve the estate while believing it was a till.
     // Its own env is the only thing that should speak for it.
+    if (this.cfg.role === 'client') this.tightenConfigFile();
     if (this.cfg.role === 'client') this.loadPersistedConfig();
     if (this.cfg.role === 'client') await this.settleNodeIdentity();
 
@@ -310,14 +311,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   /**
    * Replace the record whole or not at all. Written beside it, flushed, then
    * renamed over it, so a power cut leaves the old file or the new one and
-   * never half of either. The file's permissions are carried over.
+   * never half of either. It holds the sync token, so only the box may read it.
+   * The fchmod is there for a temp file left by a crash, which keeps its mode
+   * when opened again.
    */
   private writeConfig(contents: object): void {
     const target = this.configPath();
     const temp = `${target}.${process.pid}.tmp`;
-    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o644;
-    const fd = fs.openSync(temp, 'w', mode);
+    const fd = fs.openSync(temp, 'w', 0o600);
     try {
+      fs.fchmodSync(fd, 0o600);
       fs.writeSync(fd, JSON.stringify(contents, null, 2));
       fs.fsyncSync(fd);
     } finally {
@@ -377,6 +380,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   private configPath(): string {
     return process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+  }
+
+  /** Files written by older builds are readable by every user on the machine.
+   *  A failure here is logged and nothing more: it must not keep a till down. */
+  private tightenConfigFile(): void {
+    try {
+      fs.chmodSync(this.configPath(), 0o600);
+    } catch (e: any) {
+      if (e?.code !== 'ENOENT') this.log.warn(`could not restrict sync-config.json: ${e?.message ?? e}`);
+    }
   }
 
   private loadPersistedConfig() {
