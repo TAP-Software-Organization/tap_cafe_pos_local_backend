@@ -422,6 +422,94 @@ describe('ProvisioningService, when a bind is refused', () => {
       expect(client.liftSuspension).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['a proxy 404 page', () => new Response('<html>not found</html>', { status: 404 })],
+      ['a JSON 404 that is not this route', () => json(404, { message: 'Cannot GET /x' })],
+      ['a proxy 400 page', () => new Response('<html>bad</html>', { status: 400 })],
+      ['a 400 about something else', () => json(400, { message: 'Bad Request' })],
+      ['a 200 stub page', () => new Response('<html>ok</html>', { status: 200 })],
+      ['a 200 with another shape', () => json(200, { status: 'ok' })],
+    ])('does not take %s as the token being fine', async (_what, token) => {
+      box = stoppedBox(token);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.start).not.toHaveBeenCalled();
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a found row', () => json(200, { entry: { table: 'branches' } })],
+      ['the row route finding nothing', () => json(404, { message: 'no such row', statusCode: 404 })],
+      ['the row route asking for an id', () => json(400, { message: 'table and id (or pk) are required' })],
+    ])('takes %s as the token being fine', async (_what, token) => {
+      box = stoppedBox(token);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.liftSuspension).toHaveBeenCalled();
+    });
+
+    it('lifts the flag only after sync has started', async () => {
+      box = stoppedBox(tokenAlive);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      expect(client.start).toHaveBeenCalledWith({ evenIfSuspended: true });
+      expect(client.liftSuspension.mock.invocationCallOrder[0]).toBeGreaterThan(
+        client.start.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('keeps the flag and tries again when sync will not start', async () => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      client.start.mockRejectedValueOnce(new Error('database went away'));
+      box = stoppedBox(tokenAlive);
+
+      box.onApplicationBootstrap();
+      await settle();
+      expect(client.liftSuspension).not.toHaveBeenCalled();
+      expect(client.stop).toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(fiveMinutes);
+      await settle();
+
+      expect(client.liftSuspension).toHaveBeenCalled();
+    });
+
+    it('stops sync again and retries when the flag cannot be lifted', async () => {
+      // A full disk. Left running, the next try would start a second set of
+      // loops on top of the first.
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      client.liftSuspension.mockImplementationOnce(() => {
+        throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+      });
+      box = stoppedBox(tokenAlive);
+
+      box.onApplicationBootstrap();
+      await settle();
+      expect(client.stop).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(fiveMinutes);
+      await settle();
+
+      expect(client.start).toHaveBeenCalledTimes(2);
+      expect(client.liftSuspension).toHaveBeenCalledTimes(2);
+    });
+
+    it('frees the bind lock after a failed resume', async () => {
+      client.start.mockRejectedValueOnce(new Error('database went away'));
+      box = stoppedBox(tokenAlive);
+
+      box.onApplicationBootstrap();
+      await settle();
+
+      await expect(box.provision(attempt)).rejects.not.toMatchObject({ status: 409 });
+    });
+
     it('does not hold up the box while it asks', () => {
       box = stoppedBox(tokenAlive);
 

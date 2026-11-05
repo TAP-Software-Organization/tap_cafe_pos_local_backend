@@ -89,15 +89,27 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
     clearTimeout(this.recheckTimer);
   }
 
+  /** Asks again until it has an answer it acted on. A failure on the way counts
+   *  as no answer, so a full disk or a failed start cannot end the retries. */
   private async recheckSuspension(): Promise<void> {
-    if (!this.client.suspendedReason()) return;
-    if (!this.cfg.remoteUrl || !this.cfg.branchToken) return;
-    if (!this.binding && (await this.settleSuspension())) return;
-    this.recheckTimer = setTimeout(
-      () => detached(this.log, 'suspension recheck', this.recheckSuspension()),
-      SUSPENSION_RECHECK_MS,
-    );
-    this.recheckTimer.unref();
+    let settled = false;
+    try {
+      if (!this.client.suspendedReason() || !this.cfg.remoteUrl || !this.cfg.branchToken) {
+        settled = true;
+      } else if (!this.binding) {
+        settled = await this.settleSuspension();
+      }
+    } catch (e: any) {
+      this.log.error(`could not bring this box back yet: ${e?.message ?? e}`);
+    } finally {
+      if (!settled) {
+        this.recheckTimer = setTimeout(
+          () => detached(this.log, 'suspension recheck', this.recheckSuspension()),
+          SUSPENSION_RECHECK_MS,
+        );
+        this.recheckTimer.unref();
+      }
+    }
   }
 
   /** Returns false when the server gave no clear answer. Holds the bind lock,
@@ -111,12 +123,24 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
         this.log.error(`this box stays stopped, the server refused its token (${answer.reason})`);
         return true;
       }
-      this.log.warn('the server still accepts this box\'s token — lifting the stop and syncing again');
-      this.client.liftSuspension();
-      await this.client.start();
+      this.log.warn('the server still accepts this box\'s token — syncing again');
+      await this.resumeSync();
       return true;
     } finally {
       this.binding = false;
+    }
+  }
+
+  /** The flag on disk stays true to what the box is doing: it goes only once
+   *  sync is running, and if it cannot go, sync stops again for the next try. */
+  private async resumeSync(): Promise<void> {
+    try {
+      const started = await this.client.start({ evenIfSuspended: true });
+      if (started !== 'started') throw new Error(`sync did not start (${started})`);
+      this.client.liftSuspension();
+    } catch (e) {
+      await this.client.stop();
+      throw e;
     }
   }
 
@@ -279,8 +303,10 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
    * One `/sync/rows` lookup, a read boxes already make: one row, ignored here,
    * and no cursor moved.
    *
-   * Only the gateway's own words count as a refusal: `invalid sync token` on a
-   * 401 and `REPLACED` on a 410. Redirects are not followed, because `fetch`
+   * Only the gateway's own words count, in both directions: `invalid sync token`
+   * on a 401 and `REPLACED` on a 410 stop a box, and the route's own answers are
+   * what prove the token got through. A proxy's 404 page must not lift a real
+   * stop and leave a box quietly dead. Redirects are not followed, because `fetch`
    * drops the Authorization header when one crosses to another host, and the
    * real gateway would then answer a healthy token with exactly that 401. The
    * sync domain is being moved, so this is not hypothetical.
@@ -293,8 +319,12 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
         redirect: 'manual',
         signal: AbortSignal.timeout(TOKEN_CHECK_TIMEOUT_MS),
       });
-      if (res.ok || res.status === 400 || res.status === 404) return { state: 'alive' };
       const body: any = await res.json().catch(() => ({}));
+      const alive =
+        (res.status === 200 && body?.entry !== undefined) ||
+        (res.status === 404 && body?.message === 'no such row') ||
+        (res.status === 400 && body?.message === 'table and id (or pk) are required');
+      if (alive) return { state: 'alive' };
       const refused =
         (res.status === 401 && body?.message === 'invalid sync token') ||
         (res.status === 410 && body?.code === 'REPLACED');

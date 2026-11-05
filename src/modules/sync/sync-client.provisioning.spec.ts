@@ -239,6 +239,20 @@ describe('SyncClientService provisioning file', () => {
       await expect(whatStartDoes()).resolves.toBe('suspended');
     });
 
+    it('can be told to go past the stop, for a token the server just accepted', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      await new SyncClientService(engine, notify, images, cfgFor('client'))
+        .suspendAfterRefusedBinding('401: Invalid phone or password');
+
+      const client = new SyncClientService(engine, notify, images, {
+        ...cfgFor('client'),
+        enabled: true,
+      } as SyncConfig);
+
+      await expect(client.start({ evenIfSuspended: true })).resolves.toBe('unconfigured');
+    });
+
     it('is the reason it stopped, and not some other one', async () => {
       // Without a suspension the same client gets as far as the next gate.
       // Asserting that distinguishes the suspension from a box that was never

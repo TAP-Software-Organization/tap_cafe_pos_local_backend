@@ -95,7 +95,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
    * after {@link stop} — provisioning switches branch mid-process by resetting
    * the database, pointing the config at the new branch, and calling this.
    */
-  async start(): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
+  async start(
+    opts: { evenIfSuspended?: boolean } = {},
+  ): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
     if (this.cfg.role !== 'client' || !this.cfg.enabled) {
       this.log.log(`sync client disabled (role=${this.cfg.role}, enabled=${this.cfg.enabled})`);
       return 'disabled';
@@ -103,8 +105,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Here rather than at the one call site in onModuleInit: restart() comes
     // through this too, and a gate that only covers the first way in is not a
     // gate. A successful binding clears the flag before restarting, so the
-    // box resumes the moment it is properly bound.
-    const suspended = this.suspendedReason();
+    // box resumes the moment it is properly bound. `evenIfSuspended` is for the
+    // one caller that has just heard the server accept this token, and lifts
+    // the flag only once this has worked.
+    const suspended = opts.evenIfSuspended ? null : this.suspendedReason();
     if (suspended) {
       this.log.error(
         `sync client not started — this box was told to stop until it is bound again (${suspended}). ` +
@@ -321,7 +325,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     const fd = fs.openSync(temp, 'w', 0o600);
     try {
       fs.fchmodSync(fd, 0o600);
-      fs.writeSync(fd, JSON.stringify(contents, null, 2));
+      // writeFileSync, not writeSync: on a full disk one write may land only
+      // part of the data, and a truncated record now reads as "not bound".
+      fs.writeFileSync(fd, JSON.stringify(contents, null, 2));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
