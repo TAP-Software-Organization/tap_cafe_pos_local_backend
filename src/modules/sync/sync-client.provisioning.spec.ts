@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { SyncClientService } from './sync-client.service';
@@ -311,5 +311,55 @@ describe('SyncClientService provisioning file', () => {
 
     expect(cfg.branchId).toBeUndefined();
     expect(cfg.branchToken).toBe('from-env');
+  });
+
+  /// A power cut can land at any moment, and this file is the only thing that
+  /// says which cafe this box serves.
+  describe('writing the record', () => {
+    const bindAgain = (client: SyncClientService) =>
+      client.applyProvisionedConfig({
+        branchId: '22222222-2222-4222-8222-222222222222',
+        branchToken: 'new-one',
+      });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('leaves the old record whole if the write dies part way', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const before = readFileSync(path, 'utf8');
+      // The module itself: a namespace import is a read-only copy of it.
+      jest.spyOn(jest.requireActual('fs'), 'renameSync').mockImplementation(() => {
+        throw new Error('power cut');
+      });
+
+      expect(() => bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')))).toThrow();
+
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    });
+
+    it('keeps the permissions someone put on it', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      chmodSync(path, 0o600);
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it('lifting a suspension takes the flag and nothing else', async () => {
+    const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+    process.env.SYNC_CONFIG_PATH = path;
+    const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+    await client.suspendAfterRefusedBinding('401: Invalid phone or password');
+
+    client.liftSuspension();
+
+    expect(client.suspendedReason()).toBeNull();
+    const onDisk = JSON.parse(readFileSync(path, 'utf8'));
+    expect(onDisk.branchToken).toBe('from-file');
+    expect(onDisk.suspended).toBeUndefined();
   });
 });
