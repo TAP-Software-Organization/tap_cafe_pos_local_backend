@@ -465,6 +465,76 @@ describe('ProvisioningService, when a bind is refused', () => {
   });
 });
 
+describe('ProvisioningService, fetching the snapshot', () => {
+  const realFetch = global.fetch;
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const credential = { branchId: 'b1', branchName: 'Mado', syncToken: 'new-token' };
+  const attempt = { username: '+99365000000', password: 'owner-password' };
+
+  let engine: { canReplicate: jest.Mock; resetForProvision: jest.Mock; applySnapshot: jest.Mock };
+  let client: { stop: jest.Mock; start: jest.Mock; applyProvisionedConfig: jest.Mock };
+  let init: RequestInit | undefined;
+
+  const bindWith = (snapshot: () => Response) => {
+    global.fetch = jest.fn(async (url: string, options: RequestInit) => {
+      if (url.includes('/auth/branch/provision')) return json(200, credential);
+      init = options;
+      return snapshot();
+    }) as unknown as typeof fetch;
+    return new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, {
+      remoteUrl: 'https://cloud.test/api',
+    } as SyncConfig).provision(attempt);
+  };
+
+  beforeEach(() => {
+    init = undefined;
+    engine = {
+      canReplicate: jest.fn().mockResolvedValue(true),
+      resetForProvision: jest.fn(),
+      applySnapshot: jest.fn().mockResolvedValue(3),
+    };
+    client = { stop: jest.fn(), start: jest.fn(), applyProvisionedConfig: jest.fn() };
+  });
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+
+  it.each([
+    ['the connection dropping', () => { throw new Error('ECONNRESET'); }],
+    ['the server failing', () => json(500, { message: 'boom' })],
+    ['the token being refused', () => json(401, { message: 'invalid sync token' })],
+    ['a body that is not JSON', () => new Response('<html>', { status: 200 })],
+    ['JSON that is not a snapshot', () => json(200, { status: 'ok' })],
+  ])('wipes nothing on %s', async (_what, snapshot) => {
+    await expect(bindWith(snapshot)).rejects.toMatchObject({ status: 502 });
+
+    expect(engine.resetForProvision).not.toHaveBeenCalled();
+    expect(client.stop).not.toHaveBeenCalled();
+    expect(client.applyProvisionedConfig).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a full pull only when the remote has no snapshot', async () => {
+    await bindWith(() => json(404, { message: 'Cannot GET /sync/snapshot' }));
+
+    expect(engine.resetForProvision).toHaveBeenCalled();
+    expect(engine.applySnapshot).not.toHaveBeenCalled();
+    expect(client.applyProvisionedConfig).toHaveBeenCalled();
+  });
+
+  it('loads a snapshot it got', async () => {
+    await bindWith(() => json(200, { cursor: '9', tables: [] }));
+
+    expect(engine.resetForProvision).toHaveBeenCalled();
+    expect(engine.applySnapshot).toHaveBeenCalled();
+  });
+
+  it('does not wait forever', async () => {
+    await bindWith(() => json(200, { cursor: '9', tables: [] }));
+
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
 /// A throwaway HTTP server on a port of its own, which to `fetch` is another host.
 async function serveOn(
   handler: RequestListener,

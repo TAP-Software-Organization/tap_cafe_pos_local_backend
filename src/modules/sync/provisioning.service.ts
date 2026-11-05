@@ -30,6 +30,9 @@ const TOKEN_CHECK_TIMEOUT_MS = 10_000;
 /// Asking the server about the owner. A hung call must not hold the one bind
 /// that can run at a time.
 const OWNER_CHECK_TIMEOUT_MS = 30_000;
+/// A whole branch over a cafe's link. Past the three minutes the till waits,
+/// because the box carries on without it.
+const SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
 /// How often a stopped box asks again when it got no answer at start-up. Boxes
 /// boot with the link down, and nobody is coming to reboot them.
 const SUSPENSION_RECHECK_MS = 5 * 60 * 1000;
@@ -302,8 +305,12 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
     }
   }
 
-  /** Pull the branch snapshot from the remote sync surface. Returns null if the
-   *  endpoint is absent (older remote) so provisioning can fall back. */
+  /**
+   * Pull the branch snapshot from the remote sync surface, ahead of the wipe.
+   * Null only on a 404, a remote too old to offer one, where provisioning falls
+   * back to a full pull. Anything else throws, because going on would wipe a
+   * working box over a dropped connection.
+   */
   private async fetchSnapshot(
     branchToken: string,
   ): Promise<{ cursor: string; tables: { name: string; rows: unknown[] }[] } | null> {
@@ -314,17 +321,19 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
           // A snapshot this database can load: no columns it hasn't migrated to.
           ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
         },
+        signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
       });
       if (res.status === 404) return null; // remote predates snapshot support
-      if (!res.ok) {
-        this.log.warn(`snapshot fetch failed (${res.status}) — will pull from zero`);
-        return null;
+      if (res.ok) {
+        const snap = (await res.json()) as { cursor: string; tables: { name: string; rows: unknown[] }[] };
+        if (Array.isArray(snap?.tables)) return snap;
       }
-      return (await res.json()) as { cursor: string; tables: { name: string; rows: unknown[] }[] };
+      this.log.warn(`snapshot fetch failed (${res.status}) — nothing wiped`);
     } catch (e: any) {
-      this.log.warn(`snapshot fetch error: ${e?.message ?? e} — will pull from zero`);
-      return null;
+      this.log.warn(`snapshot fetch error: ${e?.message ?? e} — nothing wiped`);
     }
+    // In Russian because the app shows it as it stands, under its own title.
+    throw new BadGatewayException('Не удалось скачать данные филиала. На кассе ничего не стёрто, попробуйте ещё раз.');
   }
 
   async status() {
