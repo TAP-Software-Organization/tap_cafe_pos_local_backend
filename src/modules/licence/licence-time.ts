@@ -43,7 +43,9 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  *
  * The rule, in full:
  *
- * 1. Effective now is the larger of the system clock and the highest time seen.
+ * 1. Effective now is the larger of the system clock and the highest time seen,
+ *    unless the system clock is ahead by a step not believed (rule 4). Then it
+ *    is highest seen alone.
  *
  * 2. Highest seen keeps moving on the monotonic clock while the process runs.
  *    Remembering a number is not enough: a clock wound back on day 20 would
@@ -62,7 +64,7 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  *
  * 4. Within one run the same goes for a forward jump, at any distance: the
  *    system clock pulling more than an hour ahead of the monotonic clock is a
- *    clock being set, not time passing. It counts while it lasts and is not
+ *    clock being set, not time passing. It does not count and is not
  *    remembered, so a clock 40 days out for an hour leaves nothing behind. Only
  *    the first look after a start can believe a big step, because that is the
  *    one moment a gap can be real: the box may have been off for a month.
@@ -147,7 +149,7 @@ export class LicenceTime {
     this.firstLook = false;
     this.highest = system <= ceiling && !jumped ? Math.max(ticked, system) : ticked;
     this.anchor = mono;
-    return Math.max(system, this.highest);
+    return jumped ? this.highest : Math.max(system, this.highest);
   }
 
   markBlocked(at: number): void {

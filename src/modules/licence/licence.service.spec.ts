@@ -415,13 +415,13 @@ describe('LicenceService', () => {
 
     describe('recovering from a clock far ahead', () => {
       it('heals by itself once the date is put right, with no internet', () => {
-        // A mistyped year on a paying cafe. The date is past anything the
-        // licence could mean, so it counts while it lasts and is not remembered.
+        // A mistyped year on a paying cafe. The system clock ran away from the
+        // monotonic one, so the ladder never hears of it.
         const service = licensed();
         liveThrough(service, -29, -25);
 
         system = day(365);
-        expect(service.status().state).toBe('BLOCKED');
+        expect(service.status().state).toBe('OK');
 
         system = day(-24);
         expect(service.status().state).toBe('OK');
@@ -483,7 +483,7 @@ describe('LicenceService', () => {
       it('recovers on a fresh cloud licence even with the clock still wrong', () => {
         const service = licensed();
         system = day(3650);
-        expect(service.status().state).toBe('BLOCKED');
+        service.status();
 
         // The cloud's date is -24; the box still thinks it is ten years on.
         service.accept(issuer.licence(BRANCH, day(-24), day(6)), 'cloud');
@@ -522,7 +522,7 @@ describe('LicenceService', () => {
 
         service.accept(issuer.licence(BRANCH, day(-24), day(6)), 'file');
 
-        expect(service.status().state).toBe('BLOCKED');
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).clockAheadMs).toBe(0);
       });
     });
 
@@ -586,7 +586,7 @@ describe('LicenceService', () => {
 
         system += 40 * DAY_MS;
         mono += HOUR;
-        expect(service.status().state).toBe('LIMITED');
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 29 });
 
         system -= 40 * DAY_MS;
         expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 29 });
@@ -698,7 +698,7 @@ describe('LicenceService', () => {
       liveThrough(service, -5, 21);
       const open = shift(day(21) - HOUR);
 
-      system = firstMoment + 8 * HOUR;
+      passTo(firstMoment + 8 * HOUR);
 
       expect(service.status().state).toBe('BLOCKED');
       expect(refused(service, open)).toBe(false);
@@ -708,7 +708,7 @@ describe('LicenceService', () => {
       const service = licensed();
       liveThrough(service, -5, 21);
 
-      system = firstMoment + 8 * HOUR;
+      passTo(firstMoment + 8 * HOUR);
 
       expect(refused(service, shift(firstMoment))).toBe(true);
     });
@@ -757,8 +757,24 @@ describe('LicenceService', () => {
 
         system = day(400);
 
-        expect(service.status().state).toBe('BLOCKED');
+        expect(service.status().state).toBe('OK');
         expect(refused(service, open)).toBe(false);
+      });
+
+      it('does not close new orders either, until or after the date is put right', () => {
+        // A year typed wrong with the box running: the old shift was never the
+        // only one at risk, the next one opens on that same wrong date.
+        const service = licensed();
+        liveThrough(service, -29, -20);
+
+        system = day(400);
+
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+        expect(refused(service, shift(day(400)))).toBe(false);
+
+        system = day(-20);
+
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 20 });
       });
 
       it('still ends a shift whose 24 hours are really over', () => {
@@ -773,16 +789,19 @@ describe('LicenceService', () => {
 
       it('tells whoever is refused to look at the date', () => {
         const service = licensed();
+        liveThrough(service, -5, 22);
         system = day(400);
 
-        expect.hasAssertions();
+        let thrown: unknown;
         try {
           service.assertNewOrdersOpen(shift(day(400)));
         } catch (e) {
-          expect((e as HttpException).getResponse()).toMatchObject({
-            message: expect.stringContaining('Check the date on the till'),
-          });
+          thrown = e;
         }
+
+        expect((thrown as HttpException).getResponse()).toMatchObject({
+          message: expect.stringContaining('Check the date on the till'),
+        });
       });
     });
 

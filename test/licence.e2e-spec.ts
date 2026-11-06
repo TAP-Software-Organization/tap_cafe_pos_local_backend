@@ -349,7 +349,16 @@ describe('the box licence', () => {
       clock.now = () => realNow + 400 * DAY_MS;
 
       await dineIn().expect(201);
-      expect((await staff(token, 'get', '/licence/status')).body.state).toBe('BLOCKED');
+      expect((await staff(token, 'get', '/licence/status')).body.state).toBe('OK');
+    });
+
+    it('keeps taking orders on a shift opened after a wrong date typed in', async () => {
+      const validUntil = realNow + 20 * DAY_MS;
+      licensedUntil(validUntil, realNow);
+      clock.now = () => realNow + 400 * DAY_MS;
+      await openedAt(clock.now());
+
+      await dineIn().expect(201);
     });
 
     describe('GET /licence/status', () => {
