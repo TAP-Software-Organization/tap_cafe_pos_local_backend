@@ -1345,6 +1345,78 @@ describe('LicenceService', () => {
       expect(service.status().state).toBe('NONE');
     });
 
+    describe('with the clock not looked at while it was stood down', () => {
+      /// Stood down long enough for the box to pass the licence's ceiling, the
+      /// shift opened two hours ago, the box restarted with no read in between.
+      function restartedLongAfter(): { box: LicenceService; open: { openedAt: Date } } {
+        const service = blocked();
+        service.standDown();
+        system += 60 * DAY_MS;
+        const open = shift(system - 2 * HOUR);
+        return { box: restart(service), open };
+      }
+
+      it('gives a shift already open its 24 hours on NO_LICENCE', () => {
+        const { box, open } = restartedLongAfter();
+
+        box.standBackUp();
+
+        expect(refused(box, open)).toBe(false);
+        expect(refused(box, shift(system + 1))).toBe(true);
+        passTo(system + 24 * HOUR);
+        expect(refused(box, open)).toBe(false);
+        passTo(system + 1);
+        expect(refused(box, open)).toBe(true);
+      });
+
+      it('gives it them when a licence that changes nothing ends the stand-down', () => {
+        const { box, open } = restartedLongAfter();
+
+        expect(box.accept(JSON.parse(readFileSync(file(), 'utf8')), 'file')).toBe('UNCHANGED');
+
+        expect(refused(box, open)).toBe(false);
+      });
+
+      it('remembers the time, so a clock wound back during it cannot undo a lapse', () => {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        service.standDown();
+        system = day(30);
+        const box = restart(service);
+        box.status();
+
+        system = day(-20);
+        box.standBackUp();
+
+        expect(box.status().state).toBe('BLOCKED');
+      });
+
+      it('lets a licence from the cloud undo a wrong date picked up meanwhile', () => {
+        const service = licensed();
+        service.standDown();
+        system = day(400);
+        service.status();
+        system = day(-20);
+
+        service.accept(issuer.licence(BRANCH, system, day(10)), 'cloud');
+
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 30 });
+      });
+
+      it('keeps the block start no later than trusted time under a clock far ahead', () => {
+        const { box } = restartedLongAfter();
+        system += 5 * 365 * DAY_MS;
+
+        box.standBackUp();
+
+        const started = Date.parse(JSON.parse(readFileSync(clockFile(), 'utf8')).blockedSince);
+        system += 2 * DAY_MS;
+        mono += 2 * DAY_MS;
+        expect(started).toBeLessThanOrEqual(system);
+        expect(refused(box, shift(started))).toBe(true);
+      });
+    });
+
     it('leaves a box that was not stood down alone', () => {
       const service = blocked();
       const open = shift(system - HOUR);

@@ -106,6 +106,13 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  *    roughly now. A system clock more than 48 hours ahead of it is proven
  *    wrong, and the gap is subtracted until the next such licence. A file
  *    carried in by hand proves nothing, because it may be weeks old.
+ *
+ * 7. While the cloud says enforcement does not apply, the ladder is off and no
+ *    date decides anything, so highest seen just follows the system clock, with
+ *    no ceiling and no wait. When enforcement returns the box must know what
+ *    day it is, or a shift opened that morning looks newer than the block. A
+ *    wrong date kept this way only matters if a stand-down ends with no licence
+ *    in hand, which is an operator's stop, and any later licence undoes it.
  */
 export class LicenceTime {
   private highest = 0;
@@ -167,6 +174,17 @@ export class LicenceTime {
   /// lost. Only then: a held licence with a wrong date must not undo the cloud.
   startFrom(issuedAt: number): void {
     if (this.highest === 0) this.believe(issuedAt, false);
+  }
+
+  /// Rule 7. Never moves highest seen back: a clock wound back during a
+  /// stand-down is still a clock wound back.
+  keepUp(): void {
+    const mono = this.clock.mono();
+    const ticked = this.highest + (mono - this.anchor);
+    this.highest = Math.max(ticked, this.clock.now() - this.clockAheadMs);
+    this.anchor = mono;
+    this.firstLook = false;
+    this.setUnconfirmed(null);
   }
 
   /// Rules 1 to 4: read the clocks and move highest seen forward.
@@ -254,8 +272,8 @@ export function parseStoredTime(text: string): StoredTime | null {
     if (!dates.every((d) => Number.isFinite(Date.parse(d)))) return null;
     if (!Number.isFinite(c.clockAheadMs)) return null;
     const step = c.unconfirmed;
-    const stepReadable = Number.isFinite(Date.parse(step?.seen ?? '')) && Number.isFinite(step?.heldMs);
-    return { ...c, blockedSince: c.blockedSince ?? null, unconfirmed: stepReadable ? step : null };
+    const readable = Number.isFinite(Date.parse(step?.seen ?? '')) && Number.isFinite(step?.heldMs);
+    return { ...c, blockedSince: c.blockedSince ?? null, unconfirmed: readable ? step : null };
   } catch {
     return null;
   }

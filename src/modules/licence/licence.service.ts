@@ -58,7 +58,7 @@ export class LicenceService implements OnModuleDestroy {
 
   status(): LicenceStatus {
     if (!this.key) return { state: 'OFF', daysLeft: null, validUntil: null };
-    if (this.time.notEnforced) return { state: 'NOT_ENFORCED', daysLeft: null, validUntil: null };
+    if (this.standingDown()) return { state: 'NOT_ENFORCED', daysLeft: null, validUntil: null };
     const held = this.held();
     if (!held) return { state: 'NONE', daysLeft: null, validUntil: null };
     const { state, daysLeft } = this.step(held);
@@ -80,7 +80,7 @@ export class LicenceService implements OnModuleDestroy {
    * "before" the block can buy at most what is left of those 24 hours.
    */
   assertNewOrdersOpen(shift: { openedAt: Date }): void {
-    if (this.time.notEnforced) return;
+    if (this.standingDown()) return;
     const held = this.held();
     if (!held) return;
     if (this.step(held).state !== 'BLOCKED') return;
@@ -116,7 +116,7 @@ export class LicenceService implements OnModuleDestroy {
     const fromCloud = source === 'cloud';
 
     // A verified licence is what ends a stand-down, kept or not.
-    const resumed = this.time.notEnforced;
+    const resumed = this.standingDown();
     this.time.setNotEnforced(false);
 
     // Before anything is judged by the date: the licence that says the clock
@@ -167,7 +167,7 @@ export class LicenceService implements OnModuleDestroy {
   /// stand-down is over, so a stop an operator set reaches this box. The licence
   /// on disk counts from here, with 24 hours for a shift already open.
   standBackUp(): void {
-    if (!this.key || !this.time.notEnforced) return;
+    if (!this.key || !this.standingDown()) return;
     this.time.setNotEnforced(false);
     const held = this.held();
     if (held) this.settleBlock(held, false, true, this.time.observe(held));
@@ -220,6 +220,16 @@ export class LicenceService implements OnModuleDestroy {
     if (resumed || (!wasBlocked && !this.blockKnown(held))) {
       this.time.markBlocked(Math.min(now, this.time.trusted));
     }
+  }
+
+  /// Is this box stood down? Keeps the time current if so: a stand-down can
+  /// outlast a licence's ceiling and any number of restarts, and when it ends a
+  /// shift opened that morning must still look older than the block.
+  private standingDown(): boolean {
+    if (!this.time.notEnforced) return false;
+    this.time.keepUp();
+    this.saveTime();
+    return true;
   }
 
   /// Which branch this box serves: the same order of precedence as
