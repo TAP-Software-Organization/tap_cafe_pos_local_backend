@@ -406,6 +406,16 @@ describe('the box licence', () => {
         await dineIn().expect(201);
       });
 
+      it('does not reopen a lapsed box for an old file nobody used', async () => {
+        const validUntil = realNow - 21 * DAY_MS - 6 * HOUR;
+        blockedHoursAgo();
+        const old = issuer.licence(world.branchId, validUntil + 2 * DAY_MS, validUntil);
+
+        await staff(token, 'post', '/licence/import').send(old).expect(201);
+
+        expectRefusal(await dineIn());
+      });
+
       it('gives the same answer for the same file twice', async () => {
         const file = fresh();
 

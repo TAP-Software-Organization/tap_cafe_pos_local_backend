@@ -883,6 +883,111 @@ describe('LicenceService', () => {
       });
     });
 
+    describe('a licence carried in by hand', () => {
+      /// Lapsed, BLOCKED, with a good clock and a shift opened long before.
+      function lapsed(): LicenceService {
+        const service = licensed();
+        liveThrough(service, -5, 26);
+        expect(service.status().state).toBe('BLOCKED');
+        return service;
+      }
+      const oldAndUnused = () => issuer.licence(BRANCH, day(2), validUntil);
+
+      it('does not unblock a lapsed box because it is old and unused', () => {
+        const service = lapsed();
+
+        expect(service.accept(oldAndUnused(), 'file')).toBe('ADOPTED');
+
+        expect(service.status().state).toBe('BLOCKED');
+        expect(refused(service, shift(system))).toBe(true);
+      });
+
+      it('stays blocked a day, ten days and a reboot later', () => {
+        const service = lapsed();
+        service.accept(oldAndUnused(), 'file');
+
+        runFor(service, 24);
+        expect(service.status().state).toBe('BLOCKED');
+        passTo(system + 10 * DAY_MS);
+        expect(service.status().state).toBe('BLOCKED');
+        expect(restart(service).status().state).toBe('BLOCKED');
+      });
+
+      it('buys nothing from a stack of copies, one after another', () => {
+        const service = lapsed();
+
+        for (let n = 2; n < 20; n++) {
+          service.accept(issuer.licence(BRANCH, day(n), validUntil), 'file');
+          expect(service.status().state).toBe('BLOCKED');
+          runFor(service, 1);
+        }
+      });
+
+      it('does not start the 24 hours of a shift again', () => {
+        const service = lapsed();
+        const open = shift(day(20));
+
+        service.accept(oldAndUnused(), 'file');
+
+        expect(refused(service, open)).toBe(true);
+      });
+
+      it('lifts a block at once when it is fresh', () => {
+        const service = lapsed();
+
+        const fresh = issuer.licence(BRANCH, system, system + 30 * DAY_MS);
+
+        expect(service.accept(fresh, 'file')).toBe('ADOPTED');
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 30 });
+        expect(refused(service, shift(system))).toBe(false);
+      });
+
+      it('lifts a block at once when it was signed days before it got here', () => {
+        const service = lapsed();
+
+        const carried = issuer.licence(BRANCH, system - 3 * DAY_MS, system + 27 * DAY_MS);
+
+        expect(service.accept(carried, 'file')).toBe('ADOPTED');
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 27 });
+        expect(refused(service, shift(system))).toBe(false);
+      });
+
+      it('counts the days it spent on the road', () => {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+
+        service.accept(issuer.licence(BRANCH, day(-25), day(5)), 'file');
+
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 25 });
+      });
+
+      it('loses no time on a till nobody has read for hours', () => {
+        const service = lapsed();
+        passTo(system + 5 * HOUR);
+
+        service.accept(oldAndUnused(), 'file');
+
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).highestSeen).toBe(
+          new Date(system).toISOString(),
+        );
+        expect(service.status().state).toBe('BLOCKED');
+      });
+
+      it('does not end the wait on a step seen at a start', () => {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        system = day(21);
+        const back = restart(service);
+        back.status();
+        runFor(back, 12);
+
+        back.accept(issuer.licence(BRANCH, day(-25), day(0)), 'file');
+        runFor(back, 12);
+
+        expect(back.status().state).toBe('BLOCKED');
+      });
+    });
+
     it('will not let an old file wind time back', () => {
       const service = licensed();
       liveThrough(service, -5, 22);
