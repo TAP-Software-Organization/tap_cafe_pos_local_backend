@@ -163,6 +163,17 @@ export class LicenceService implements OnModuleDestroy {
     this.saveTime();
   }
 
+  /// The cloud has an answer for this branch again, and it is `NO_LICENCE`: a
+  /// stand-down is over, so a stop an operator set reaches this box. The licence
+  /// on disk counts from here, with 24 hours for a shift already open.
+  standBackUp(): void {
+    if (!this.key || !this.time.notEnforced) return;
+    this.time.setNotEnforced(false);
+    const held = this.held();
+    if (held) this.settleBlock(held, false, true, this.time.observe(held));
+    this.saveTime();
+  }
+
   /// A clean stop keeps the last few minutes of highest seen.
   onModuleDestroy(): void {
     if (this.key) this.saveTime(true);
@@ -206,7 +217,9 @@ export class LicenceService implements OnModuleDestroy {
   /// the 24 hours would never run out. A stand-down ending is a way in too.
   private settleBlock(held: Licence, wasBlocked: boolean, resumed: boolean, now: number): void {
     if (ladder(held.validUntil, now).state !== 'BLOCKED') return;
-    if (resumed || (!wasBlocked && !this.blockKnown(held))) this.time.markBlocked(now);
+    if (resumed || (!wasBlocked && !this.blockKnown(held))) {
+      this.time.markBlocked(Math.min(now, this.time.trusted));
+    }
   }
 
   /// Which branch this box serves: the same order of precedence as

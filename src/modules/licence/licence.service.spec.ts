@@ -786,6 +786,29 @@ describe('LicenceService', () => {
       });
     });
 
+    describe('a lapsed licence imported under a date far ahead', () => {
+      it('cannot put the start of the block in the future', () => {
+        // A file proves nothing about the clock, so nothing corrects it. Stored
+        // as it stands, this would keep new orders open for years.
+        system = validUntil;
+        const service = boot();
+        service.accept(issuer.licence(BRANCH, system, system + 60 * DAY_MS), 'cloud');
+        const trusted = system;
+
+        rmSync(file());
+        system = trusted + 5 * 365 * DAY_MS;
+        service.accept(issuer.licence(BRANCH, trusted + 1, trusted - 40 * DAY_MS), 'file');
+
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).blockedSince).toBe(
+          new Date(trusted + 1).toISOString(),
+        );
+
+        system = trusted + 2 * DAY_MS;
+        mono += 2 * DAY_MS;
+        expect(refused(service, shift(trusted + DAY_MS))).toBe(true);
+      });
+    });
+
     describe('losing the licence file while BLOCKED', () => {
       it('does not start the 24 hours again', () => {
         const service = licensed();
@@ -1005,6 +1028,47 @@ describe('LicenceService', () => {
 
       expect(service.status().state).toBe('BLOCKED');
       expect(refused(service, open)).toBe(false);
+    });
+
+    it('ends on NO_LICENCE: the licence held counts again, for good', () => {
+      const service = blocked();
+      service.standDown();
+
+      service.standBackUp();
+
+      expect(service.status().state).toBe('BLOCKED');
+      expect(boot().status().state).toBe('BLOCKED');
+    });
+
+    it('gives a shift already open its 24 hours then too', () => {
+      const service = blocked();
+      service.standDown();
+      passTo(system + 30 * DAY_MS);
+      const open = shift(system - HOUR);
+
+      service.standBackUp();
+
+      expect(refused(service, open)).toBe(false);
+      passTo(system + 24 * HOUR + 1);
+      expect(refused(service, open)).toBe(true);
+    });
+
+    it('goes back to running as before if no licence is held', () => {
+      const service = boot();
+      service.standDown();
+
+      service.standBackUp();
+
+      expect(service.status().state).toBe('NONE');
+    });
+
+    it('leaves a box that was not stood down alone', () => {
+      const service = blocked();
+      const open = shift(system - HOUR);
+
+      service.standBackUp();
+
+      expect(refused(service, open)).toBe(true);
     });
 
     it('does nothing on a box with no key', () => {

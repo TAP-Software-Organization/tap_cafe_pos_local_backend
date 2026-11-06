@@ -70,6 +70,7 @@ export interface LicenceInbox {
   readonly enabled: boolean;
   accept(signed: unknown, source: 'cloud'): unknown;
   standDown(): void;
+  standBackUp(): void;
 }
 
 /** Build the sync config from environment variables (no ConfigModule needed,

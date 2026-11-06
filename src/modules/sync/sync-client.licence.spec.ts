@@ -43,7 +43,12 @@ describe('the sync client fetching a licence', () => {
     }) as unknown as SyncConfig;
 
   const signed = { payload: 'p', signature: 's' };
-  let inbox: { enabled: boolean; accept: jest.Mock; standDown: jest.Mock };
+  let inbox: {
+    enabled: boolean;
+    accept: jest.Mock;
+    standDown: jest.Mock;
+    standBackUp: jest.Mock;
+  };
   let answer: () => Promise<Response>;
   let licenceCalls: { url: string; init: RequestInit }[];
   let clients: SyncClientService[];
@@ -53,7 +58,7 @@ describe('the sync client fetching a licence', () => {
     new Response(JSON.stringify(body), { status });
 
   beforeEach(() => {
-    inbox = { enabled: true, accept: jest.fn(), standDown: jest.fn() };
+    inbox = { enabled: true, accept: jest.fn(), standDown: jest.fn(), standBackUp: jest.fn() };
     answer = async () => json(signed);
     licenceCalls = [];
     clients = [];
@@ -216,7 +221,31 @@ describe('the sync client fetching a licence', () => {
     await settle();
 
     expect(inbox.standDown).toHaveBeenCalledTimes(1);
+    expect(inbox.standBackUp).not.toHaveBeenCalled();
     expect(inbox.accept).not.toHaveBeenCalled();
+  });
+
+  it('ends a stand-down on NO_LICENCE, so an operator stop reaches the box', async () => {
+    answer = async () => json({ statusCode: 404, code: 'NO_LICENCE' }, 404);
+
+    await client().start();
+    await settle();
+
+    expect(inbox.standBackUp).toHaveBeenCalledTimes(1);
+    expect(inbox.standDown).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an older server', () => json({ statusCode: 404, message: 'Cannot GET' }, 404)],
+    ['an error page', () => new Response('<html>not found</html>', { status: 404 })],
+    ['the words on a different status', () => json({ code: 'NO_LICENCE' }, 403)],
+  ])('does not end one on %s', async (_name, respond) => {
+    answer = async () => respond();
+
+    await client().start();
+    await settle();
+
+    expect(inbox.standBackUp).not.toHaveBeenCalled();
   });
 
   it.each([

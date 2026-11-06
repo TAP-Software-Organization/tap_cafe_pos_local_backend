@@ -620,9 +620,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
    *
    * Plain HTTP on the transport's token, like `fetchRow`, whichever transport
    * is running. A failure costs the caller's `detached` log line. A 404 is an
-   * answer, not a problem: `NO_LICENCE` and anything unrecognised leave
-   * everything as it was, and only the cloud's own `NOT_ENFORCED` stands the box
-   * down. Redirects are not followed, so nothing but the cloud can say that.
+   * answer, not a problem: only the cloud's own `NOT_ENFORCED` stands the box
+   * down and only its `NO_LICENCE` ends that; anything unrecognised leaves
+   * everything as it was. Redirects are not followed, so nothing but the cloud
+   * can say either.
    *
    * Without a key on this box it does not ask at all.
    */
@@ -643,6 +644,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       if (resp.status === 404) {
         const body = (await resp.json().catch(() => null)) as { code?: unknown } | null;
         if (body?.code === 'NOT_ENFORCED') this.licence.standDown();
+        if (body?.code === 'NO_LICENCE') this.licence.standBackUp();
         return;
       }
       if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
