@@ -663,6 +663,15 @@ describe('LicenceService', () => {
       expect(write).toHaveBeenCalledTimes(1);
     });
 
+    it('takes the licence date as a floor if its clock file is lost', () => {
+      // The file gone and the clock battery dead, both at once.
+      licensed().onModuleDestroy();
+      rmSync(clockFile());
+      system = Date.UTC(2001, 0, 1);
+
+      expect(boot().status()).toMatchObject({ state: 'OK', daysLeft: 30 });
+    });
+
     it('starts again from the licence if its clock file is damaged', () => {
       licensed().onModuleDestroy();
       writeFileSync(clockFile(), 'nonsense');
@@ -983,6 +992,19 @@ describe('LicenceService', () => {
       expect(service.status().state).toBe('BLOCKED');
       expect(refused(service, open)).toBe(false);
       expect(refused(service, shift(system + 1))).toBe(true);
+    });
+
+    it('gives those 24 hours even if the licence that ended it changed nothing', () => {
+      const service = blocked();
+      service.standDown();
+      passTo(system + 30 * DAY_MS);
+      const open = shift(system - HOUR);
+
+      const same = JSON.parse(readFileSync(file(), 'utf8'));
+      expect(service.accept(same, 'file')).toBe('UNCHANGED');
+
+      expect(service.status().state).toBe('BLOCKED');
+      expect(refused(service, open)).toBe(false);
     });
 
     it('does nothing on a box with no key', () => {
