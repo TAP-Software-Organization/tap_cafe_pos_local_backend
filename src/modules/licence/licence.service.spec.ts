@@ -81,6 +81,14 @@ describe('LicenceService', () => {
     }
   }
 
+  /// A box left on for some hours, read as a busy till reads it.
+  function runFor(service: LicenceService, hours: number): void {
+    for (let n = 0; n < hours; n++) {
+      passTo(system + HOUR);
+      service.status();
+    }
+  }
+
   /// The box comes back after a stop, reading whatever the clock now says.
   function restart(service: LicenceService): LicenceService {
     service.onModuleDestroy();
@@ -438,13 +446,15 @@ describe('LicenceService', () => {
         expect(boot().status().state).toBe('OK');
       });
 
-      it('recovers on a fresh licence when the mistake was there at start-up', () => {
-        // Ahead by few enough days to look like real time, on the one look that
-        // can believe a big step. So it is remembered, and putting the date
-        // right is not enough.
+      it('recovers on a fresh licence when the mistake lasted a day of running', () => {
+        // Ahead by few enough days to look like real time, and left long enough
+        // to be taken for it. So it is remembered, and putting the date right is
+        // not enough.
         const stopped = licensed();
         system = day(22);
         const service = restart(stopped);
+        service.status();
+        runFor(service, 24);
         expect(service.status().state).toBe('BLOCKED');
         system = day(-24);
         expect(service.status().state).toBe('BLOCKED');
@@ -460,6 +470,7 @@ describe('LicenceService', () => {
         system = day(22);
         const service = restart(stopped);
         service.status();
+        runFor(service, 24);
         system = day(-24);
 
         const short = issuer.licence(BRANCH, day(-24), validUntil - DAY_MS);
@@ -473,6 +484,7 @@ describe('LicenceService', () => {
         system = day(22);
         const service = restart(stopped);
         service.status();
+        runFor(service, 24);
         system = day(-24);
 
         service.accept(issuer.licence(BRANCH, day(-25), day(6)), 'file');
@@ -499,8 +511,11 @@ describe('LicenceService', () => {
         service.onModuleDestroy();
 
         system += 10 * DAY_MS;
+        const after = boot();
+        after.status();
+        runFor(after, 24);
 
-        expect(boot().status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+        expect(after.status()).toMatchObject({ state: 'OK', daysLeft: 19 });
       });
 
       it('drops the correction when a later licence finds the clock right', () => {
@@ -523,6 +538,252 @@ describe('LicenceService', () => {
         service.accept(issuer.licence(BRANCH, day(-24), day(6)), 'file');
 
         expect(JSON.parse(readFileSync(clockFile(), 'utf8')).clockAheadMs).toBe(0);
+      });
+    });
+
+    describe('a big step forward at a start', () => {
+      /// Paid for 20 more days and offline, with a good clock.
+      function paying(): LicenceService {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        return service;
+      }
+
+      it('is not remembered, so correcting a wrong date is enough, with no internet', () => {
+        const service = paying();
+
+        system += 42 * DAY_MS;
+        const wrong = restart(service);
+        expect(wrong.status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+        expect(refused(wrong, shift(system))).toBe(false);
+
+        system -= 42 * DAY_MS;
+        const right = restart(wrong);
+
+        expect(right.status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+        expect(refused(right, shift(system))).toBe(false);
+      });
+
+      it('is not confirmed by rebooting the till again and again', () => {
+        let service = paying();
+        system += 42 * DAY_MS;
+
+        for (let n = 0; n < 5; n++) {
+          service = restart(service);
+          service.status();
+          mono += 60_000;
+          system += 60_000;
+        }
+        system -= 42 * DAY_MS;
+
+        expect(restart(service).status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+      });
+
+      it('leaves nothing behind after most of a day on the wrong date', () => {
+        const service = paying();
+
+        system += 42 * DAY_MS;
+        const wrong = restart(service);
+        wrong.status();
+        runFor(wrong, 23);
+        system -= 42 * DAY_MS;
+
+        expect(wrong.status().state).toBe('OK');
+        expect(restart(wrong).status().state).toBe('OK');
+      });
+
+      it('ends up lapsed, for good, after a real power-off past the paid date', () => {
+        const service = paying();
+
+        system = day(21);
+        const back = restart(service);
+        expect(back.status().state).toBe('OK');
+        runFor(back, 23);
+        expect(back.status().state).toBe('OK');
+
+        runFor(back, 1);
+        expect(back.status().state).toBe('BLOCKED');
+        expect(refused(back, shift(system))).toBe(true);
+
+        system = day(-20);
+        expect(back.status().state).toBe('BLOCKED');
+        expect(restart(back).status().state).toBe('BLOCKED');
+      });
+
+      it('loses none of a real power-off inside the paid date', () => {
+        const service = paying();
+
+        system = day(-10);
+        const back = restart(service);
+        back.status();
+        runFor(back, 24);
+
+        expect(back.status()).toMatchObject({ state: 'OK', daysLeft: 9 });
+
+        system = day(-20);
+        expect(back.status()).toMatchObject({ state: 'OK', daysLeft: 9 });
+      });
+
+      it('adds the day up across a cafe that closes every night', () => {
+        const service = paying();
+        system = day(21);
+        let box = restart(service);
+
+        for (const opening of [10, 10]) {
+          box.status();
+          runFor(box, opening);
+          expect(box.status().state).toBe('OK');
+          system += 14 * HOUR;
+          box = restart(box);
+        }
+        box.status();
+        runFor(box, 4);
+
+        expect(box.status().state).toBe('BLOCKED');
+      });
+
+      it('keeps what it has held through a power cut', () => {
+        const service = paying();
+        system = day(21);
+        const back = restart(service);
+        back.status();
+        runFor(back, 23);
+
+        mono = 5;
+        const after = boot();
+        after.status();
+        runFor(after, 1);
+
+        expect(after.status().state).toBe('BLOCKED');
+      });
+
+      it('starts the day over when the date goes back at a start', () => {
+        const service = paying();
+        system += 42 * DAY_MS;
+        const first = restart(service);
+        first.status();
+        runFor(first, 23);
+
+        system -= 5 * DAY_MS;
+        const second = restart(first);
+        second.status();
+        runFor(second, 23);
+        expect(second.status().state).toBe('OK');
+      });
+
+      it.each([
+        ['forward', 3],
+        ['back', -3],
+      ])('lets go of the day when the date moves %s while it runs', (_way, days) => {
+        const service = paying();
+        system += 42 * DAY_MS;
+        const first = restart(service);
+        first.status();
+        runFor(first, 12);
+
+        system += days * DAY_MS;
+        runFor(first, 13);
+        expect(first.status().state).toBe('OK');
+
+        system -= (42 + days) * DAY_MS;
+        expect(restart(first).status()).toMatchObject({ state: 'OK', daysLeft: 19 });
+      });
+
+      it('takes a night off at its word, with nothing to wait for', () => {
+        const service = paying();
+
+        system += 14 * HOUR;
+        const back = restart(service);
+        expect(back.status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+
+        system -= 14 * HOUR;
+        back.status();
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).highestSeen).toBe(
+          new Date(day(-20) + 14 * HOUR).toISOString(),
+        );
+      });
+
+      it('takes two days off at its word, and not a moment more', () => {
+        const service = paying();
+        system += 48 * HOUR;
+        const back = restart(service);
+        back.status();
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).highestSeen).toBe(
+          new Date(system).toISOString(),
+        );
+
+        system += 48 * HOUR + 1;
+        const later = restart(back);
+        later.status();
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).highestSeen).not.toBe(
+          new Date(system).toISOString(),
+        );
+      });
+
+      it('is settled at once by a licence from the cloud', () => {
+        const service = paying();
+        system = day(22);
+        const back = restart(service);
+        back.status();
+
+        back.accept(issuer.licence(BRANCH, system, validUntil), 'cloud');
+
+        expect(back.status().state).toBe('BLOCKED');
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).unconfirmed).toBeNull();
+      });
+
+      it('counts a date past the ceiling once it has held, but never remembers it', () => {
+        // Rule 3 stands: the box was really off that long or the year is wrong,
+        // and after a full day both look the same.
+        const service = paying();
+
+        system = day(60);
+        const back = restart(service);
+        back.status();
+        runFor(back, 24);
+        expect(back.status().state).toBe('BLOCKED');
+
+        system = day(-19);
+        expect(back.status().state).toBe('OK');
+      });
+
+      it('leaves the older fields of the clock file as they were', () => {
+        const service = paying();
+        system += 42 * DAY_MS;
+        restart(service).status();
+
+        const stored = JSON.parse(readFileSync(clockFile(), 'utf8'));
+
+        expect(stored).toMatchObject({
+          highestSeen: new Date(day(-20)).toISOString(),
+          newestIssuedAt: new Date(issuedAt).toISOString(),
+          clockAheadMs: 0,
+          blockedSince: null,
+          notEnforced: false,
+        });
+      });
+
+      it('reads a clock file from before this existed', () => {
+        const service = paying();
+        service.onModuleDestroy();
+        const { unconfirmed: _gone, ...older } = JSON.parse(readFileSync(clockFile(), 'utf8'));
+        writeFileSync(clockFile(), JSON.stringify(older));
+
+        expect(boot().status()).toMatchObject({ state: 'OK', daysLeft: 20 });
+      });
+
+      it('does not throw the whole clock file away for a damaged step', () => {
+        const service = paying();
+        service.onModuleDestroy();
+        const stored = JSON.parse(readFileSync(clockFile(), 'utf8'));
+        writeFileSync(
+          clockFile(),
+          JSON.stringify({ ...stored, unconfirmed: { seen: 'nonsense', heldMs: 'nonsense' } }),
+        );
+
+        system = day(-30);
+
+        expect(boot().status()).toMatchObject({ state: 'OK', daysLeft: 20 });
       });
     });
 
@@ -592,11 +853,14 @@ describe('LicenceService', () => {
         expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 29 });
       });
 
-      it('is remembered if the box starts up with the date still wrong', () => {
+      it('is held like any other step if the box starts up with the date still wrong', () => {
         const service = licensed();
         liveThrough(service, -29, -29);
         system += 40 * DAY_MS;
         const after = restart(service);
+        expect(after.status()).toMatchObject({ state: 'OK', daysLeft: 29 });
+
+        runFor(after, 24);
         expect(after.status().state).toBe('LIMITED');
 
         system -= 40 * DAY_MS;

@@ -20,6 +20,16 @@ export interface StoredTime {
   clockAheadMs: number;
   blockedSince: string | null;
   notEnforced?: boolean;
+  /// Rule 4. Older files do not have it, and older code ignores it.
+  unconfirmed?: { seen: string; heldMs: number } | null;
+}
+
+/// A big step forward seen at a start, waiting to be believed.
+interface Unconfirmed {
+  /// The system clock at the last look.
+  seen: number;
+  /// Running time spent on that date, across restarts.
+  heldMs: number;
 }
 
 /// Beyond this the ladder has decided everything: day 22 has come and the
@@ -28,13 +38,21 @@ const CEILING_AFTER_LICENCE_MS = 23 * DAY_MS;
 
 /// How far a box may be ahead of a fresh licence before that is called a wrong
 /// clock. The cloud's clock was once 20 hours out and Mado's box 3 hours out,
-/// and the cloud may hand out a licence it signed some hours ago.
+/// and the cloud may hand out a licence it signed some hours ago. Also how much
+/// a start may add to highest seen with no questions, so that a box switched
+/// off at night or for a day goes on exactly as it did.
 const HONEST_GAP_MS = 48 * 60 * 60 * 1000;
 
 /// How far the system clock may pull ahead of the monotonic clock within one
 /// run before that is called a jump. Elapsed time cannot do it: the two run at
 /// the same speed, so what is left is somebody or something setting the clock.
 const JUMP_MS = 60 * 60 * 1000;
+
+/// How long the box must run on a date that a start stepped to before that date
+/// is believed. The same day a shift gets, and long enough for a full service to
+/// see the date on its receipts. Reboots do not count, because a blocked till
+/// gets rebooted.
+const CONFIRM_MS = DAY_MS;
 
 const SAVE_EVERY_MS = 15 * 60 * 1000;
 
@@ -55,7 +73,7 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  * 3. The system clock raises highest seen only up to the licence's ceiling,
  *    `max(validUntil, issuedAt) + 23 days`. A box in use climbs to that ceiling
  *    a day at a time, so a cafe that really stopped paying stays closed after
- *    the clock is wound back. A date past the ceiling still counts for the
+ *    the clock is wound back. A date past the ceiling can still count for the
  *    ladder while the clock says it, but it is not remembered. Most likely it
  *    is a mistyped year, and putting the date right has to heal the till with
  *    no internet. Nothing is lost: a date past the ceiling decides nothing the
@@ -65,10 +83,18 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  * 4. Within one run the same goes for a forward jump, at any distance: the
  *    system clock pulling more than an hour ahead of the monotonic clock is a
  *    clock being set, not time passing. It does not count and is not
- *    remembered, so a clock 40 days out for an hour leaves nothing behind. Only
- *    the first look after a start can believe a big step, because that is the
- *    one moment a gap can be real: the box may have been off for a month.
- *    A jump that sticks is remembered at the next restart.
+ *    remembered, so a clock 40 days out for an hour leaves nothing behind.
+ *
+ *    The first look after a start is the one moment a gap can be real, because
+ *    the box may have been off for a month, and it looks the same as a date
+ *    typed wrong before a reboot. So a step of up to 48 hours is believed, and a
+ *    bigger one is held like a jump until the box has run for a day on that
+ *    date, with the system clock keeping pace with the monotonic one. That day
+ *    adds up across restarts, for a cafe that closes at night. Until then the
+ *    ladder stays on highest seen, so a real month off costs its time a day
+ *    late, not at all if a licence lands first, and a wrong date put right
+ *    within the day leaves nothing. A date that goes back, or moves while the
+ *    box runs, ends the wait.
  *
  * 5. A licence is cloud time, and highest seen becomes its `issuedAt`, up or
  *    down. A response from the cloud always counts, however it compares with
@@ -91,6 +117,7 @@ export class LicenceTime {
   private changed = false;
   /// Rule 4: nothing has been compared against the monotonic clock in this run.
   private firstLook = true;
+  private unconfirmed: Unconfirmed | null = null;
 
   /// When BLOCKED began for the licence held: its own day 22, or the moment a
   /// licence put the box there, if that was later.
@@ -111,6 +138,8 @@ export class LicenceTime {
     this.clockAheadMs = stored.clockAheadMs;
     this.blockedSince = stored.blockedSince === null ? null : Date.parse(stored.blockedSince);
     this.notEnforced = stored.notEnforced === true;
+    const step = stored.unconfirmed;
+    if (step) this.unconfirmed = { seen: Date.parse(step.seen), heldMs: step.heldMs };
   }
 
   /// What the box knows without taking the system clock's word for today:
@@ -125,6 +154,7 @@ export class LicenceTime {
     this.newestIssuedAt = issuedAt;
     this.highest = issuedAt;
     this.anchor = this.clock.mono();
+    this.setUnconfirmed(null);
     if (fromCloud) {
       const gap = this.clock.now() - issuedAt;
       this.clockAheadMs = gap > HONEST_GAP_MS ? gap : 0;
@@ -143,13 +173,40 @@ export class LicenceTime {
   observe(licence: Licence): number {
     const system = this.clock.now() - this.clockAheadMs;
     const mono = this.clock.mono();
-    const ticked = this.highest + (mono - this.anchor);
+    const ran = mono - this.anchor;
+    const ticked = this.highest + ran;
     const ceiling = Math.max(licence.validUntil, licence.issuedAt) + CEILING_AFTER_LICENCE_MS;
-    const jumped = !this.firstLook && system > ticked + JUMP_MS;
+    const jumped = this.aheadUnbelieved(system, ticked, ran);
     this.firstLook = false;
     this.highest = system <= ceiling && !jumped ? Math.max(ticked, system) : ticked;
     this.anchor = mono;
     return jumped ? this.highest : Math.max(system, this.highest);
+  }
+
+  /// Rule 4: is the system clock ahead by a step that does not count yet?
+  private aheadUnbelieved(system: number, ticked: number, ran: number): boolean {
+    if (system <= ticked + (this.firstLook ? HONEST_GAP_MS : JUMP_MS)) {
+      this.setUnconfirmed(null);
+      return false;
+    }
+    this.setUnconfirmed(this.heldSoFar(system, ran));
+    return (this.unconfirmed?.heldMs ?? 0) < CONFIRM_MS;
+  }
+
+  /// Null is a plain jump: within a run that is never time passing, so it waits
+  /// for the next start. Only a step a start saw can build up to being believed.
+  private heldSoFar(system: number, ran: number): Unconfirmed | null {
+    const step = this.unconfirmed;
+    if (this.firstLook) {
+      return { seen: system, heldMs: step && system >= step.seen ? step.heldMs : 0 };
+    }
+    if (!step || Math.abs(system - step.seen - ran) > JUMP_MS) return null;
+    return { seen: system, heldMs: step.heldMs + ran };
+  }
+
+  private setUnconfirmed(next: Unconfirmed | null): void {
+    if ((next === null) !== (this.unconfirmed === null)) this.changed = true;
+    this.unconfirmed = next;
   }
 
   markBlocked(at: number): void {
@@ -176,6 +233,10 @@ export class LicenceTime {
       clockAheadMs: this.clockAheadMs,
       blockedSince: this.blockedSince === null ? null : new Date(this.blockedSince).toISOString(),
       notEnforced: this.notEnforced,
+      unconfirmed: this.unconfirmed && {
+        seen: new Date(this.unconfirmed.seen).toISOString(),
+        heldMs: this.unconfirmed.heldMs,
+      },
     };
   }
 
@@ -192,7 +253,9 @@ export function parseStoredTime(text: string): StoredTime | null {
     const dates = [c.highestSeen, c.newestIssuedAt, c.blockedSince ?? c.highestSeen];
     if (!dates.every((d) => Number.isFinite(Date.parse(d)))) return null;
     if (!Number.isFinite(c.clockAheadMs)) return null;
-    return { ...c, blockedSince: c.blockedSince ?? null };
+    const step = c.unconfirmed;
+    const stepReadable = Number.isFinite(Date.parse(step?.seen ?? '')) && Number.isFinite(step?.heldMs);
+    return { ...c, blockedSince: c.blockedSince ?? null, unconfirmed: stepReadable ? step : null };
   } catch {
     return null;
   }
