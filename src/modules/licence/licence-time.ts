@@ -132,6 +132,11 @@ export class LicenceTime {
   private firstLook = true;
   private unconfirmed: Unconfirmed | null = null;
 
+  /// When a step seen at a start was last believed, if it was in this run. Rule
+  /// 4: a shift opened during the wait is on that date, so it looks newer than
+  /// a block the ladder only now finds it is past.
+  stepBelievedAt = 0;
+
   /// When BLOCKED began for the licence held: its own day 22, or the moment a
   /// licence put the box there, if that was later.
   blockedSince: number | null = null;
@@ -223,8 +228,11 @@ export class LicenceTime {
       this.setUnconfirmed(null);
       return false;
     }
+    const before = this.unconfirmed?.heldMs ?? 0;
     this.setUnconfirmed(this.heldSoFar(system, ran));
-    return (this.unconfirmed?.heldMs ?? 0) < CONFIRM_MS;
+    const held = this.unconfirmed?.heldMs ?? 0;
+    if (before < CONFIRM_MS && held >= CONFIRM_MS) this.stepBelievedAt = system;
+    return held < CONFIRM_MS;
   }
 
   /// Null is a plain jump: within a run that is never time passing, so it waits

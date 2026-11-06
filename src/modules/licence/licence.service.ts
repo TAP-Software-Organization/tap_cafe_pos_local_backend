@@ -73,8 +73,10 @@ export class LicenceService implements OnModuleDestroy {
    * there, if that is later: a licence landing mid-shift with a date long past
    * must not stop a lunch service without warning.
    *
-   * The 24 hours run on trusted time, not on the system clock: a wrong date
-   * typed in mid-shift must not end them all at once.
+   * The 24 hours run on effective time, which a wrong date typed in mid-shift
+   * does not touch, so it cannot end them all at once. A start of the block
+   * later than effective time came from a date that has since been put right,
+   * and counts for nothing.
    *
    * `openedAt` is the box's own clock, so winding it back to open a shift
    * "before" the block can buy at most what is left of those 24 hours.
@@ -83,10 +85,12 @@ export class LicenceService implements OnModuleDestroy {
     if (this.standingDown()) return;
     const held = this.held();
     if (!held) return;
-    if (this.step(held).state !== 'BLOCKED') return;
+    const step = this.step(held);
+    if (step.state !== 'BLOCKED') return;
 
-    const began = Math.max(blockedFrom(held.validUntil), this.time.blockedSince ?? 0);
-    const stillGoing = this.time.trusted <= began + OPEN_SHIFT_LIMIT_MS;
+    const marked = this.time.blockedSince ?? 0;
+    const began = Math.max(blockedFrom(held.validUntil), marked <= step.now ? marked : 0);
+    const stillGoing = step.now <= began + OPEN_SHIFT_LIMIT_MS;
     if (shift.openedAt.getTime() <= began && stillGoing) return;
 
     throw new HttpException(
@@ -196,14 +200,15 @@ export class LicenceService implements OnModuleDestroy {
 
   /// Where the licence held stands right now. Writes down when BLOCKED began,
   /// so that losing the file cannot pass for a licence arriving late.
-  private step(held: Licence): ReturnType<typeof ladder> {
+  private step(held: Licence): ReturnType<typeof ladder> & { now: number } {
     this.time.startFrom(held.issuedAt);
-    const step = ladder(held.validUntil, this.time.observe(held));
+    const now = this.time.observe(held);
+    const step = ladder(held.validUntil, now);
     if (step.state === 'BLOCKED' && !this.blockKnown(held)) {
-      this.time.markBlocked(blockedFrom(held.validUntil));
+      this.time.markBlocked(Math.max(blockedFrom(held.validUntil), this.time.stepBelievedAt));
     }
     this.saveTime();
-    return step;
+    return { ...step, now };
   }
 
   /// Has BLOCKED already begun for this licence, or one no longer than it?
@@ -214,7 +219,8 @@ export class LicenceService implements OnModuleDestroy {
   /// A licence that puts a box into BLOCKED starts the 24 hours for a shift
   /// already open, but only on the way in. An expired licence is re-issued every
   /// hour, and fetched again after the file is deleted: if each of those counted,
-  /// the 24 hours would never run out. A stand-down ending is a way in too.
+  /// the 24 hours would never run out. A stand-down ending is a way in too, and
+  /// so is a step seen at a start coming to be believed: see `step`.
   private settleBlock(held: Licence, wasBlocked: boolean, resumed: boolean, now: number): void {
     if (ladder(held.validUntil, now).state !== 'BLOCKED') return;
     if (resumed || (!wasBlocked && !this.blockKnown(held))) {
