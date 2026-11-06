@@ -61,6 +61,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // as the server that found such a file in its working directory would take
     // all four as its own, and serve the estate while believing it was a till.
     // Its own env is the only thing that should speak for it.
+    if (this.cfg.role === 'client') this.tightenConfigFile();
     if (this.cfg.role === 'client') this.loadPersistedConfig();
     if (this.cfg.role === 'client') await this.settleNodeIdentity();
 
@@ -94,7 +95,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
    * after {@link stop} — provisioning switches branch mid-process by resetting
    * the database, pointing the config at the new branch, and calling this.
    */
-  async start(): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
+  async start(
+    opts: { evenIfSuspended?: boolean } = {},
+  ): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
     if (this.cfg.role !== 'client' || !this.cfg.enabled) {
       this.log.log(`sync client disabled (role=${this.cfg.role}, enabled=${this.cfg.enabled})`);
       return 'disabled';
@@ -102,8 +105,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Here rather than at the one call site in onModuleInit: restart() comes
     // through this too, and a gate that only covers the first way in is not a
     // gate. A successful binding clears the flag before restarting, so the
-    // box resumes the moment it is properly bound.
-    const suspended = this.suspendedReason();
+    // box resumes the moment it is properly bound. `evenIfSuspended` is for the
+    // one caller that has just heard the server accept this token, and lifts
+    // the flag only once this has worked.
+    const suspended = opts.evenIfSuspended ? null : this.suspendedReason();
     if (suspended) {
       this.log.error(
         `sync client not started — this box was told to stop until it is bound again (${suspended}). ` +
@@ -192,32 +197,29 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The server was asked to bind this box to a branch and said no. Stop
-   * syncing until it says yes.
+   * The server has turned down the binding this box holds: its token was
+   * revoked, or another box took the branch. Stop syncing until it is bound
+   * again.
    *
-   * Someone standing at this till is telling it that it is not the box it
-   * thinks it is. Until that is settled it must not go on speaking for the
-   * branch it used to hold: on 8 October a box in exactly this state — a
-   * refused binding, and a database that had been re-seeded under it — pushed
-   * demo rows over a real cafe's tenant and branch on the server.
+   * It must not go on speaking for a branch that is no longer its own: on
+   * 8 October a box in exactly this state, on a database that had been
+   * re-seeded under it, pushed demo rows over a real cafe's tenant and branch
+   * on the server.
    *
-   * The token is kept, not deleted. It is the only way back to that branch if
-   * the refusal was a mistyped password, and the operator standing there will
-   * simply try again. The till itself keeps working; only the conversation
-   * with the server is paused.
+   * A refused password is not a reason to be here. {@link ProvisioningService}
+   * checks the token first, because a guess at the owner's password says
+   * nothing about the box.
+   *
+   * The token is kept, not deleted. It is the only record of which branch this
+   * box was serving. The till itself keeps working; only the conversation with
+   * the server is paused.
    *
    * Written down, because a suspension that a restart undoes is not a
    * suspension — the box would come back up pushing.
    */
   async suspendAfterRefusedBinding(reason: string): Promise<void> {
     const persisted = this.readProvisioned();
-    if (persisted) {
-      fs.writeFileSync(
-        this.configPath(),
-        JSON.stringify({ ...persisted, suspended: reason }, null, 2),
-        'utf8',
-      );
-    }
+    if (persisted) this.writeConfig({ ...persisted, suspended: reason });
     this.log.error(
       `sync: binding was refused (${reason}) — this box has stopped syncing until it is bound again. ` +
         'Its branch and token are still on disk; provisioning successfully clears this.',
@@ -253,11 +255,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Written from `c`, not merged over what was there: a successful binding
     // is what lifts a suspension, and carrying the old fields forward would
     // carry that too.
-    fs.writeFileSync(
-      this.configPath(),
-      JSON.stringify({ ...c, nodeId, bindingId }, null, 2),
-      'utf8',
-    );
+    this.writeConfig({ ...c, nodeId, bindingId });
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
     if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
@@ -278,6 +276,78 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       return JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Does this box already speak for a branch, by either route: through the app,
+   * or the older way with the branch in its environment?
+   *
+   * The file alone cannot answer. A box can hold one with nothing but its node
+   * id, and an env-configured till has none at all.
+   *
+   * Garbage in the file reads as not bound. A power cut under an older build
+   * could leave it empty or half written, and such a till cannot log anyone in
+   * either, because it no longer knows its branch. Calling that bound would
+   * leave it needing a token nobody can get, with only a shell to fix it; the
+   * owner's password and the attempt limit are still in the way. A file the box
+   * cannot read at all (EACCES, EIO) may be perfectly good, so that stays bound.
+   */
+  isBound(): boolean {
+    if (this.cfg.branchId || this.cfg.branchToken) return true;
+    try {
+      const c = JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
+      return !!(c?.branchId || c?.branchToken);
+    } catch (e: any) {
+      return e?.name !== 'SyntaxError' && e?.code !== 'ENOENT';
+    }
+  }
+
+  /** The server has confirmed this box's token after all, so the stop is lifted.
+   *  Only the flag goes: this can run on a binding written a moment ago. */
+  liftSuspension(): void {
+    const persisted = this.readProvisioned();
+    if (!persisted?.suspended) return;
+    const { suspended: _lifted, ...rest } = persisted;
+    this.writeConfig(rest);
+  }
+
+  /**
+   * Replace the record whole or not at all. Written beside it, flushed, then
+   * renamed over it, so a power cut leaves the old file or the new one and
+   * never half of either. It holds the sync token, so only the box may read it.
+   * The fchmod is there for a temp file left by a crash, which keeps its mode
+   * when opened again.
+   */
+  private writeConfig(contents: object): void {
+    const target = this.configPath();
+    const temp = `${target}.${process.pid}.tmp`;
+    const fd = fs.openSync(temp, 'w', 0o600);
+    try {
+      fs.fchmodSync(fd, 0o600);
+      // writeFileSync, not writeSync: on a full disk one write may land only
+      // part of the data, and a truncated record now reads as "not bound".
+      fs.writeFileSync(fd, JSON.stringify(contents, null, 2));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, target);
+    this.flushDirectory(path.dirname(target));
+  }
+
+  /** The rename is not durable until the directory is. A failure is not a failed
+   *  write, which has already happened, and some filesystems refuse this. */
+  private flushDirectory(dir: string): void {
+    try {
+      const fd = fs.openSync(dir, 'r');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e: any) {
+      this.log.warn(`could not flush ${dir}: ${e?.message ?? e}`);
     }
   }
 
@@ -305,11 +375,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       // An existing box meeting this for the first time. Write the name down
       // before using it, or a restart would invent another one and the server
       // would see a new box every time this one rebooted.
-      fs.writeFileSync(
-        this.configPath(),
-        JSON.stringify({ ...persisted, nodeId }, null, 2),
-        'utf8',
-      );
+      this.writeConfig({ ...persisted, nodeId });
       this.log.warn(`sync: this box had no name of its own; it is now ${nodeId}`);
     }
 
@@ -336,6 +402,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   private configPath(): string {
     return process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+  }
+
+  /** Files written by older builds are readable by every user on the machine.
+   *  A failure here is logged and nothing more: it must not keep a till down. */
+  private tightenConfigFile(): void {
+    try {
+      fs.chmodSync(this.configPath(), 0o600);
+    } catch (e: any) {
+      if (e?.code !== 'ENOENT') this.log.warn(`could not restrict sync-config.json: ${e?.message ?? e}`);
+    }
   }
 
   private loadPersistedConfig() {

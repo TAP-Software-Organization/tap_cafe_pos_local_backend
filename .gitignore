@@ -14,6 +14,7 @@ generated/
 # Written by the backend when a box is provisioned through the app, and it
 # holds that branch's token. Never source — it belongs to the machine.
 /sync-config.json
+/sync-config.json.*.tmp
 
 # The receipt logo the console uploaded, kept where the printer service
 # reads it from. Runtime state: re-uploading it is how you change it.
