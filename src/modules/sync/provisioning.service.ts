@@ -31,8 +31,9 @@ const TOKEN_CHECK_TIMEOUT_MS = 10_000;
 /// that can run at a time.
 const OWNER_CHECK_TIMEOUT_MS = 30_000;
 /// A whole branch over a cafe's link. Past the three minutes the till waits,
-/// because the box carries on without it.
-const SNAPSHOT_TIMEOUT_MS = 5 * 60 * 1000;
+/// because the box carries on without it. Generous, because giving up is dear:
+/// every retry has the server replace the token again.
+const SNAPSHOT_TIMEOUT_MS = 15 * 60 * 1000;
 /// How often a stopped box asks again when it got no answer at start-up. Boxes
 /// boot with the link down, and nobody is coming to reboot them.
 const SUSPENSION_RECHECK_MS = 5 * 60 * 1000;
@@ -158,14 +159,60 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
       throw new ConflictException('Касса уже привязывается. Подождите пару минут и обновите экран.');
     }
     this.binding = true;
+    const progress = { tokenIssued: false };
     try {
-      return await this.bind(req);
+      return await this.bind(req, progress);
+    } catch (e) {
+      if (progress.tokenIssued) await this.checkTokenAfterFailedBind();
+      throw e;
     } finally {
       this.binding = false;
     }
   }
 
-  private async bind(req: ProvisionRequest) {
+  /**
+   * A bind that failed after the server issued a token may have cost this box
+   * its binding: the server has already replaced the old token, so the till
+   * goes on selling while sync gets 410 and nothing says so. If nobody retries,
+   * that is how it stays.
+   *
+   * What failed is usually the link, and then this check fails too, so no
+   * answer means ask again later. Never throws: the person at the till needs
+   * the error that stopped the bind, not this one.
+   */
+  private async checkTokenAfterFailedBind(): Promise<void> {
+    if (!this.cfg.branchToken || this.client.suspendedReason()) return;
+    let answered = false;
+    try {
+      answered = (await this.suspendIfTokenRefused()) !== 'unknown';
+    } catch (e: any) {
+      this.log.error(`could not record the token check: ${e?.message ?? e}`);
+    }
+    if (!answered) this.scheduleTokenCheck();
+  }
+
+  private scheduleTokenCheck(): void {
+    clearTimeout(this.recheckTimer);
+    this.recheckTimer = setTimeout(
+      () => detached(this.log, 'token check after failed bind', this.retryTokenCheck()),
+      SUSPENSION_RECHECK_MS,
+    );
+    this.recheckTimer.unref();
+  }
+
+  /** Holds the bind lock: under a running bind the old token gets 410 for no
+   *  reason of its own, and that must not stop the binding being written. */
+  private async retryTokenCheck(): Promise<void> {
+    if (this.binding) return this.scheduleTokenCheck();
+    this.binding = true;
+    try {
+      await this.checkTokenAfterFailedBind();
+    } finally {
+      this.binding = false;
+    }
+  }
+
+  private async bind(req: ProvisionRequest, progress: { tokenIssued: boolean }) {
     if (!this.cfg.remoteUrl) {
       throw new BadGatewayException('REMOTE_SYNC_URL is not configured on this box');
     }
@@ -202,6 +249,7 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
     if (!body?.branchId || !body?.syncToken) {
       throw new BadGatewayException('Server did not return a branch credential');
     }
+    progress.tokenIssued = true;
 
     // Refuse before touching anything if this box can't actually load a
     // snapshot: applySnapshot needs `session_replication_role = replica`, a
@@ -275,9 +323,10 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
   }
 
   /** After a refused bind: stop only if the server refuses this box's own token. */
-  private async suspendIfTokenRefused(): Promise<void> {
+  private async suspendIfTokenRefused(): Promise<TokenAnswer['state']> {
     const answer = await this.askAboutToken();
     if (answer.state === 'refused') await this.client.suspendAfterRefusedBinding(answer.reason);
+    return answer.state;
   }
 
   /**

@@ -617,6 +617,191 @@ describe('ProvisioningService, fetching the snapshot', () => {
   });
 });
 
+/// The owner hands over a till, the password is accepted, and then something
+/// fails. The server has already replaced this box's token by then.
+describe('ProvisioningService, a bind that fails after the token was issued', () => {
+  const realFetch = global.fetch;
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+  const credential = { branchId: 'b2', branchName: 'Mado', syncToken: 'new-token' };
+  const attempt = { username: '+99365000000', password: 'owner-password' };
+  const replaced = () => json(410, { code: 'REPLACED', message: 'Another device was set up' });
+  const alive = () => json(200, { entry: null });
+  const dropped = () => {
+    throw new Error('ECONNRESET');
+  };
+  const fiveMinutes = 5 * 60 * 1000;
+
+  let engine: { canReplicate: jest.Mock; resetForProvision: jest.Mock; applySnapshot: jest.Mock };
+  let client: {
+    stop: jest.Mock;
+    start: jest.Mock;
+    applyProvisionedConfig: jest.Mock;
+    suspendAfterRefusedBinding: jest.Mock;
+    suspendedReason: jest.Mock;
+  };
+  let box: ProvisioningService | undefined;
+  let tokenChecks: number;
+
+  const bindWith = (
+    { snapshot = dropped, token = replaced }: { snapshot?: () => Response; token?: () => Response },
+    cfg: Partial<SyncConfig> = { branchToken: 'old-token', branchId: 'b1' },
+  ) => {
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/auth/branch/provision')) return json(200, credential);
+      if (url.includes('/sync/rows')) {
+        tokenChecks++;
+        return token();
+      }
+      return snapshot();
+    }) as unknown as typeof fetch;
+    box = new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, {
+      remoteUrl: 'https://cloud.test/api',
+      ...cfg,
+    } as SyncConfig);
+    return box;
+  };
+
+  beforeEach(() => {
+    tokenChecks = 0;
+    engine = {
+      canReplicate: jest.fn().mockResolvedValue(true),
+      resetForProvision: jest.fn(),
+      applySnapshot: jest.fn().mockResolvedValue(3),
+    };
+    client = {
+      stop: jest.fn(),
+      start: jest.fn(),
+      applyProvisionedConfig: jest.fn(),
+      suspendAfterRefusedBinding: jest.fn(),
+      suspendedReason: jest.fn().mockReturnValue(null),
+    };
+  });
+  afterEach(() => {
+    box?.onModuleDestroy();
+    box = undefined;
+    global.fetch = realFetch;
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('stops the box when the snapshot drops and the token is gone', async () => {
+    await expect(bindWith({}).provision(attempt)).rejects.toMatchObject({ status: 502 });
+
+    expect(client.suspendAfterRefusedBinding).toHaveBeenCalledWith('410: Another device was set up');
+  });
+
+  it('stops it when the box cannot load a snapshot at all', async () => {
+    engine.canReplicate.mockResolvedValue(false);
+
+    await expect(bindWith({}).provision(attempt)).rejects.toMatchObject({ status: 412 });
+
+    expect(client.suspendAfterRefusedBinding).toHaveBeenCalled();
+  });
+
+  it('stops it when the failure comes after the wipe', async () => {
+    engine.applySnapshot.mockRejectedValue(new Error('load failed'));
+
+    await expect(
+      bindWith({ snapshot: () => json(200, { cursor: '1', tables: [] }) }).provision(attempt),
+    ).rejects.toThrow('load failed');
+
+    expect(client.suspendAfterRefusedBinding).toHaveBeenCalled();
+  });
+
+  it('leaves it syncing when the old token still works', async () => {
+    // Bound to another branch: the server replaced nothing of this box's.
+    await expect(bindWith({ token: alive }).provision(attempt)).rejects.toMatchObject({ status: 502 });
+
+    expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+  });
+
+  it('asks again later when the link that failed the snapshot fails the check too', async () => {
+    // The usual case. Without this the box is left selling on a dead token
+    // with no flag, which is what the check is there to end.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    let online = false;
+    const service = bindWith({ token: () => (online ? replaced() : dropped()) });
+
+    await expect(service.provision(attempt)).rejects.toMatchObject({ status: 502 });
+    expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
+
+    online = true;
+    await jest.advanceTimersByTimeAsync(fiveMinutes);
+
+    expect(client.suspendAfterRefusedBinding).toHaveBeenCalled();
+  });
+
+  it('stops asking once it has a clear answer', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const service = bindWith({ token: replaced });
+
+    await expect(service.provision(attempt)).rejects.toBeDefined();
+    await jest.advanceTimersByTimeAsync(fiveMinutes * 3);
+
+    expect(tokenChecks).toBe(1);
+  });
+
+  it('does not check the old token under a bind in progress', async () => {
+    // It would get 410 for that bind's own reasons, and stop the new binding.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    const service = bindWith({ token: dropped });
+    await expect(service.provision(attempt)).rejects.toBeDefined();
+    const checksSoFar = tokenChecks;
+
+    (service as any).binding = true;
+    await jest.advanceTimersByTimeAsync(fiveMinutes);
+
+    expect(tokenChecks).toBe(checksSoFar);
+  });
+
+  it('gives the owner the real error even if recording the stop fails', async () => {
+    client.suspendAfterRefusedBinding.mockRejectedValue(new Error('no space'));
+
+    await expect(bindWith({}).provision(attempt)).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('frees the box for the retry', async () => {
+    const service = bindWith({ token: alive });
+    await expect(service.provision(attempt)).rejects.toMatchObject({ status: 502 });
+
+    await expect(service.provision(attempt)).rejects.toMatchObject({ status: 502 });
+  });
+
+  it('has nothing to check on a first bind', async () => {
+    await expect(bindWith({}, {}).provision(attempt)).rejects.toMatchObject({ status: 502 });
+
+    expect(tokenChecks).toBe(0);
+  });
+
+  it('does not ask about a wrong password this way', async () => {
+    // No token was issued, so nothing was replaced and nothing needs watching.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/auth/branch/provision')) return json(401, { message: 'Invalid credentials' });
+      tokenChecks++;
+      throw new Error('ECONNRESET');
+    }) as unknown as typeof fetch;
+    box = new ProvisioningService(client as any, engine as any, {} as any, {
+      remoteUrl: 'https://cloud.test/api',
+      branchToken: 'old-token',
+    } as SyncConfig);
+
+    await expect(box.provision(attempt)).rejects.toMatchObject({ status: 401 });
+    const checksSoFar = tokenChecks;
+    await jest.advanceTimersByTimeAsync(fiveMinutes * 2);
+
+    expect(tokenChecks).toBe(checksSoFar);
+  });
+
+  it('gives a big branch on a slow link 15 minutes', async () => {
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+
+    await bindWith({ snapshot: () => json(200, { cursor: '1', tables: [] }) }).provision(attempt);
+
+    expect(timeout).toHaveBeenCalledWith(15 * 60 * 1000);
+  });
+});
+
 /// A throwaway HTTP server on a port of its own, which to `fetch` is another host.
 async function serveOn(
   handler: RequestListener,
