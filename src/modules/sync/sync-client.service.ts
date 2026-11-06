@@ -24,6 +24,7 @@ const HEALTH_MIN_GAP_MS = 10 * 1000;
 /// for 30 days, so missing a few of these costs nothing.
 const LICENCE_EVERY_MS = 60 * 60 * 1000;
 import { detached } from '../../common/detached';
+import { writeFileAtomic } from '../../common/write-file-atomic';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -329,43 +330,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.writeConfig(rest);
   }
 
-  /**
-   * Replace the record whole or not at all. Written beside it, flushed, then
-   * renamed over it, so a power cut leaves the old file or the new one and
-   * never half of either. It holds the sync token, so only the box may read it.
-   * The fchmod is there for a temp file left by a crash, which keeps its mode
-   * when opened again.
-   */
+  /// Replace the record whole or not at all. It holds the sync token, so only
+  /// the box may read it.
   private writeConfig(contents: object): void {
-    const target = this.configPath();
-    const temp = `${target}.${process.pid}.tmp`;
-    const fd = fs.openSync(temp, 'w', 0o600);
-    try {
-      fs.fchmodSync(fd, 0o600);
-      // writeFileSync, not writeSync: on a full disk one write may land only
-      // part of the data, and a truncated record now reads as "not bound".
-      fs.writeFileSync(fd, JSON.stringify(contents, null, 2));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temp, target);
-    this.flushDirectory(path.dirname(target));
-  }
-
-  /** The rename is not durable until the directory is. A failure is not a failed
-   *  write, which has already happened, and some filesystems refuse this. */
-  private flushDirectory(dir: string): void {
-    try {
-      const fd = fs.openSync(dir, 'r');
-      try {
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch (e: any) {
-      this.log.warn(`could not flush ${dir}: ${e?.message ?? e}`);
-    }
+    writeFileAtomic(this.configPath(), JSON.stringify(contents, null, 2), this.log);
   }
 
   /**

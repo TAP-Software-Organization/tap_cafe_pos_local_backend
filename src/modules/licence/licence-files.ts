@@ -21,20 +21,3 @@ export function readIfPresent(file: string): string | null {
     throw e;
   }
 }
-
-/// Whole or not at all, and readable only by the owner: written beside the
-/// target, flushed, then renamed over it, so a power cut leaves the old file
-/// or the new one and never half of either.
-export function writeAtomic(file: string, contents: string): void {
-  const temp = `${file}.${process.pid}.tmp`;
-  const fd = fs.openSync(temp, 'w', 0o600);
-  try {
-    // A temp file left by a crash keeps its old mode through open().
-    fs.fchmodSync(fd, 0o600);
-    fs.writeSync(fd, contents);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(temp, file);
-}

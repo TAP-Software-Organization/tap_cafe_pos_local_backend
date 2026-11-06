@@ -150,6 +150,16 @@ describe('LicenceService', () => {
       expect(statSync(file()).mode & 0o777).toBe(0o600);
     });
 
+    it('tightens a temp file a crash left open to others', () => {
+      const temp = `${file()}.${process.pid}.tmp`;
+      writeFileSync(temp, 'half a fi');
+      chmodSync(temp, 0o644);
+
+      licensed();
+
+      expect(statSync(file()).mode & 0o777).toBe(0o600);
+    });
+
     it('leaves no temp file behind', () => {
       licensed();
 

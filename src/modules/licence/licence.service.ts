@@ -1,7 +1,8 @@
 import { HttpException, Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import type { KeyObject } from 'crypto';
 import { readBoxBinding } from '../../common/box-binding';
-import { licencePath, licenceTimePath, readIfPresent, writeAtomic } from './licence-files';
+import { writeFileAtomic } from '../../common/write-file-atomic';
+import { licencePath, licenceTimePath, readIfPresent } from './licence-files';
 import {
   blockedFrom,
   ladder,
@@ -122,7 +123,7 @@ export class LicenceService implements OnModuleDestroy {
     }
 
     try {
-      writeAtomic(licencePath(), JSON.stringify(next.signed));
+      writeFileAtomic(licencePath(), JSON.stringify(next.signed), this.log);
     } catch (e: any) {
       this.complain(`could not store the licence: ${e?.message ?? e}`);
       return 'NOT_SAVED';
@@ -196,7 +197,7 @@ export class LicenceService implements OnModuleDestroy {
   private saveTime(force = false): void {
     if (!force && !this.time.dueForSaving()) return;
     try {
-      writeAtomic(licenceTimePath(), JSON.stringify(this.time.stored(), null, 2));
+      writeFileAtomic(licenceTimePath(), JSON.stringify(this.time.stored(), null, 2), this.log);
       this.time.saved();
     } catch (e: any) {
       this.complain(`could not store the licence clock: ${e?.message ?? e}`);
