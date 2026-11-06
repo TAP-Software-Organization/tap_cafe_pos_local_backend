@@ -767,10 +767,24 @@ describe('ProvisioningService, a bind that fails after the token was issued', ()
     await expect(service.provision(attempt)).rejects.toMatchObject({ status: 502 });
   });
 
-  it('has nothing to check on a first bind', async () => {
+  it('has nothing to check on a first bind, now or later', async () => {
+    // No token means no answer, ever, and "no answer" would mean a timer that
+    // runs for the life of the box.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+
     await expect(bindWith({}, {}).provision(attempt)).rejects.toMatchObject({ status: 502 });
 
     expect(tokenChecks).toBe(0);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('leaves a box that is already stopped to its own recheck', async () => {
+    client.suspendedReason.mockReturnValue('410: Another device was set up');
+
+    await expect(bindWith({}).provision(attempt)).rejects.toMatchObject({ status: 502 });
+
+    expect(tokenChecks).toBe(0);
+    expect(client.suspendAfterRefusedBinding).not.toHaveBeenCalled();
   });
 
   it('does not ask about a wrong password this way', async () => {
