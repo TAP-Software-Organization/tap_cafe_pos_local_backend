@@ -593,20 +593,14 @@ describe('ProvisioningService, fetching the snapshot', () => {
     ['the token being refused', () => json(401, { message: 'invalid sync token' })],
     ['a body that is not JSON', () => new Response('<html>', { status: 200 })],
     ['JSON that is not a snapshot', () => json(200, { status: 'ok' })],
+    ['a proxy 404 page', () => new Response('<html>not found</html>', { status: 404 })],
+    ['a JSON 404, which the gateway never gives here', () => json(404, { message: 'Cannot GET /sync/snapshot' })],
   ])('wipes nothing on %s', async (_what, snapshot) => {
     await expect(bindWith(snapshot)).rejects.toMatchObject({ status: 502 });
 
     expect(engine.resetForProvision).not.toHaveBeenCalled();
     expect(client.stop).not.toHaveBeenCalled();
     expect(client.applyProvisionedConfig).not.toHaveBeenCalled();
-  });
-
-  it('falls back to a full pull only when the remote has no snapshot', async () => {
-    await bindWith(() => json(404, { message: 'Cannot GET /sync/snapshot' }));
-
-    expect(engine.resetForProvision).toHaveBeenCalled();
-    expect(engine.applySnapshot).not.toHaveBeenCalled();
-    expect(client.applyProvisionedConfig).toHaveBeenCalled();
   });
 
   it('loads a snapshot it got', async () => {

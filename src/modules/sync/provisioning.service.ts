@@ -228,15 +228,10 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
     await this.images.clearLocal(); // drop the previous branch's photos
 
     // Bootstrap from a consistent snapshot of the branch's current state rather
-    // than replaying the whole remote change-log — instant, no orphan/FK jams,
-    // and only this branch's data. Falls back to a from-zero pull if the remote
-    // is too old to offer a snapshot.
-    if (snap) {
-      const n = await this.engine.applySnapshot(snap);
-      this.log.warn(`provisioning: applied snapshot (${n} rows) for branch ${body.branchName}`);
-    } else {
-      this.log.warn('provisioning: no snapshot available — falling back to full pull from zero');
-    }
+    // than replaying the whole remote change-log: instant, no orphan/FK jams,
+    // and only this branch's data.
+    const n = await this.engine.applySnapshot(snap);
+    this.log.warn(`provisioning: applied snapshot (${n} rows) for branch ${body.branchName}`);
 
     // Mark the box provisioned only now that its data is actually in place, so a
     // failed load above leaves /setup/status honest (not provisioned) rather
@@ -337,13 +332,14 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
 
   /**
    * Pull the branch snapshot from the remote sync surface, ahead of the wipe.
-   * Null only on a 404, a remote too old to offer one, where provisioning falls
-   * back to a full pull. Anything else throws, because going on would wipe a
-   * working box over a dropped connection.
+   * Anything but a snapshot throws, because going on would wipe a working box.
+   * There is no fallback for a 404: the gateway has served this route since
+   * September and never answers it with one, so a 404 can only be something in
+   * the way, and the cloud is never older than a box.
    */
   private async fetchSnapshot(
     branchToken: string,
-  ): Promise<{ cursor: string; tables: { name: string; rows: unknown[] }[] } | null> {
+  ): Promise<{ cursor: string; tables: { name: string; rows: unknown[] }[] }> {
     try {
       const res = await fetch(`${this.cfg.remoteUrl}/sync/snapshot`, {
         headers: {
@@ -353,7 +349,6 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
         },
         signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
       });
-      if (res.status === 404) return null; // remote predates snapshot support
       if (res.ok) {
         const snap = (await res.json()) as { cursor: string; tables: { name: string; rows: unknown[] }[] };
         if (Array.isArray(snap?.tables)) return snap;
