@@ -112,8 +112,7 @@ export class LicenceTime {
     return Math.max(system, this.highest);
   }
 
-  setBlockedSince(at: number | null): void {
-    if (at === this.blockedSince) return;
+  markBlocked(at: number): void {
     this.blockedSince = at;
     this.changed = true;
   }

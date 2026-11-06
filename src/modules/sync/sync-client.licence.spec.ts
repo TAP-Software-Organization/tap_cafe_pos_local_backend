@@ -129,9 +129,12 @@ describe('the sync client fetching a licence', () => {
 
   it('asks again when the link comes back', async () => {
     let reconnected: () => void = () => undefined;
-    jest.spyOn(HttpSyncTransport.prototype, 'onReconnect').mockImplementation((handler) => {
-      reconnected = handler as () => void;
-    });
+    // HTTP itself never reconnects, so the socket's call is played by hand.
+    (jest.spyOn(HttpSyncTransport.prototype, 'onReconnect') as jest.SpyInstance).mockImplementation(
+      (handler: () => void) => {
+        reconnected = handler;
+      },
+    );
     await client().start();
     await settle();
 

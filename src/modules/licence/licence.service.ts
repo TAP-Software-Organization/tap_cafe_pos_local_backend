@@ -75,7 +75,6 @@ export class LicenceService implements OnModuleDestroy {
    * "before" the block can buy at most what is left of those 24 hours.
    */
   assertNewOrdersOpen(shift: { openedAt: Date }): void {
-    if (!this.key) return;
     const held = this.held();
     if (!held) return;
     const now = this.now(held);
@@ -129,9 +128,13 @@ export class LicenceService implements OnModuleDestroy {
       return 'NOT_SAVED';
     }
 
+    // Only on the way in. An expired licence is re-issued every hour, and if
+    // each copy counted, the 24 hours would never run out. There is nothing to
+    // clear on the way out: any later block starts after this date anyway.
     const wasBlocked = current ? ladder(current.validUntil, now).state === 'BLOCKED' : false;
-    if (ladder(next.validUntil, now).state !== 'BLOCKED') this.time.setBlockedSince(null);
-    else if (!wasBlocked) this.time.setBlockedSince(now);
+    if (!wasBlocked && ladder(next.validUntil, now).state === 'BLOCKED') {
+      this.time.markBlocked(now);
+    }
     this.saveTime();
 
     this.log.log(`licence stored: ${next.plan}, valid until ${new Date(next.validUntil).toISOString()}`);
