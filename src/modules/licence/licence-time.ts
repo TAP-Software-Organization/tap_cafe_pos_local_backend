@@ -19,6 +19,7 @@ export interface StoredTime {
   newestIssuedAt: string;
   clockAheadMs: number;
   blockedSince: string | null;
+  notEnforced?: boolean;
 }
 
 /// Beyond this the ladder has decided everything: day 22 has come and the
@@ -29,6 +30,11 @@ const CEILING_AFTER_LICENCE_MS = 23 * DAY_MS;
 /// clock. The cloud's clock was once 20 hours out and Mado's box 3 hours out,
 /// and the cloud may hand out a licence it signed some hours ago.
 const HONEST_GAP_MS = 48 * 60 * 60 * 1000;
+
+/// How far the system clock may pull ahead of the monotonic clock within one
+/// run before that is called a jump. Elapsed time cannot do it: the two run at
+/// the same speed, so what is left is somebody or something setting the clock.
+const JUMP_MS = 60 * 60 * 1000;
 
 const SAVE_EVERY_MS = 15 * 60 * 1000;
 
@@ -54,11 +60,21 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  *    ceiling has not, and someone planning this can wind the clock back
  *    before the box boots anyway.
  *
- * 4. A verified licence with a later `issuedAt` than any before it is cloud
- *    time: highest seen becomes exactly that, up or down. Only strictly later,
- *    or replaying an old file would wind time back.
+ * 4. Within one run the same goes for a forward jump, at any distance: the
+ *    system clock pulling more than an hour ahead of the monotonic clock is a
+ *    clock being set, not time passing. It counts while it lasts and is not
+ *    remembered, so a clock 40 days out for an hour leaves nothing behind. Only
+ *    the first look after a start can believe a big step, because that is the
+ *    one moment a gap can be real: the box may have been off for a month.
+ *    A jump that sticks is remembered at the next restart.
  *
- * 5. A licence fetched from the cloud is also a measurement: `issuedAt` is
+ * 5. A licence is cloud time, and highest seen becomes its `issuedAt`, up or
+ *    down. A response from the cloud always counts, however it compares with
+ *    the last: one wrong date from a cloud with a wrong clock must be undone by
+ *    the next right one. A file carried in by hand has to be later than any
+ *    before it, or replaying an old one would wind time back.
+ *
+ * 6. A licence fetched from the cloud is also a measurement: `issuedAt` is
  *    roughly now. A system clock more than 48 hours ahead of it is proven
  *    wrong, and the gap is subtracted until the next such licence. A file
  *    carried in by hand proves nothing, because it may be weeks old.
@@ -71,9 +87,16 @@ export class LicenceTime {
   private clockAheadMs = 0;
   private savedHighest = 0;
   private changed = false;
+  /// Rule 4: nothing has been compared against the monotonic clock in this run.
+  private firstLook = true;
 
-  /// When a licence put this box straight into BLOCKED, if one did.
+  /// When BLOCKED began for the licence held: its own day 22, or the moment a
+  /// licence put the box there, if that was later.
   blockedSince: number | null = null;
+
+  /// The cloud said enforcement does not apply to this branch. Kept on disk,
+  /// because a box can be off or offline for as long as that stays true.
+  notEnforced = false;
 
   constructor(
     private readonly clock: LicenceClock,
@@ -85,11 +108,18 @@ export class LicenceTime {
     this.newestIssuedAt = Date.parse(stored.newestIssuedAt);
     this.clockAheadMs = stored.clockAheadMs;
     this.blockedSince = stored.blockedSince === null ? null : Date.parse(stored.blockedSince);
+    this.notEnforced = stored.notEnforced === true;
   }
 
-  /// Rule 4 and 5. Says whether this licence told us anything new.
+  /// What the box knows without taking the system clock's word for today:
+  /// highest seen, as of the last `observe`.
+  get trusted(): number {
+    return this.highest;
+  }
+
+  /// Rule 5 and 6. Says whether this licence told us anything new.
   believe(issuedAt: number, fromCloud: boolean): boolean {
-    if (issuedAt <= this.newestIssuedAt) return false;
+    if (!fromCloud && issuedAt <= this.newestIssuedAt) return false;
     this.newestIssuedAt = issuedAt;
     this.highest = issuedAt;
     this.anchor = this.clock.mono();
@@ -101,19 +131,33 @@ export class LicenceTime {
     return true;
   }
 
-  /// Rules 1 to 3: read the clocks and move highest seen forward.
+  /// A licence found on disk with nothing remembered, after the clock file was
+  /// lost. Only then: a held licence with a wrong date must not undo the cloud.
+  startFrom(issuedAt: number): void {
+    if (this.highest === 0) this.believe(issuedAt, false);
+  }
+
+  /// Rules 1 to 4: read the clocks and move highest seen forward.
   observe(licence: Licence): number {
     const system = this.clock.now() - this.clockAheadMs;
     const mono = this.clock.mono();
     const ticked = this.highest + (mono - this.anchor);
     const ceiling = Math.max(licence.validUntil, licence.issuedAt) + CEILING_AFTER_LICENCE_MS;
-    this.highest = system <= ceiling ? Math.max(ticked, system) : ticked;
+    const jumped = !this.firstLook && system > ticked + JUMP_MS;
+    this.firstLook = false;
+    this.highest = system <= ceiling && !jumped ? Math.max(ticked, system) : ticked;
     this.anchor = mono;
     return Math.max(system, this.highest);
   }
 
   markBlocked(at: number): void {
     this.blockedSince = at;
+    this.changed = true;
+  }
+
+  setNotEnforced(value: boolean): void {
+    if (this.notEnforced === value) return;
+    this.notEnforced = value;
     this.changed = true;
   }
 
@@ -129,6 +173,7 @@ export class LicenceTime {
       newestIssuedAt: new Date(this.newestIssuedAt).toISOString(),
       clockAheadMs: this.clockAheadMs,
       blockedSince: this.blockedSince === null ? null : new Date(this.blockedSince).toISOString(),
+      notEnforced: this.notEnforced,
     };
   }
 

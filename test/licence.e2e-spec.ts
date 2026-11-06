@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import request from 'supertest';
@@ -90,7 +90,11 @@ describe('the box licence', () => {
       goTo(at);
     }
 
+    /// Time really passing: the clock nobody can set moves along with the other.
     function goTo(at: number): void {
+      const moved = Math.max(0, at - clock.now());
+      const mono = clock.mono() + moved;
+      clock.mono = () => mono;
       clock.now = () => at;
       licence.status();
     }
@@ -113,7 +117,7 @@ describe('the box licence', () => {
     const expectRefusal = (res: request.Response) => {
       expect(res.status).toBe(403);
       expect(res.body.code).toBe('LICENCE_EXPIRED');
-      expect(res.body.message).toMatch(/Contact Zakazet/);
+      expect(res.body.message).toMatch(/Check the date on the till.*contact Zakazet/);
     };
 
     describe('every way of opening a new order, once BLOCKED', () => {
@@ -323,6 +327,29 @@ describe('the box licence', () => {
       );
 
       await dineIn().expect(201);
+    });
+
+    it('takes the ladder off when the cloud stops enforcing, keeping the file', async () => {
+      blockedHoursAgo();
+      expectRefusal(await dineIn());
+
+      licence.standDown();
+
+      await dineIn().expect(201);
+      const res = await staff(token, 'get', '/licence/status').expect(200);
+      expect(res.body.state).toBe('NOT_ENFORCED');
+      expect(existsSync(join(dir, 'licence.json'))).toBe(true);
+    });
+
+    it('keeps the shift that was open through a wrong date typed in', async () => {
+      const validUntil = realNow + 20 * DAY_MS;
+      licensedUntil(validUntil, realNow);
+      await openedAt(realNow - HOUR);
+
+      clock.now = () => realNow + 400 * DAY_MS;
+
+      await dineIn().expect(201);
+      expect((await staff(token, 'get', '/licence/status')).body.state).toBe('BLOCKED');
     });
 
     describe('GET /licence/status', () => {

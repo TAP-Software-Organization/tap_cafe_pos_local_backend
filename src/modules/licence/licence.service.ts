@@ -58,9 +58,10 @@ export class LicenceService implements OnModuleDestroy {
 
   status(): LicenceStatus {
     if (!this.key) return { state: 'OFF', daysLeft: null, validUntil: null };
+    if (this.time.notEnforced) return { state: 'NOT_ENFORCED', daysLeft: null, validUntil: null };
     const held = this.held();
     if (!held) return { state: 'NONE', daysLeft: null, validUntil: null };
-    const { state, daysLeft } = ladder(held.validUntil, this.now(held));
+    const { state, daysLeft } = this.step(held);
     return { state, daysLeft, validUntil: new Date(held.validUntil).toISOString() };
   }
 
@@ -72,17 +73,21 @@ export class LicenceService implements OnModuleDestroy {
    * there, if that is later: a licence landing mid-shift with a date long past
    * must not stop a lunch service without warning.
    *
+   * The 24 hours run on trusted time, not on the system clock: a wrong date
+   * typed in mid-shift must not end them all at once.
+   *
    * `openedAt` is the box's own clock, so winding it back to open a shift
    * "before" the block can buy at most what is left of those 24 hours.
    */
   assertNewOrdersOpen(shift: { openedAt: Date }): void {
+    if (this.time.notEnforced) return;
     const held = this.held();
     if (!held) return;
-    const now = this.now(held);
-    if (ladder(held.validUntil, now).state !== 'BLOCKED') return;
+    if (this.step(held).state !== 'BLOCKED') return;
 
     const began = Math.max(blockedFrom(held.validUntil), this.time.blockedSince ?? 0);
-    if (shift.openedAt.getTime() <= began && now <= began + OPEN_SHIFT_LIMIT_MS) return;
+    const stillGoing = this.time.trusted <= began + OPEN_SHIFT_LIMIT_MS;
+    if (shift.openedAt.getTime() <= began && stillGoing) return;
 
     throw new HttpException(
       {
@@ -90,7 +95,8 @@ export class LicenceService implements OnModuleDestroy {
         code: 'LICENCE_EXPIRED',
         message:
           'New orders are closed: the Zakazet licence has run out. ' +
-          'Open orders can still be paid and closed. Contact Zakazet to renew.',
+          'Open orders can still be paid and closed. Check the date on the till, ' +
+          'then contact Zakazet to renew.',
       },
       403,
     );
@@ -107,15 +113,22 @@ export class LicenceService implements OnModuleDestroy {
     }
     const next = checked.licence;
     const current = this.held();
+    const fromCloud = source === 'cloud';
+
+    // A verified licence is what ends a stand-down, kept or not.
+    const resumed = this.time.notEnforced;
+    this.time.setNotEnforced(false);
 
     // Before anything is judged by the date: the licence that says the clock
     // is wrong must not be turned down by that same wrong clock. It counts
     // even if the licence itself is not kept.
-    this.time.believe(next.issuedAt, source === 'cloud');
+    this.time.believe(next.issuedAt, fromCloud);
     const now = this.time.observe(next);
+    const wasBlocked = current ? ladder(current.validUntil, now).state === 'BLOCKED' : false;
 
-    const verdict = replacement(current, next, now);
+    const verdict = replacement(current, next, now, fromCloud);
     if (verdict !== 'REPLACE') {
+      if (current) this.settleBlock(current, wasBlocked, resumed, now);
       this.saveTime();
       if (verdict === 'SAME') return 'UNCHANGED';
       this.complain(`licence from ${source} ignored: it is shorter than the one held`);
@@ -129,17 +142,25 @@ export class LicenceService implements OnModuleDestroy {
       return 'NOT_SAVED';
     }
 
-    // Only on the way in. An expired licence is re-issued every hour, and if
-    // each copy counted, the 24 hours would never run out. There is nothing to
-    // clear on the way out: any later block starts after this date anyway.
-    const wasBlocked = current ? ladder(current.validUntil, now).state === 'BLOCKED' : false;
-    if (!wasBlocked && ladder(next.validUntil, now).state === 'BLOCKED') {
-      this.time.markBlocked(now);
-    }
+    this.settleBlock(next, wasBlocked, resumed, now);
     this.saveTime();
 
     this.log.log(`licence stored: ${next.plan}, valid until ${new Date(next.validUntil).toISOString()}`);
     return 'ADOPTED';
+  }
+
+  /// The cloud says enforcement does not apply to this branch, or has lost the
+  /// key it signs with. The box goes back to running as it always has, and any
+  /// licence it holds stays on disk in case enforcement returns: the next
+  /// verified licence picks the ladder up again.
+  ///
+  /// Reached only from the cloud's own answer to this box's sync token, never
+  /// from anything on the box or on the LAN.
+  standDown(): void {
+    if (!this.key) return;
+    if (!this.time.notEnforced) this.log.log('the cloud does not enforce a licence here');
+    this.time.setNotEnforced(true);
+    this.saveTime();
   }
 
   /// A clean stop keeps the last few minutes of highest seen.
@@ -162,12 +183,30 @@ export class LicenceService implements OnModuleDestroy {
     return null;
   }
 
-  private now(held: Licence): number {
-    // A licence file put in place by hand is still a licence.
-    this.time.believe(held.issuedAt, false);
-    const now = this.time.observe(held);
+  /// Where the licence held stands right now. Writes down when BLOCKED began,
+  /// so that losing the file cannot pass for a licence arriving late.
+  private step(held: Licence): ReturnType<typeof ladder> {
+    this.time.startFrom(held.issuedAt);
+    const step = ladder(held.validUntil, this.time.observe(held));
+    if (step.state === 'BLOCKED' && !this.blockKnown(held)) {
+      this.time.markBlocked(blockedFrom(held.validUntil));
+    }
     this.saveTime();
-    return now;
+    return step;
+  }
+
+  /// Has BLOCKED already begun for this licence, or one no longer than it?
+  private blockKnown(licence: Licence): boolean {
+    return (this.time.blockedSince ?? 0) > licence.validUntil;
+  }
+
+  /// A licence that puts a box into BLOCKED starts the 24 hours for a shift
+  /// already open, but only on the way in. An expired licence is re-issued every
+  /// hour, and fetched again after the file is deleted: if each of those counted,
+  /// the 24 hours would never run out. A stand-down ending is a way in too.
+  private settleBlock(held: Licence, wasBlocked: boolean, resumed: boolean, now: number): void {
+    if (ladder(held.validUntil, now).state !== 'BLOCKED') return;
+    if (resumed || (!wasBlocked && !this.blockKnown(held))) this.time.markBlocked(now);
   }
 
   /// Which branch this box serves: the same order of precedence as

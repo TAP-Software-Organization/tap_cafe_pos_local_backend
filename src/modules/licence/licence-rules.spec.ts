@@ -160,6 +160,14 @@ describe('which licence is kept', () => {
     expect(replacement(held(10, 100), held(10, 90), 150)).toBe('SHORTER');
   });
 
+  it('takes whatever the cloud sends now once the held one has expired', () => {
+    expect(replacement(held(10, 100), held(5, 90), 150, true)).toBe('REPLACE');
+  });
+
+  it('keeps a valid longer one over the cloud as well', () => {
+    expect(replacement(held(10, 100), held(20, 90), 50, true)).toBe('SHORTER');
+  });
+
   it('takes a newer shorter one once the held one has expired', () => {
     expect(replacement(held(10, 100), held(20, 90), 150)).toBe('REPLACE');
   });

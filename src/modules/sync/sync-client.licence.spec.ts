@@ -4,6 +4,7 @@ import { HttpSyncTransport } from './sync-http.transport';
 import type { SyncConfig } from './sync.config';
 
 const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
 
 /// Fetching a licence is the least important thing the sync client does, so
 /// what is under test is mostly what it must not do: hold up replication, make
@@ -42,19 +43,22 @@ describe('the sync client fetching a licence', () => {
     }) as unknown as SyncConfig;
 
   const signed = { payload: 'p', signature: 's' };
-  let inbox: { enabled: boolean; accept: jest.Mock };
+  let inbox: { enabled: boolean; accept: jest.Mock; standDown: jest.Mock };
   let answer: () => Promise<Response>;
   let licenceCalls: { url: string; init: RequestInit }[];
   let clients: SyncClientService[];
+  let clockAt: number;
 
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status });
 
   beforeEach(() => {
-    inbox = { enabled: true, accept: jest.fn() };
+    inbox = { enabled: true, accept: jest.fn(), standDown: jest.fn() };
     answer = async () => json(signed);
     licenceCalls = [];
     clients = [];
+    clockAt = 1_000_000;
+    jest.spyOn(performance, 'now').mockImplementation(() => clockAt);
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     jest.spyOn(global, 'fetch').mockImplementation((async (url: string, init: RequestInit) => {
@@ -138,10 +142,30 @@ describe('the sync client fetching a licence', () => {
     await client().start();
     await settle();
 
+    clockAt += 5 * MINUTE;
     reconnected();
     await settle();
 
     expect(licenceCalls).toHaveLength(2);
+  });
+
+  it('leaves it at that when the socket keeps reconnecting', async () => {
+    let reconnected: () => void = () => undefined;
+    (jest.spyOn(HttpSyncTransport.prototype, 'onReconnect') as jest.SpyInstance).mockImplementation(
+      (handler: () => void) => {
+        reconnected = handler;
+      },
+    );
+    await client().start();
+    await settle();
+
+    for (let i = 0; i < 20; i++) {
+      clockAt += 10_000;
+      reconnected();
+    }
+    await settle();
+
+    expect(licenceCalls).toHaveLength(1);
   });
 
   it('never has two requests out at once', async () => {
@@ -183,6 +207,38 @@ describe('the sync client fetching a licence', () => {
 
     expect(inbox.accept).not.toHaveBeenCalled();
     expect(Logger.prototype.warn).not.toHaveBeenCalled();
+  });
+
+  it('stands the box down when the cloud says it does not enforce here', async () => {
+    answer = async () => json({ statusCode: 404, code: 'NOT_ENFORCED' }, 404);
+
+    await client().start();
+    await settle();
+
+    expect(inbox.standDown).toHaveBeenCalledTimes(1);
+    expect(inbox.accept).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['NO_LICENCE', () => json({ code: 'NO_LICENCE' }, 404)],
+    ['an older server', () => json({ statusCode: 404, message: 'Cannot GET' }, 404)],
+    ['an error page', () => new Response('<html>not found</html>', { status: 404 })],
+    ['the words on a different status', () => json({ code: 'NOT_ENFORCED' }, 403)],
+    ['the words on a 200', () => json({ code: 'NOT_ENFORCED' })],
+  ])('does not take %s for that', async (_name, respond) => {
+    answer = async () => respond();
+
+    await client().start();
+    await settle();
+
+    expect(inbox.standDown).not.toHaveBeenCalled();
+  });
+
+  it('does not follow a redirect to whoever else might say so', async () => {
+    await client().start();
+    await settle();
+
+    expect(licenceCalls[0].init.redirect).toBe('manual');
   });
 
   it('only logs a server error', async () => {

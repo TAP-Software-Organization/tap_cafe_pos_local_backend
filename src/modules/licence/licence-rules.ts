@@ -15,7 +15,9 @@ export type LicenceState = 'OK' | 'WARNING' | 'GRACE' | 'LIMITED' | 'BLOCKED';
 
 /// `OFF`: this box has no public key, so the mechanism does not exist here.
 /// `NONE`: it has one and no licence yet. "Not issued yet" is never a block.
-export type LicenceStatusState = LicenceState | 'OFF' | 'NONE';
+/// `NOT_ENFORCED`: the cloud said enforcement does not apply to this branch, so
+/// the box runs as if it had no licence, even if it holds one.
+export type LicenceStatusState = LicenceState | 'OFF' | 'NONE' | 'NOT_ENFORCED';
 
 export interface LicenceStatus {
   state: LicenceStatusState;
@@ -139,13 +141,20 @@ export type Replacement = 'REPLACE' | 'SAME' | 'SHORTER';
 /// Whether a good licence takes the place of the one held.
 ///
 /// The ban on shorter licences stops a cafe being cut short by an old file or
-/// a replay. The one exception is the only way a cloud correction can land: a
-/// newer licence, once the held one has run out anyway.
-export function replacement(current: Licence | null, next: Licence, now: number): Replacement {
+/// a replay. The one exception is the only way a cloud correction can land,
+/// once the held one has run out anyway: a newer licence, or anything the cloud
+/// sends now, since the held licence's `issuedAt` may be the wrong date.
+export function replacement(
+  current: Licence | null,
+  next: Licence,
+  now: number,
+  fromCloud = false,
+): Replacement {
   if (!current) return 'REPLACE';
   if (next.validUntil > current.validUntil) return 'REPLACE';
   if (next.validUntil === current.validUntil) {
     return next.issuedAt > current.issuedAt ? 'REPLACE' : 'SAME';
   }
-  return next.issuedAt > current.issuedAt && current.validUntil < now ? 'REPLACE' : 'SHORTER';
+  const newer = fromCloud || next.issuedAt > current.issuedAt;
+  return newer && current.validUntil < now ? 'REPLACE' : 'SHORTER';
 }

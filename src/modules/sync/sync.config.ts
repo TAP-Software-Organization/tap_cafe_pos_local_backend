@@ -69,6 +69,7 @@ export const LICENCE_INBOX = 'LICENCE_INBOX';
 export interface LicenceInbox {
   readonly enabled: boolean;
   accept(signed: unknown, source: 'cloud'): unknown;
+  standDown(): void;
 }
 
 /** Build the sync config from environment variables (no ConfigModule needed,
