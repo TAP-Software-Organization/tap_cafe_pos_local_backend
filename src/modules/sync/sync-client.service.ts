@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { SyncEngineService } from './sync-engine.service';
@@ -6,8 +6,8 @@ import { SyncNotifyService } from './sync-notify.service';
 import { ImageMirrorService } from './image-mirror.service';
 import { HttpSyncTransport } from './sync-http.transport';
 import { SocketSyncTransport } from './sync-socket.transport';
-import { SYNC_CONFIG } from './sync.config';
-import type { SyncConfig } from './sync.config';
+import { LICENCE_INBOX, SYNC_CONFIG } from './sync.config';
+import type { LicenceInbox, SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
 import type { OutboxEntry } from './sync.types';
@@ -20,7 +20,13 @@ import { randomUUID } from 'crypto';
 const HEALTH_EVERY_MS = 2 * 60 * 1000;
 /// And no more often than this, however many errors arrive at once.
 const HEALTH_MIN_GAP_MS = 10 * 1000;
+/// How often a box that is online asks for a fresher licence. The licence runs
+/// for 30 days, so missing a few of these costs nothing.
+const LICENCE_EVERY_MS = 60 * 60 * 1000;
+/// A flapping socket reconnects every few seconds, and none of that is news.
+const LICENCE_MIN_GAP_MS = 5 * 60 * 1000;
 import { detached } from '../../common/detached';
+import { writeFileAtomic } from '../../common/write-file-atomic';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -50,6 +56,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     private readonly notify: SyncNotifyService,
     private readonly images: ImageMirrorService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
+    @Optional() @Inject(LICENCE_INBOX) private readonly licence?: LicenceInbox,
   ) {}
 
   async onModuleInit() {
@@ -143,6 +150,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       detached(this.log, 'reconnect image reconcile', this.images.reconcile());
       // and any uploads missed while offline
       detached(this.log, 'reconnect image upload reconcile', this.images.reconcileUpstream());
+      if (performance.now() - this.licenceAskedAt >= LICENCE_MIN_GAP_MS) {
+        detached(this.log, 'licence fetch', this.fetchLicence());
+      }
     });
 
     // The engine stays transport-agnostic; this is the one thing it cannot do
@@ -175,6 +185,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // two-minute wait — which is exactly when someone is watching.
     this.reportHealthSoon();
 
+    // Nothing above waits for this and nothing depends on it: a licence is not
+    // part of replication, and the cloud not having one is the ordinary case.
+    clearInterval(this.licenceTimer);
+    this.licenceTimer = setInterval(
+      () => detached(this.log, 'licence fetch', this.fetchLicence()),
+      LICENCE_EVERY_MS,
+    );
+    this.licenceTimer.unref();
+    detached(this.log, 'licence fetch', this.fetchLicence());
+
     return 'started';
   }
 
@@ -183,6 +203,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.stopped = true;
     clearInterval(this.healthTimer);
     this.healthTimer = undefined;
+    clearInterval(this.licenceTimer);
+    this.licenceTimer = undefined;
     this.pushWake?.();
     try {
       this.transport?.stop();
@@ -312,43 +334,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.writeConfig(rest);
   }
 
-  /**
-   * Replace the record whole or not at all. Written beside it, flushed, then
-   * renamed over it, so a power cut leaves the old file or the new one and
-   * never half of either. It holds the sync token, so only the box may read it.
-   * The fchmod is there for a temp file left by a crash, which keeps its mode
-   * when opened again.
-   */
+  /// Replace the record whole or not at all. It holds the sync token, so only
+  /// the box may read it.
   private writeConfig(contents: object): void {
-    const target = this.configPath();
-    const temp = `${target}.${process.pid}.tmp`;
-    const fd = fs.openSync(temp, 'w', 0o600);
-    try {
-      fs.fchmodSync(fd, 0o600);
-      // writeFileSync, not writeSync: on a full disk one write may land only
-      // part of the data, and a truncated record now reads as "not bound".
-      fs.writeFileSync(fd, JSON.stringify(contents, null, 2));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temp, target);
-    this.flushDirectory(path.dirname(target));
-  }
-
-  /** The rename is not durable until the directory is. A failure is not a failed
-   *  write, which has already happened, and some filesystems refuse this. */
-  private flushDirectory(dir: string): void {
-    try {
-      const fd = fs.openSync(dir, 'r');
-      try {
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch (e: any) {
-      this.log.warn(`could not flush ${dir}: ${e?.message ?? e}`);
-    }
+    writeFileAtomic(this.configPath(), JSON.stringify(contents, null, 2), this.log);
   }
 
   /**
@@ -625,6 +614,49 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   private lastHealthAt = 0;
   private healthTimer?: ReturnType<typeof setInterval>;
+
+  /**
+   * Ask the cloud for this branch's licence and hand over whatever comes back.
+   *
+   * Plain HTTP on the transport's token, like `fetchRow`, whichever transport
+   * is running. A failure costs the caller's `detached` log line. A 404 is an
+   * answer, not a problem: only the cloud's own `NOT_ENFORCED` stands the box
+   * down and only its `NO_LICENCE` ends that; anything unrecognised leaves
+   * everything as it was. Redirects are not followed, so nothing but the cloud
+   * can say either.
+   *
+   * Without a key on this box it does not ask at all.
+   */
+  private async fetchLicence(): Promise<void> {
+    if (!this.licence?.enabled || this.fetchingLicence) return;
+    this.fetchingLicence = true;
+    this.licenceAskedAt = performance.now();
+    try {
+      const resp = await fetch(`${this.cfg.remoteUrl}/sync/licence`, {
+        headers: {
+          authorization: `Bearer ${this.cfg.branchToken}`,
+          'x-sync-node': this.cfg.selfNode,
+          ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (resp.status === 404) {
+        const body = (await resp.json().catch(() => null)) as { code?: unknown } | null;
+        if (body?.code === 'NOT_ENFORCED') this.licence.standDown();
+        if (body?.code === 'NO_LICENCE') this.licence.standBackUp();
+        return;
+      }
+      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+      this.licence.accept(await resp.json(), 'cloud');
+    } finally {
+      this.fetchingLicence = false;
+    }
+  }
+
+  private licenceTimer?: ReturnType<typeof setInterval>;
+  private fetchingLicence = false;
+  private licenceAskedAt = -Infinity;
 
   private waitForWork(ms: number): Promise<void> {
     return new Promise((resolve) => {
