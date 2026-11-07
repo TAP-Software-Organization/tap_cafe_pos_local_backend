@@ -361,6 +361,31 @@ describe('the box licence', () => {
       await dineIn().expect(201);
     });
 
+    it('keeps a shift going when a real power-off is believed in the middle of it', async () => {
+      // Far enough back that the date is past the licence's ceiling, as a box
+      // off for weeks usually is.
+      const validUntil = realNow - 25 * DAY_MS;
+      licensedUntil(validUntil, validUntil - 10 * DAY_MS);
+      const stored = (licence as unknown as { time: LicenceTime }).time.stored();
+      clock.now = () => realNow - 16 * HOUR;
+      Object.assign(licence, { time: new LicenceTime(clock, stored) });
+      licence.status();
+      goTo(realNow);
+      await openedAt(realNow);
+      await dineIn().expect(201);
+
+      goTo(realNow + 8 * HOUR);
+
+      expect((await staff(token, 'get', '/licence/status')).body.state).toBe('BLOCKED');
+      await dineIn(world.otherTableId).expect(201);
+
+      goTo(realNow + 32 * HOUR + 1);
+
+      await staff(token, 'post', '/orders')
+        .send({ orderType: 'TAKEAWAY', items: [item()] })
+        .expect(403);
+    });
+
     describe('GET /licence/status', () => {
       it('wants a login', async () => {
         await request(server()).get('/licence/status').expect(401);
@@ -404,6 +429,16 @@ describe('the box licence', () => {
 
         expect(res.body.state).toBe('OK');
         await dineIn().expect(201);
+      });
+
+      it('does not reopen a lapsed box for an old file nobody used', async () => {
+        const validUntil = realNow - 21 * DAY_MS - 6 * HOUR;
+        blockedHoursAgo();
+        const old = issuer.licence(world.branchId, validUntil + 2 * DAY_MS, validUntil);
+
+        await staff(token, 'post', '/licence/import').send(old).expect(201);
+
+        expectRefusal(await dineIn());
       });
 
       it('gives the same answer for the same file twice', async () => {

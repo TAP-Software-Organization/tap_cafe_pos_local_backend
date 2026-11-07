@@ -96,11 +96,17 @@ const SAVE_EVERY_MS = 15 * 60 * 1000;
  *    within the day leaves nothing. A date that goes back, or moves while the
  *    box runs, ends the wait.
  *
- * 5. A licence is cloud time, and highest seen becomes its `issuedAt`, up or
- *    down. A response from the cloud always counts, however it compares with
- *    the last: one wrong date from a cloud with a wrong clock must be undone by
- *    the next right one. A file carried in by hand has to be later than any
- *    before it, or replaying an old one would wind time back.
+ * 5. A licence from the cloud is cloud time, and highest seen becomes its
+ *    `issuedAt`, up or down. It always counts, however it compares with the
+ *    last: one wrong date from a cloud with a wrong clock must be undone by the
+ *    next right one. A file carried in by hand has to be later than any before
+ *    it, or replaying an old one would wind time back. Even then it is only as
+ *    good as a date some weeks old: it raises highest seen, and it lowers it
+ *    only as far as the system clock has already gone, which is how a box with
+ *    a wrong date remembered and the date since put right recovers offline.
+ *    While the system clock agrees with highest seen a file changes nothing,
+ *    however many genuine old copies a cafe has kept, and it never ends a wait
+ *    under rule 4.
  *
  * 6. A licence fetched from the cloud is also a measurement: `issuedAt` is
  *    roughly now. A system clock more than 48 hours ahead of it is proven
@@ -125,6 +131,11 @@ export class LicenceTime {
   /// Rule 4: nothing has been compared against the monotonic clock in this run.
   private firstLook = true;
   private unconfirmed: Unconfirmed | null = null;
+
+  /// When a step seen at a start was last believed, if it was in this run. Rule
+  /// 4: a shift opened during the wait is on that date, so it looks newer than
+  /// a block the ladder only now finds it is past.
+  stepBelievedAt = 0;
 
   /// When BLOCKED began for the licence held: its own day 22, or the moment a
   /// licence put the box there, if that was later.
@@ -159,15 +170,25 @@ export class LicenceTime {
   believe(issuedAt: number, fromCloud: boolean): boolean {
     if (!fromCloud && issuedAt <= this.newestIssuedAt) return false;
     this.newestIssuedAt = issuedAt;
+    this.changed = true;
+    if (!fromCloud) {
+      this.believeFile(issuedAt);
+      return true;
+    }
     this.highest = issuedAt;
     this.anchor = this.clock.mono();
     this.setUnconfirmed(null);
-    if (fromCloud) {
-      const gap = this.clock.now() - issuedAt;
-      this.clockAheadMs = gap > HONEST_GAP_MS ? gap : 0;
-    }
-    this.changed = true;
+    const gap = this.clock.now() - issuedAt;
+    this.clockAheadMs = gap > HONEST_GAP_MS ? gap : 0;
     return true;
+  }
+
+  /// Rule 5, for a file. The anchor stays, because the running time since the
+  /// last look still belongs to any step on hold.
+  private believeFile(issuedAt: number): void {
+    const ticked = this.highest + (this.clock.mono() - this.anchor);
+    const system = this.clock.now() - this.clockAheadMs;
+    this.highest += Math.max(issuedAt, Math.min(ticked, system)) - ticked;
   }
 
   /// A licence found on disk with nothing remembered, after the clock file was
@@ -207,8 +228,11 @@ export class LicenceTime {
       this.setUnconfirmed(null);
       return false;
     }
+    const before = this.unconfirmed?.heldMs ?? 0;
     this.setUnconfirmed(this.heldSoFar(system, ran));
-    return (this.unconfirmed?.heldMs ?? 0) < CONFIRM_MS;
+    const held = this.unconfirmed?.heldMs ?? 0;
+    if (before < CONFIRM_MS && held >= CONFIRM_MS) this.stepBelievedAt = system;
+    return held < CONFIRM_MS;
   }
 
   /// Null is a plain jump: within a run that is never time passing, so it waits

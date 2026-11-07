@@ -603,7 +603,7 @@ describe('LicenceService', () => {
 
         runFor(back, 1);
         expect(back.status().state).toBe('BLOCKED');
-        expect(refused(back, shift(system))).toBe(true);
+        expect(refused(back, shift(system + 1))).toBe(true);
 
         system = day(-20);
         expect(back.status().state).toBe('BLOCKED');
@@ -883,6 +883,111 @@ describe('LicenceService', () => {
       });
     });
 
+    describe('a licence carried in by hand', () => {
+      /// Lapsed, BLOCKED, with a good clock and a shift opened long before.
+      function lapsed(): LicenceService {
+        const service = licensed();
+        liveThrough(service, -5, 26);
+        expect(service.status().state).toBe('BLOCKED');
+        return service;
+      }
+      const oldAndUnused = () => issuer.licence(BRANCH, day(2), validUntil);
+
+      it('does not unblock a lapsed box because it is old and unused', () => {
+        const service = lapsed();
+
+        expect(service.accept(oldAndUnused(), 'file')).toBe('ADOPTED');
+
+        expect(service.status().state).toBe('BLOCKED');
+        expect(refused(service, shift(system))).toBe(true);
+      });
+
+      it('stays blocked a day, ten days and a reboot later', () => {
+        const service = lapsed();
+        service.accept(oldAndUnused(), 'file');
+
+        runFor(service, 24);
+        expect(service.status().state).toBe('BLOCKED');
+        passTo(system + 10 * DAY_MS);
+        expect(service.status().state).toBe('BLOCKED');
+        expect(restart(service).status().state).toBe('BLOCKED');
+      });
+
+      it('buys nothing from a stack of copies, one after another', () => {
+        const service = lapsed();
+
+        for (let n = 2; n < 20; n++) {
+          service.accept(issuer.licence(BRANCH, day(n), validUntil), 'file');
+          expect(service.status().state).toBe('BLOCKED');
+          runFor(service, 1);
+        }
+      });
+
+      it('does not start the 24 hours of a shift again', () => {
+        const service = lapsed();
+        const open = shift(day(20));
+
+        service.accept(oldAndUnused(), 'file');
+
+        expect(refused(service, open)).toBe(true);
+      });
+
+      it('lifts a block at once when it is fresh', () => {
+        const service = lapsed();
+
+        const fresh = issuer.licence(BRANCH, system, system + 30 * DAY_MS);
+
+        expect(service.accept(fresh, 'file')).toBe('ADOPTED');
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 30 });
+        expect(refused(service, shift(system))).toBe(false);
+      });
+
+      it('lifts a block at once when it was signed days before it got here', () => {
+        const service = lapsed();
+
+        const carried = issuer.licence(BRANCH, system - 3 * DAY_MS, system + 27 * DAY_MS);
+
+        expect(service.accept(carried, 'file')).toBe('ADOPTED');
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 27 });
+        expect(refused(service, shift(system))).toBe(false);
+      });
+
+      it('counts the days it spent on the road', () => {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+
+        service.accept(issuer.licence(BRANCH, day(-25), day(5)), 'file');
+
+        expect(service.status()).toMatchObject({ state: 'OK', daysLeft: 25 });
+      });
+
+      it('loses no time on a till nobody has read for hours', () => {
+        const service = lapsed();
+        passTo(system + 5 * HOUR);
+
+        service.accept(oldAndUnused(), 'file');
+
+        expect(JSON.parse(readFileSync(clockFile(), 'utf8')).highestSeen).toBe(
+          new Date(system).toISOString(),
+        );
+        expect(service.status().state).toBe('BLOCKED');
+      });
+
+      it('does not end the wait on a step seen at a start', () => {
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        system = day(21);
+        const back = restart(service);
+        back.status();
+        runFor(back, 12);
+
+        back.accept(issuer.licence(BRANCH, day(-25), day(0)), 'file');
+        runFor(back, 12);
+
+        expect(back.status().state).toBe('BLOCKED');
+      });
+    });
+
     it('will not let an old file wind time back', () => {
       const service = licensed();
       liveThrough(service, -5, 22);
@@ -1066,6 +1171,100 @@ describe('LicenceService', () => {
         expect((thrown as HttpException).getResponse()).toMatchObject({
           message: expect.stringContaining('Check the date on the till'),
         });
+      });
+    });
+
+    describe('when a step seen at a start comes to be believed', () => {
+      /// Off from day -10, on again 8 hours short of a day before `hold` ends:
+      /// the shift opens, and the date is believed in the middle of it.
+      function midShift(backOn: number): { box: LicenceService; open: { openedAt: Date } } {
+        const service = licensed();
+        liveThrough(service, -29, -10);
+        system = day(backOn);
+        const box = restart(service);
+        box.status();
+        runFor(box, 16);
+        const open = shift(system);
+        expect(refused(box, open)).toBe(false);
+        return { box, open };
+      }
+
+      const cases: [string, number][] = [
+        ['under the ceiling', 21.5],
+        ['past the ceiling', 30],
+      ];
+
+      it.each(cases)('gives the shift open then its 24 hours, %s', (_where, backOn) => {
+        const { box, open } = midShift(backOn);
+
+        runFor(box, 8);
+
+        expect(box.status().state).toBe('BLOCKED');
+        expect(refused(box, open)).toBe(false);
+      });
+
+      it.each(cases)('and not a moment more, %s', (_where, backOn) => {
+        const { box, open } = midShift(backOn);
+        runFor(box, 8);
+
+        passTo(system + 24 * HOUR);
+        expect(refused(box, open)).toBe(false);
+
+        passTo(system + 1);
+        expect(refused(box, open)).toBe(true);
+      });
+
+      it.each(cases)('still refuses a shift opened after it, %s', (_where, backOn) => {
+        const { box } = midShift(backOn);
+        runFor(box, 8);
+
+        expect(refused(box, shift(system + 1))).toBe(true);
+      });
+
+      it('remembers across a restart when it began', () => {
+        const { box, open } = midShift(21.5);
+        runFor(box, 8);
+        const began = system;
+
+        passTo(began + 2 * HOUR);
+        const after = restart(box);
+
+        expect(refused(after, open)).toBe(false);
+        passTo(began + 24 * HOUR + 1);
+        expect(refused(after, open)).toBe(true);
+      });
+
+      it('gives nothing to a box that was blocked before it went off', () => {
+        const service = licensed();
+        liveThrough(service, -5, 24);
+        system = day(40);
+        const box = restart(service);
+        box.status();
+
+        expect(refused(box, shift(system))).toBe(true);
+        runFor(box, 24);
+        expect(refused(box, shift(system))).toBe(true);
+      });
+
+      it('cannot switch the block off with a year typed wrong and put right', () => {
+        // Believed for a day past the ceiling, the date marks the block's start
+        // years ahead. Put right, that start must not hold the next block open.
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        system = day(400);
+        const box = restart(service);
+        box.status();
+        runFor(box, 24);
+        expect(box.status().state).toBe('BLOCKED');
+
+        system = day(-20);
+        expect(box.status().state).toBe('OK');
+        liveThrough(box, -19, 22);
+        passTo(system + HOUR);
+
+        expect(box.status().state).toBe('BLOCKED');
+        expect(refused(box, shift(day(20)))).toBe(true);
+        expect(refused(box, shift(system))).toBe(true);
       });
     });
 
