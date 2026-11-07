@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { SyncEngineService } from './sync-engine.service';
@@ -6,8 +6,8 @@ import { SyncNotifyService } from './sync-notify.service';
 import { ImageMirrorService } from './image-mirror.service';
 import { HttpSyncTransport } from './sync-http.transport';
 import { SocketSyncTransport } from './sync-socket.transport';
-import { SYNC_CONFIG } from './sync.config';
-import type { SyncConfig } from './sync.config';
+import { LICENCE_INBOX, SYNC_CONFIG } from './sync.config';
+import type { LicenceInbox, SyncConfig } from './sync.config';
 import type { SyncTransport } from './sync-transport';
 import { fromWire, toWire } from './sync.types';
 import type { OutboxEntry } from './sync.types';
@@ -20,7 +20,13 @@ import { randomUUID } from 'crypto';
 const HEALTH_EVERY_MS = 2 * 60 * 1000;
 /// And no more often than this, however many errors arrive at once.
 const HEALTH_MIN_GAP_MS = 10 * 1000;
+/// How often a box that is online asks for a fresher licence. The licence runs
+/// for 30 days, so missing a few of these costs nothing.
+const LICENCE_EVERY_MS = 60 * 60 * 1000;
+/// A flapping socket reconnects every few seconds, and none of that is news.
+const LICENCE_MIN_GAP_MS = 5 * 60 * 1000;
 import { detached } from '../../common/detached';
+import { writeFileAtomic } from '../../common/write-file-atomic';
 
 /**
  * The outbound sync client that runs on the local backend. It dials out to the
@@ -50,6 +56,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     private readonly notify: SyncNotifyService,
     private readonly images: ImageMirrorService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
+    @Optional() @Inject(LICENCE_INBOX) private readonly licence?: LicenceInbox,
   ) {}
 
   async onModuleInit() {
@@ -61,6 +68,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // as the server that found such a file in its working directory would take
     // all four as its own, and serve the estate while believing it was a till.
     // Its own env is the only thing that should speak for it.
+    if (this.cfg.role === 'client') this.tightenConfigFile();
     if (this.cfg.role === 'client') this.loadPersistedConfig();
     if (this.cfg.role === 'client') await this.settleNodeIdentity();
 
@@ -94,7 +102,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
    * after {@link stop} — provisioning switches branch mid-process by resetting
    * the database, pointing the config at the new branch, and calling this.
    */
-  async start(): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
+  async start(
+    opts: { evenIfSuspended?: boolean } = {},
+  ): Promise<'started' | 'disabled' | 'suspended' | 'unconfigured'> {
     if (this.cfg.role !== 'client' || !this.cfg.enabled) {
       this.log.log(`sync client disabled (role=${this.cfg.role}, enabled=${this.cfg.enabled})`);
       return 'disabled';
@@ -102,8 +112,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Here rather than at the one call site in onModuleInit: restart() comes
     // through this too, and a gate that only covers the first way in is not a
     // gate. A successful binding clears the flag before restarting, so the
-    // box resumes the moment it is properly bound.
-    const suspended = this.suspendedReason();
+    // box resumes the moment it is properly bound. `evenIfSuspended` is for the
+    // one caller that has just heard the server accept this token, and lifts
+    // the flag only once this has worked.
+    const suspended = opts.evenIfSuspended ? null : this.suspendedReason();
     if (suspended) {
       this.log.error(
         `sync client not started — this box was told to stop until it is bound again (${suspended}). ` +
@@ -138,6 +150,9 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       detached(this.log, 'reconnect image reconcile', this.images.reconcile());
       // and any uploads missed while offline
       detached(this.log, 'reconnect image upload reconcile', this.images.reconcileUpstream());
+      if (performance.now() - this.licenceAskedAt >= LICENCE_MIN_GAP_MS) {
+        detached(this.log, 'licence fetch', this.fetchLicence());
+      }
     });
 
     // The engine stays transport-agnostic; this is the one thing it cannot do
@@ -170,6 +185,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // two-minute wait — which is exactly when someone is watching.
     this.reportHealthSoon();
 
+    // Nothing above waits for this and nothing depends on it: a licence is not
+    // part of replication, and the cloud not having one is the ordinary case.
+    clearInterval(this.licenceTimer);
+    this.licenceTimer = setInterval(
+      () => detached(this.log, 'licence fetch', this.fetchLicence()),
+      LICENCE_EVERY_MS,
+    );
+    this.licenceTimer.unref();
+    detached(this.log, 'licence fetch', this.fetchLicence());
+
     return 'started';
   }
 
@@ -178,6 +203,8 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.stopped = true;
     clearInterval(this.healthTimer);
     this.healthTimer = undefined;
+    clearInterval(this.licenceTimer);
+    this.licenceTimer = undefined;
     this.pushWake?.();
     try {
       this.transport?.stop();
@@ -192,32 +219,29 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * The server was asked to bind this box to a branch and said no. Stop
-   * syncing until it says yes.
+   * The server has turned down the binding this box holds: its token was
+   * revoked, or another box took the branch. Stop syncing until it is bound
+   * again.
    *
-   * Someone standing at this till is telling it that it is not the box it
-   * thinks it is. Until that is settled it must not go on speaking for the
-   * branch it used to hold: on 8 October a box in exactly this state — a
-   * refused binding, and a database that had been re-seeded under it — pushed
-   * demo rows over a real cafe's tenant and branch on the server.
+   * It must not go on speaking for a branch that is no longer its own: on
+   * 8 October a box in exactly this state, on a database that had been
+   * re-seeded under it, pushed demo rows over a real cafe's tenant and branch
+   * on the server.
    *
-   * The token is kept, not deleted. It is the only way back to that branch if
-   * the refusal was a mistyped password, and the operator standing there will
-   * simply try again. The till itself keeps working; only the conversation
-   * with the server is paused.
+   * A refused password is not a reason to be here. {@link ProvisioningService}
+   * checks the token first, because a guess at the owner's password says
+   * nothing about the box.
+   *
+   * The token is kept, not deleted. It is the only record of which branch this
+   * box was serving. The till itself keeps working; only the conversation with
+   * the server is paused.
    *
    * Written down, because a suspension that a restart undoes is not a
    * suspension — the box would come back up pushing.
    */
   async suspendAfterRefusedBinding(reason: string): Promise<void> {
     const persisted = this.readProvisioned();
-    if (persisted) {
-      fs.writeFileSync(
-        this.configPath(),
-        JSON.stringify({ ...persisted, suspended: reason }, null, 2),
-        'utf8',
-      );
-    }
+    if (persisted) this.writeConfig({ ...persisted, suspended: reason });
     this.log.error(
       `sync: binding was refused (${reason}) — this box has stopped syncing until it is bound again. ` +
         'Its branch and token are still on disk; provisioning successfully clears this.',
@@ -253,11 +277,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // Written from `c`, not merged over what was there: a successful binding
     // is what lifts a suspension, and carrying the old fields forward would
     // carry that too.
-    fs.writeFileSync(
-      this.configPath(),
-      JSON.stringify({ ...c, nodeId, bindingId }, null, 2),
-      'utf8',
-    );
+    this.writeConfig({ ...c, nodeId, bindingId });
     this.cfg.branchId = c.branchId;
     this.cfg.branchToken = c.branchToken;
     if (c.remoteUrl) this.cfg.remoteUrl = c.remoteUrl.replace(/\/+$/, '');
@@ -279,6 +299,45 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Does this box already speak for a branch, by either route: through the app,
+   * or the older way with the branch in its environment?
+   *
+   * The file alone cannot answer. A box can hold one with nothing but its node
+   * id, and an env-configured till has none at all.
+   *
+   * Garbage in the file reads as not bound. A power cut under an older build
+   * could leave it empty or half written, and such a till cannot log anyone in
+   * either, because it no longer knows its branch. Calling that bound would
+   * leave it needing a token nobody can get, with only a shell to fix it; the
+   * owner's password and the attempt limit are still in the way. A file the box
+   * cannot read at all (EACCES, EIO) may be perfectly good, so that stays bound.
+   */
+  isBound(): boolean {
+    if (this.cfg.branchId || this.cfg.branchToken) return true;
+    try {
+      const c = JSON.parse(fs.readFileSync(this.configPath(), 'utf8'));
+      return !!(c?.branchId || c?.branchToken);
+    } catch (e: any) {
+      return e?.name !== 'SyntaxError' && e?.code !== 'ENOENT';
+    }
+  }
+
+  /** The server has confirmed this box's token after all, so the stop is lifted.
+   *  Only the flag goes: this can run on a binding written a moment ago. */
+  liftSuspension(): void {
+    const persisted = this.readProvisioned();
+    if (!persisted?.suspended) return;
+    const { suspended: _lifted, ...rest } = persisted;
+    this.writeConfig(rest);
+  }
+
+  /// Replace the record whole or not at all. It holds the sync token, so only
+  /// the box may read it.
+  private writeConfig(contents: object): void {
+    writeFileAtomic(this.configPath(), JSON.stringify(contents, null, 2), this.log);
   }
 
   /**
@@ -305,11 +364,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       // An existing box meeting this for the first time. Write the name down
       // before using it, or a restart would invent another one and the server
       // would see a new box every time this one rebooted.
-      fs.writeFileSync(
-        this.configPath(),
-        JSON.stringify({ ...persisted, nodeId }, null, 2),
-        'utf8',
-      );
+      this.writeConfig({ ...persisted, nodeId });
       this.log.warn(`sync: this box had no name of its own; it is now ${nodeId}`);
     }
 
@@ -336,6 +391,16 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   private configPath(): string {
     return process.env.SYNC_CONFIG_PATH || path.join(process.cwd(), 'sync-config.json');
+  }
+
+  /** Files written by older builds are readable by every user on the machine.
+   *  A failure here is logged and nothing more: it must not keep a till down. */
+  private tightenConfigFile(): void {
+    try {
+      fs.chmodSync(this.configPath(), 0o600);
+    } catch (e: any) {
+      if (e?.code !== 'ENOENT') this.log.warn(`could not restrict sync-config.json: ${e?.message ?? e}`);
+    }
   }
 
   private loadPersistedConfig() {
@@ -549,6 +614,49 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
 
   private lastHealthAt = 0;
   private healthTimer?: ReturnType<typeof setInterval>;
+
+  /**
+   * Ask the cloud for this branch's licence and hand over whatever comes back.
+   *
+   * Plain HTTP on the transport's token, like `fetchRow`, whichever transport
+   * is running. A failure costs the caller's `detached` log line. A 404 is an
+   * answer, not a problem: only the cloud's own `NOT_ENFORCED` stands the box
+   * down and only its `NO_LICENCE` ends that; anything unrecognised leaves
+   * everything as it was. Redirects are not followed, so nothing but the cloud
+   * can say either.
+   *
+   * Without a key on this box it does not ask at all.
+   */
+  private async fetchLicence(): Promise<void> {
+    if (!this.licence?.enabled || this.fetchingLicence) return;
+    this.fetchingLicence = true;
+    this.licenceAskedAt = performance.now();
+    try {
+      const resp = await fetch(`${this.cfg.remoteUrl}/sync/licence`, {
+        headers: {
+          authorization: `Bearer ${this.cfg.branchToken}`,
+          'x-sync-node': this.cfg.selfNode,
+          ...(this.cfg.schema ? { 'x-sync-schema': this.cfg.schema } : {}),
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (resp.status === 404) {
+        const body = (await resp.json().catch(() => null)) as { code?: unknown } | null;
+        if (body?.code === 'NOT_ENFORCED') this.licence.standDown();
+        if (body?.code === 'NO_LICENCE') this.licence.standBackUp();
+        return;
+      }
+      if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
+      this.licence.accept(await resp.json(), 'cloud');
+    } finally {
+      this.fetchingLicence = false;
+    }
+  }
+
+  private licenceTimer?: ReturnType<typeof setInterval>;
+  private fetchingLicence = false;
+  private licenceAskedAt = -Infinity;
 
   private waitForWork(ms: number): Promise<void> {
     return new Promise((resolve) => {

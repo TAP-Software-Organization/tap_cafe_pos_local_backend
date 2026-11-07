@@ -1,6 +1,6 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { SyncClientService } from './sync-client.service';
 import type { SyncConfig } from './sync.config';
 
@@ -177,8 +177,8 @@ describe('SyncClientService provisioning file', () => {
   ///
   /// On 8 October one in exactly this state — refused binding, database
   /// re-seeded under it — pushed demo rows over a real cafe's tenant and
-  /// branch. The token is kept: a refusal is often a mistyped password, and
-  /// the way back must not be thrown away with it.
+  /// branch. The token is kept: it is the only record of which branch this
+  /// was. A refused password never reaches this; see provisioning.service.spec.
   describe('a box told it is not the box it thinks it is', () => {
     it('stops syncing, and says why', async () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
@@ -195,7 +195,7 @@ describe('SyncClientService provisioning file', () => {
       process.env.SYNC_CONFIG_PATH = path;
       const client = new SyncClientService(engine, notify, images, cfgFor('client'));
 
-      await client.suspendAfterRefusedBinding('401: wrong password');
+      await client.suspendAfterRefusedBinding('401: invalid sync token');
 
       const onDisk = JSON.parse(readFileSync(path, 'utf8'));
       expect(onDisk.branchId).toBe('11111111-1111-4111-8111-111111111111');
@@ -239,6 +239,20 @@ describe('SyncClientService provisioning file', () => {
       await expect(whatStartDoes()).resolves.toBe('suspended');
     });
 
+    it('can be told to go past the stop, for a token the server just accepted', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      await new SyncClientService(engine, notify, images, cfgFor('client'))
+        .suspendAfterRefusedBinding('401: Invalid phone or password');
+
+      const client = new SyncClientService(engine, notify, images, {
+        ...cfgFor('client'),
+        enabled: true,
+      } as SyncConfig);
+
+      await expect(client.start({ evenIfSuspended: true })).resolves.toBe('unconfigured');
+    });
+
     it('is the reason it stopped, and not some other one', async () => {
       // Without a suspension the same client gets as far as the next gate.
       // Asserting that distinguishes the suspension from a box that was never
@@ -253,7 +267,7 @@ describe('SyncClientService provisioning file', () => {
       const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
       process.env.SYNC_CONFIG_PATH = path;
       const client = new SyncClientService(engine, notify, images, cfgFor('client'));
-      await client.suspendAfterRefusedBinding('401: wrong password');
+      await client.suspendAfterRefusedBinding('401: invalid sync token');
 
       client.applyProvisionedConfig({
         branchId: '22222222-2222-4222-8222-222222222222',
@@ -311,5 +325,137 @@ describe('SyncClientService provisioning file', () => {
 
     expect(cfg.branchId).toBeUndefined();
     expect(cfg.branchToken).toBe('from-env');
+  });
+
+  /// A power cut can land at any moment, and this file is the only thing that
+  /// says which cafe this box serves.
+  describe('writing the record', () => {
+    const bindAgain = (client: SyncClientService) =>
+      client.applyProvisionedConfig({
+        branchId: '22222222-2222-4222-8222-222222222222',
+        branchToken: 'new-one',
+      });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('leaves the old record whole if the write dies part way', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const before = readFileSync(path, 'utf8');
+      // The module itself: a namespace import is a read-only copy of it.
+      jest.spyOn(jest.requireActual('fs'), 'renameSync').mockImplementation(() => {
+        throw new Error('power cut');
+      });
+
+      expect(() => bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')))).toThrow();
+
+      expect(readFileSync(path, 'utf8')).toBe(before);
+    });
+
+    it('writes all of it even when the disk takes it in pieces', () => {
+      // A full disk can accept part of a write. Renaming that over the record
+      // would leave a box that reads as never bound.
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const writeSync = real.writeSync;
+      jest.spyOn(real, 'writeSync').mockImplementation((fd: any, data: any) =>
+        writeSync(fd, String(data).slice(0, 10)),
+      );
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(JSON.parse(readFileSync(path, 'utf8')).branchToken).toBe('new-one');
+    });
+
+    it('flushes the directory after the rename, or a power cut can undo it', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const open = jest.spyOn(real, 'openSync');
+      const rename = jest.spyOn(real, 'renameSync');
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      const dirOpen = open.mock.calls.findIndex(([p]) => p === dirname(path));
+      expect(dirOpen).toBeGreaterThanOrEqual(0);
+      expect(open.mock.invocationCallOrder[dirOpen]).toBeGreaterThan(rename.mock.invocationCallOrder[0]);
+    });
+
+    it('does not call the write failed if the directory will not flush', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const real = jest.requireActual('fs');
+      const openSync = real.openSync;
+      jest.spyOn(real, 'openSync').mockImplementation((p: any, ...rest: any[]) => {
+        if (p === dirname(path)) throw Object.assign(new Error('nope'), { code: 'EINVAL' });
+        return openSync(p, ...rest);
+      });
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(JSON.parse(readFileSync(path, 'utf8')).branchToken).toBe('new-one');
+    });
+
+    it('is readable by the box alone, because it holds the sync token', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      chmodSync(path, 0o644);
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('does not inherit a loose mode from a temp file a crash left behind', () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      const leftover = `${path}.${process.pid}.tmp`;
+      writeFileSync(leftover, 'half', { mode: 0o644 });
+
+      bindAgain(new SyncClientService(engine, notify, images, cfgFor('client')));
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('fixes a file an older build left open, as soon as the box starts', async () => {
+      const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+      process.env.SYNC_CONFIG_PATH = path;
+      // With its name already on it, so start-up has no reason to rewrite the
+      // file, which would tighten it by accident.
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...record, nodeId: 'till-1' }), 'utf8');
+      chmodSync(path, 0o644);
+
+      await new SyncClientService(engine, notify, images, cfgFor('client')).onModuleInit();
+
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    });
+
+    it('starts anyway if the file cannot be changed', async () => {
+      process.env.SYNC_CONFIG_PATH = configWith('11111111-1111-4111-8111-111111111111', 'f');
+      jest.spyOn(jest.requireActual('fs'), 'chmodSync').mockImplementation(() => {
+        throw Object.assign(new Error('not yours'), { code: 'EPERM' });
+      });
+      const cfg = cfgFor('client');
+
+      await new SyncClientService(engine, notify, images, cfg).onModuleInit();
+
+      expect(cfg.branchToken).toBe('f');
+    });
+  });
+
+  it('lifting a suspension takes the flag and nothing else', async () => {
+    const path = configWith('11111111-1111-4111-8111-111111111111', 'from-file');
+    process.env.SYNC_CONFIG_PATH = path;
+    const client = new SyncClientService(engine, notify, images, cfgFor('client'));
+    await client.suspendAfterRefusedBinding('401: Invalid phone or password');
+
+    client.liftSuspension();
+
+    expect(client.suspendedReason()).toBeNull();
+    const onDisk = JSON.parse(readFileSync(path, 'utf8'));
+    expect(onDisk.branchToken).toBe('from-file');
+    expect(onDisk.suspended).toBeUndefined();
   });
 });

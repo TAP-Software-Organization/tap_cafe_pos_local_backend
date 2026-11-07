@@ -63,6 +63,16 @@ export interface SyncConfig {
 
 export const SYNC_CONFIG = 'SYNC_CONFIG';
 
+/// Where the client hands a licence it fetched. A box registers one; the server
+/// has no licence of its own and registers nothing.
+export const LICENCE_INBOX = 'LICENCE_INBOX';
+export interface LicenceInbox {
+  readonly enabled: boolean;
+  accept(signed: unknown, source: 'cloud'): unknown;
+  standDown(): void;
+  standBackUp(): void;
+}
+
 /** Build the sync config from environment variables (no ConfigModule needed,
  *  so the module drops cleanly into either backend). */
 export function buildSyncConfig(env: NodeJS.ProcessEnv = process.env): SyncConfig {
