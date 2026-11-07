@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
 import { IsOptional, IsString, MinLength } from 'class-validator';
+import { RequirePermission } from '../../common/decorators/require-permission.decorator';
+import { BoundBoxGuard } from './bound-box.guard';
 import { ProvisioningService } from './provisioning.service';
 
 class ProvisionDto {
@@ -17,6 +19,8 @@ export class SetupController {
   constructor(private readonly provisioning: ProvisioningService) {}
 
   @Post('provision')
+  @UseGuards(BoundBoxGuard)
+  @RequirePermission('settings.manage')
   provision(@Body() dto: ProvisionDto) {
     return this.provisioning.provision(dto);
   }

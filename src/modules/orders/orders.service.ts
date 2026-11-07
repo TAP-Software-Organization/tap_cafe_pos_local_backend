@@ -41,6 +41,7 @@ import {
   changedItem,
 } from '../realtime/order-events.service';
 import { BookingHold, TablesService } from '../tables/tables.service';
+import { LicenceService } from '../licence/licence.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
@@ -290,6 +291,7 @@ export class OrdersService {
     private readonly tables: TablesService,
     private readonly receiptLogo: ReceiptLogoService,
     private readonly stock: StockLedgerService,
+    private readonly licence: LicenceService,
   ) {}
 
   /// Paged, filtered and searched on the server.
@@ -631,40 +633,31 @@ export class OrdersService {
         : null;
 
     try {
-      const created = await this.prisma.$transaction(async (tx) => {
-        const orderNumber = await this.nextOrderNumber(tx, shift!.id);
-        return tx.order.create({
-          data: {
-            tenantId: ctx.tenantId,
-            branchId: ctx.branchId,
-            shiftId: shift!.id,
-            tableId: dto.orderType === 'DINE_IN' ? dto.tableId : undefined,
-            orderNumber,
-            orderType: dto.orderType,
-            guestsCount: dto.guestsCount,
-            customerName: dto.customerName,
-            customerPhone: dto.customerPhone,
-            // Only carried on a delivery; a dine-in order with an address
-            // would just be confusing on the ticket.
-            deliveryAddress:
-              dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
-            // The branch's own price, not a figure typed into this request.
-            // It used to be whatever the console sent, so the same trip cost
-            // whatever the person taking the call happened to remember. The
-            // repricing below settles the free-delivery line once the basket
-            // has a subtotal.
-            deliveryFee: dto.orderType === 'DELIVERY' ? branchDeliveryFee : 0,
-            // What the table cost, if it was held for this guest. Snapshotted
-            // here and not read from the branch again: the price can change
-            // tomorrow and this bill must not change with it.
-            bookingFee: booking?.bookingFee ?? 0,
-            reservationId: booking?.reservationId ?? null,
-            note: dto.note,
-            createdBy: ctx.userId,
-            servedBy: ctx.userId,
-          },
-          include: ORDER_INCLUDE,
-        });
+      const created = await this.insertNewOrder(shift!, {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        tableId: dto.orderType === 'DINE_IN' ? dto.tableId : undefined,
+        orderType: dto.orderType,
+        guestsCount: dto.guestsCount,
+        customerName: dto.customerName,
+        customerPhone: dto.customerPhone,
+        // Only carried on a delivery; a dine-in order with an address
+        // would just be confusing on the ticket.
+        deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
+        // The branch's own price, not a figure typed into this request.
+        // It used to be whatever the console sent, so the same trip cost
+        // whatever the person taking the call happened to remember. The
+        // repricing below settles the free-delivery line once the basket
+        // has a subtotal.
+        deliveryFee: dto.orderType === 'DELIVERY' ? branchDeliveryFee : 0,
+        // What the table cost, if it was held for this guest. Snapshotted
+        // here and not read from the branch again: the price can change
+        // tomorrow and this bill must not change with it.
+        bookingFee: booking?.bookingFee ?? 0,
+        reservationId: booking?.reservationId ?? null,
+        note: dto.note,
+        createdBy: ctx.userId,
+        servedBy: ctx.userId,
       });
       // An order staff opened is theirs already — it lands OPEN, not PENDING.
       const acceptedAt = this.staffAcceptanceStamp(created);
@@ -1908,23 +1901,16 @@ export class OrdersService {
       orderId = existing.id;
     } else {
       try {
-        const order = await this.prisma.$transaction(async (tx) => {
-          const orderNumber = await this.nextOrderNumber(tx, shift!.id);
-          return tx.order.create({
-            data: {
-              tenantId: branch.tenantId,
-              branchId,
-              shiftId: shift!.id,
-              tableId: table.id,
-              orderNumber,
-              orderType: 'DINE_IN',
-              orderStatus: 'PENDING',
-              customerName: dto.customerName,
-              customerPhone: dto.customerPhone,
-              note: dto.note,
-              createdBy: null,
-            },
-          });
+        const order = await this.insertNewOrder(shift!, {
+          tenantId: branch.tenantId,
+          branchId,
+          tableId: table.id,
+          orderType: 'DINE_IN',
+          orderStatus: 'PENDING',
+          customerName: dto.customerName,
+          customerPhone: dto.customerPhone,
+          note: dto.note,
+          createdBy: null,
         });
         orderId = order.id;
       } catch (err) {
@@ -1972,6 +1958,28 @@ export class OrdersService {
     );
 
     return created;
+  }
+
+  /// The one place a row is added to `orders`, for every channel on this box.
+  ///
+  /// The licence is checked here and not at the top of the two callers, because
+  /// both of them may turn out to be adding to an order that is already open,
+  /// and that must keep working whatever the licence says. An order arriving
+  /// from the cloud does not come through here at all: sync applies it as a row
+  /// and nothing may stand in its way. one-way-in.spec.ts fails if anything
+  /// else starts creating orders.
+  private async insertNewOrder(
+    shift: { id: string; openedAt: Date },
+    data: Omit<Prisma.OrderUncheckedCreateInput, 'shiftId' | 'orderNumber'>,
+  ) {
+    this.licence.assertNewOrdersOpen(shift);
+    return this.prisma.$transaction(async (tx) => {
+      const orderNumber = await this.nextOrderNumber(tx, shift.id);
+      return tx.order.create({
+        data: { ...data, shiftId: shift.id, orderNumber },
+        include: ORDER_INCLUDE,
+      });
+    });
   }
 
   // ---------------------------------------------------------------------
