@@ -16,6 +16,7 @@ import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
 import { PublicQuoteDto } from '../orders/dto/public-quote.dto';
 import { MenuPasswordDto } from './dto/menu-password.dto';
+import { LicenceService } from '../licence/licence.service';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
 /// table tablet talks to. A local install serves exactly one branch, so
@@ -32,7 +33,31 @@ export class PublicController {
     private readonly menuService: MenuService,
     private readonly tablesService: TablesService,
     private readonly ordersService: OrdersService,
+    private readonly licenceService: LicenceService,
   ) {}
+
+  /**
+   * The signed licence for the tablets in this cafe.
+   *
+   * Unauthenticated like the rest of this controller, and safe to be: the
+   * body is what the cloud signed, and it names only this branch, its plan
+   * and two dates. A tablet verifies that signature against the public key
+   * built into it, so nothing here can hand a tablet more time than the cloud
+   * gave the cafe.
+   *
+   * `state` is for the tablet to know the difference between «no licence
+   * yet», which blocks nothing, and «this cafe is not enforced», which turns
+   * the tablet's own ladder off. Those two are the box's word rather than the
+   * cloud's — the same gap the box itself accepts for `NOT_ENFORCED`, one
+   * step further out. Faking either takes the LAN, and a tablet keeps riding
+   * on the licence it already holds regardless.
+   */
+  @Get('licence')
+  @ApiOperation({ summary: 'The signed licence, for the guest tablets on this LAN' })
+  licence() {
+    const { state, signed } = this.licenceService.forTablets();
+    return signed === null ? { state } : { state, ...signed };
+  }
 
   @Get('menu/catalog')
   @ApiOperation({ summary: 'Active catalog — categories, dishes, extras, combos' })
