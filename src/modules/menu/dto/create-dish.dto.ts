@@ -1,7 +1,9 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   ArrayMinSize,
+  ArrayNotEmpty,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -16,6 +18,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { DishVariantDto } from './dish-variant.dto';
+import { RecipeLineDto } from '../../stock/dto/stock-catalog.dto';
 
 export class CreateDishDto {
   @ApiProperty({ maxLength: 250, description: 'Required base translation' })
@@ -148,4 +151,19 @@ export class CreateDishDto {
   @IsInt()
   @Min(0)
   sortOrder?: number;
+
+  @ApiProperty({
+    type: [RecipeLineDto],
+    description:
+      'What one of these takes off the shelf. Required: in this system every ' +
+      'dish has a tech card, and a dish created without one is a dish that ' +
+      'sells without ever being deducted — the shelf drifts from the day it ' +
+      'is added, and nobody finds out until a stocktake.',
+  })
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(200)
+  @ValidateNested({ each: true })
+  @Type(() => RecipeLineDto)
+  recipe!: RecipeLineDto[];
 }

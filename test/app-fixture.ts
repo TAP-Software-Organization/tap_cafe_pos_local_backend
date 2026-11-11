@@ -64,6 +64,27 @@ export class AppFixture {
     await this.prisma?.$disconnect();
   }
 
+  /// One ingredient on the shelf, for the tech card every dish now needs.
+  ///
+  /// Since a dish may not be created without a card, and a card points at
+  /// this branch's own products, every spec that makes a dish needs at least
+  /// one product first. Put here rather than copied into each of them.
+  async anIngredient(
+    ctx: RequestContext,
+    nameEn = `Ingredient ${Math.random().toString(36).slice(2, 8)}`,
+  ): Promise<string> {
+    const row = await this.prisma.stockProduct.create({
+      data: {
+        branchId: ctx.branchId,
+        tenantId: ctx.tenantId,
+        nameEn,
+        baseUnit: 'G',
+      },
+      select: { id: true },
+    });
+    return row.id;
+  }
+
   /// A bearer token for an arbitrary context. Beats logging in through the API
   /// in every test — the point here is what the endpoints do with a role, not
   /// how a PIN is checked.

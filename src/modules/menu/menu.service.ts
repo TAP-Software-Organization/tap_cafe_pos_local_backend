@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { StockAvailabilityService } from '../stock/stock-availability.service';
+import { StockCatalogService } from '../stock/stock-catalog.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
@@ -89,6 +90,7 @@ export class MenuService {
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
     private readonly availability: StockAvailabilityService,
+    private readonly catalog: StockCatalogService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -147,25 +149,46 @@ export class MenuService {
   }
 
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
-    const { extraIds, categoryIds, variants, ...fields } = dto;
+    const { extraIds, categoryIds, variants, recipe, ...fields } = dto;
     await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
     if (fields.kitchenStationId) {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
     }
     if (extraIds?.length) await this.requireAllSameBranch('extra', extraIds, ctx.branchId);
 
-    const dish = await this.prisma.dish.create({
-      data: {
-        branchId: ctx.branchId,
-        ...fields,
-        dishCategories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
-        dishesExtras: extraIds?.length
-          ? { create: extraIds.map((extraId) => ({ extraId })) }
-          : undefined,
-        variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
-      },
-      include: DISH_RESPONSE_INCLUDE,
+    // Every dish has a tech card. Checked before anything is written, so a
+    // refused card does not leave a dish behind that nobody asked for.
+    await this.catalog.assertLinesUsable(ctx.branchId, recipe);
+
+    const dish = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.dish.create({
+        data: {
+          branchId: ctx.branchId,
+          ...fields,
+          dishCategories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
+          dishesExtras: extraIds?.length
+            ? { create: extraIds.map((extraId) => ({ extraId })) }
+            : undefined,
+          variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
+        },
+        include: DISH_RESPONSE_INCLUDE,
+      });
+      for (const line of recipe) {
+        await tx.stockRecipeLine.create({
+          data: {
+            branchId: ctx.branchId,
+            ownerKind: 'DISH',
+            ownerId: created.id,
+            productId: line.productId,
+            grossQty: line.grossQty,
+          },
+        });
+      }
+      return created;
     });
+
+    // A new dish changes what the branch can still make.
+    this.availability.invalidate(ctx.branchId);
     return this.toDishResponse(dish);
   }
 

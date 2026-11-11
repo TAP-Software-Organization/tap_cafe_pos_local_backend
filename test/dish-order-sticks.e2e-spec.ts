@@ -11,6 +11,9 @@ import { TestWorld, buildWorld } from './seed-fixture';
 describe('the order dishes are arranged in', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
+  /// This spec makes dishes, and a dish needs a tech card pointing at a
+  /// product of its own branch.
+  let ingredientId: string;
   let token: string;
 
   beforeAll(() => fixture.start());
@@ -19,6 +22,7 @@ describe('the order dishes are arranged in', () => {
   beforeEach(async () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
+    ingredientId = await fixture.anIngredient(world.cashierCtx);
     token = fixture.tokenFor(world.cashierCtx);
   });
 
@@ -29,6 +33,7 @@ describe('the order dishes are arranged in', () => {
   const addDish = async (nameEn: string, sortOrder?: number) => {
     const res = await auth(api().post('/menu/dishes'))
       .send({
+        recipe: [{ productId: ingredientId, grossQty: 100 }],
         nameEn,
         price: 10,
         categoryIds: [world.categoryId],

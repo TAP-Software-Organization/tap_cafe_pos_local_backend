@@ -11,6 +11,9 @@ import { TestWorld, buildWorld } from './seed-fixture';
 describe('how long a dish takes', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
+  /// This spec makes dishes, and a dish needs a tech card pointing at a
+  /// product of its own branch.
+  let ingredientId: string;
   let token: string;
 
   beforeAll(() => fixture.start());
@@ -19,12 +22,15 @@ describe('how long a dish takes', () => {
   beforeEach(async () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
+    ingredientId = await fixture.anIngredient(world.cashierCtx);
     token = fixture.tokenFor(world.cashierCtx);
   });
 
   const server = () => fixture.app.getHttpServer();
 
   const newDish = (body: Record<string, unknown> = {}) => ({
+    // Every dish needs a tech card; the world keeps one ingredient for it.
+    recipe: [{ productId: ingredientId, grossQty: 100 }],
     nameEn: 'Kebab',
     nameRu: 'Шашлык',
     nameTm: 'Kebap',

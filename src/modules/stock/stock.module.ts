@@ -26,6 +26,8 @@ import { StockService } from './stock.service';
   ],
   // The menu asks what the kitchen can still make; everything that moves
   // stock writes through the ledger inside its own transaction.
-  exports: [StockAvailabilityService, StockLedgerService],
+  // The menu writes a tech card while a dish is created, so it needs the
+  // catalogue's own checks rather than a second copy of them.
+  exports: [StockAvailabilityService, StockLedgerService, StockCatalogService],
 })
 export class StockModule {}

@@ -15,6 +15,9 @@ describe('a dish sold in portions', () => {
   const fixture = new AppFixture();
   const printer = new FakePrinter();
   let world: TestWorld;
+  /// This spec makes dishes, and a dish needs a tech card pointing at a
+  /// product of its own branch.
+  let ingredientId: string;
   let token: string;
 
   beforeAll(async () => {
@@ -30,6 +33,7 @@ describe('a dish sold in portions', () => {
     await fixture.reset();
     printer.reset();
     world = await buildWorld(fixture.prisma);
+    ingredientId = await fixture.anIngredient(world.cashierCtx);
     token = fixture.tokenFor(world.cashierCtx);
     await fixture.prisma.branch.update({
       where: { id: world.branchId },
@@ -55,6 +59,8 @@ describe('a dish sold in portions', () => {
     req.set('Authorization', `Bearer ${token}`) as T;
 
   const newDish = (body: Record<string, unknown> = {}) => ({
+    // Every dish needs a tech card; the world keeps one ingredient for it.
+    recipe: [{ productId: ingredientId, grossQty: 100 }],
     nameEn: 'Pizza',
     nameRu: 'Пицца',
     nameTm: 'Pizza',
