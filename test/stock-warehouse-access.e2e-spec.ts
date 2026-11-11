@@ -123,7 +123,11 @@ describe('who may work which warehouse', () => {
     expect(Number(balances.body.find((b: { id: string }) => b.id === rice).onHand)).toBe(1500);
 
     const options = await as(request(server()).get('/stock/receiving-options'), anyone).expect(200);
-    expect(options.body.places.map((p: { id: string }) => p.id).sort()).toEqual([store, bar].sort());
+    // The world's own shelf counts too: whoever is assigned nothing works
+    // every place the branch has, and the world comes with one.
+    expect(options.body.places.map((p: { id: string }) => p.id).sort()).toEqual(
+      [store, bar, world.storagePlaceId].sort(),
+    );
   });
 
   it('a place of their own narrows what they see', async () => {

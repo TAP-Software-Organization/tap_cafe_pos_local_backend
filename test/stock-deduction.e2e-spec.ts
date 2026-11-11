@@ -50,6 +50,15 @@ describe('what a sale takes off the stock', () => {
       },
     });
     brothId = broth.id;
+
+    // The world gives every dish a card, because a dish may not be created
+    // without one. Here the card is the thing under test, so this spec takes
+    // it off and writes its own — and in doing so keeps a card-less dish in
+    // the suite, which is still what a cafe has from before the rule and what
+    // an older box can still send.
+    await fixture.prisma.stockRecipeLine.deleteMany({
+      where: { ownerKind: 'DISH', ownerId: world.dishId },
+    });
   });
 
   const server = () => fixture.app.getHttpServer();
@@ -88,7 +97,9 @@ describe('what a sale takes off the stock', () => {
 
   const movements = (orderId?: string) =>
     fixture.prisma.stockMovement.findMany({
-      where: { branchId: world.branchId },
+      // The world arrives with a delivery of its own, so its dishes do not
+      // read as sold out. This spec counts what its own shelf did.
+      where: { branchId: world.branchId, productId: { not: world.productId } },
       orderBy: { createdAt: 'asc' },
     });
 

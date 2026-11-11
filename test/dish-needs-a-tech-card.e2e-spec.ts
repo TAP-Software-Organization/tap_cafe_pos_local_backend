@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { buildWorld, TestWorld } from './seed-fixture';
@@ -101,18 +103,70 @@ describe('a dish may not be created without a tech card', () => {
     expect(await fixture.prisma.dish.count()).toBe(before);
   });
 
+  it('refuses one written straight to the table, past every endpoint', async () => {
+    // The DTO is the message; this is the floor. A script, a forgotten route
+    // or a psql session on a bad night all end up here.
+    await expect(
+      fixture.prisma.dish.create({
+        data: {
+          branchId: world.branchId,
+          nameEn: 'Back door',
+          price: 10,
+          kitchenStationId: world.stationId,
+        },
+      }),
+    ).rejects.toThrow(/tech card/);
+  });
+
+  it('takes one written straight to the table when its card is in the same transaction', async () => {
+    // The check is deferred, so a writer may put the dish down first and say
+    // what it takes off the shelf afterwards — which is the order any sane
+    // service writes them in.
+    const id = randomUUID();
+    await fixture.prisma.$transaction([
+      fixture.prisma.dish.create({
+        data: {
+          id,
+          branchId: world.branchId,
+          nameEn: 'Front door',
+          price: 10,
+          kitchenStationId: world.stationId,
+        },
+      }),
+      fixture.prisma.stockRecipeLine.create({
+        data: {
+          branchId: world.branchId,
+          ownerKind: 'DISH',
+          ownerId: id,
+          productId: ingredientId,
+          grossQty: 50,
+        },
+      }),
+    ]);
+
+    expect(await fixture.prisma.dish.findUnique({ where: { id } })).not.toBeNull();
+  });
+
   it('lets the dishes a cafe already has keep living without one', async () => {
-    // Created straight in the database, the way the 284 dishes of a real
-    // cafe got there before this rule existed.
-    const old = await fixture.prisma.dish.create({
-      data: {
-        branchId: world.branchId,
-        nameEn: 'Old dish',
-        nameRu: 'Старое блюдо',
-        nameTm: 'Köne tagam',
-        price: 10,
-        kitchenStationId: world.stationId,
-      },
+    // The way the 284 dishes of a real cafe got there before this rule
+    // existed — or the way one still arrives from a box that has not been
+    // updated yet. Replication is the one door the rule leaves open, and
+    // `sync.origin` is what holds it open, so this is also the test that it
+    // is open: the trigger would otherwise refuse this row.
+    const old = { id: randomUUID() };
+    await fixture.prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT set_config('sync.origin', 'an-older-box', true)`);
+      await tx.dish.create({
+        data: {
+          id: old.id,
+          branchId: world.branchId,
+          nameEn: 'Old dish',
+          nameRu: 'Старое блюдо',
+          nameTm: 'Köne tagam',
+          price: 10,
+          kitchenStationId: world.stationId,
+        },
+      });
     });
 
     await request(fixture.app.getHttpServer())

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { TestWorld, buildWorld } from './seed-fixture';
@@ -155,23 +157,26 @@ describe('a dish sold in sizes', () => {
   });
 
   it('keeps deducting a dish sold in one size by its own card', async () => {
+    // Card first, then the dish: the database checks the pair at COMMIT.
+    const plainId = randomUUID();
+    await fixture.prisma.stockRecipeLine.create({
+      data: {
+        branchId: world.branchId,
+        ownerKind: 'DISH',
+        ownerId: plainId,
+        productId: riceId,
+        grossQty: 10,
+      },
+    });
     const plain = await fixture.prisma.dish.create({
       data: {
+        id: plainId,
         branchId: world.branchId,
         nameEn: 'Tea',
         nameRu: 'Чай',
         nameTm: 'Çaý',
         price: 5,
         kitchenStationId: world.stationId,
-      },
-    });
-    await fixture.prisma.stockRecipeLine.create({
-      data: {
-        branchId: world.branchId,
-        ownerKind: 'DISH',
-        ownerId: plain.id,
-        productId: riceId,
-        grossQty: 10,
       },
     });
 

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import { PrismaClient } from '@prisma/client';
 import { RequestContext } from '../src/common/types/request-context';
 
@@ -28,6 +30,11 @@ export interface TestWorld {
   /// The door the branch's shelves are behind (card #138). Every storage
   /// place needs one, so the world hands out a ready one.
   warehouseId: string;
+  /// The shelf the world's own delivery landed on, and the product on it.
+  /// Both dishes' tech cards point at this product, and there is far more of
+  /// it than any suite can sell.
+  storagePlaceId: string;
+  productId: string;
 }
 
 export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
@@ -135,15 +142,62 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
   const category = await prisma.category.create({
     data: { branchId: branch.id, nameEn: 'Drinks', nameRu: 'Напитки', nameTm: 'Içgiler' },
   });
-  const dish = await prisma.dish.create({
+  // A dish may not be created without a tech card, and a card points at the
+  // branch's own products — so the world needs a shelf with something on it
+  // before it can have a menu at all. The delivery is deliberately huge:
+  // availability is read from the ledger, and a world that runs out of milk
+  // halfway through a suite would fail tests that are about something else.
+  const warehouse = await prisma.warehouse.create({
+    data: { tenantId: tenant.id, branchId: branch.id, nameEn: 'Warehouse', nameRu: 'Склад' },
+  });
+  const place = await prisma.storagePlace.create({
     data: {
       branchId: branch.id,
-      nameEn: 'Latte',
-      nameRu: 'Латте',
-      nameTm: 'Latte',
-      price: 10,
-      kitchenStationId: station.id,
+      warehouseId: warehouse.id,
+      nameEn: 'Shelf',
+      nameRu: 'Полка',
+      // Deliberately not the branch's default. Half the stock specs make a
+      // default of their own and then assert a deduction landed on it; the
+      // ledger takes the default first and the oldest second, so a default
+      // here would quietly win every one of those. Nothing else minds: the
+      // ledger falls back to the only active place when no default is set.
+      isDefault: false,
     },
+  });
+  const milk = await prisma.stockProduct.create({
+    data: {
+      branchId: branch.id,
+      tenantId: tenant.id,
+      nameEn: 'Milk',
+      nameRu: 'Молоко',
+      baseUnit: 'ML',
+    },
+  });
+  await prisma.stockMovement.create({
+    data: {
+      id: randomUUID(),
+      branchId: branch.id,
+      storagePlaceId: place.id,
+      productId: milk.id,
+      qtyDelta: 1_000_000,
+      valueDelta: 1000,
+      reason: 'PURCHASE',
+      sourceKind: 'PURCHASE_LINE',
+      sourceId: randomUUID(),
+      occurredAt: new Date(),
+    },
+  });
+
+  const aDish = (data: Record<string, unknown>) =>
+    makeDish(prisma, { branchId: branch.id, productId: milk.id }, data);
+
+  const dish = await aDish({
+    branchId: branch.id,
+    nameEn: 'Latte',
+    nameRu: 'Латте',
+    nameTm: 'Latte',
+    price: 10,
+    kitchenStationId: station.id,
   });
   await prisma.dishCategory.create({ data: { dishId: dish.id, categoryId: category.id } });
 
@@ -160,15 +214,13 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
   await prisma.dishExtra.create({ data: { dishId: dish.id, extraId: extra.id } });
 
   // A second dish, so a combo slot has something to switch between.
-  const altDish = await prisma.dish.create({
-    data: {
-      branchId: branch.id,
-      nameEn: 'Espresso',
-      nameRu: 'Эспрессо',
-      nameTm: 'Espresso',
-      price: 8,
-      kitchenStationId: station.id,
-    },
+  const altDish = await aDish({
+    branchId: branch.id,
+    nameEn: 'Espresso',
+    nameRu: 'Эспрессо',
+    nameTm: 'Espresso',
+    price: 8,
+    kitchenStationId: station.id,
   });
   await prisma.dishCategory.create({
     data: { dishId: altDish.id, categoryId: category.id },
@@ -196,10 +248,6 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
 
   const shift = await prisma.shift.create({
     data: { branchId: branch.id, openedBy: cashier.id, openingCash: 0, status: 'OPEN' },
-  });
-
-  const warehouse = await prisma.warehouse.create({
-    data: { tenantId: tenant.id, branchId: branch.id, nameEn: 'Warehouse', nameRu: 'Склад' },
   });
 
   return {
@@ -235,5 +283,39 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     comboId: combo.id,
     comboSlotId: comboSlot.id,
     stationId: station.id,
+    storagePlaceId: place.id,
+    productId: milk.id,
   };
+}
+
+/**
+ * A dish with a tech card, for a spec that builds its own rather than taking
+ * the world's. A dish may not be created without one, and the world's own
+ * product is the obvious thing to point at.
+ *
+ * Card first, dish second: a recipe line names its owner by id without a
+ * foreign key — the owner may be a dish, a size, an extra or a product — so
+ * the line can be written for a dish that is not there yet, and the dish then
+ * arrives to a card that already exists. A transaction around the pair would
+ * do as well, and is what the services use; here it would hold a lock across
+ * the whole world build, and this suite's reset already fights TRUNCATE for
+ * those.
+ */
+export async function makeDish(
+  prisma: PrismaClient,
+  shelf: Pick<TestWorld, 'branchId' | 'productId'>,
+  data: Record<string, unknown>,
+): Promise<{ id: string }> {
+  const id = randomUUID();
+  await prisma.stockRecipeLine.create({
+    data: {
+      branchId: shelf.branchId,
+      ownerKind: 'DISH',
+      ownerId: id,
+      productId: shelf.productId,
+      grossQty: 1,
+    },
+  });
+  await prisma.dish.create({ data: { id, ...data } as never });
+  return { id };
 }

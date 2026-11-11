@@ -63,9 +63,11 @@ describe('receiving goods', () => {
   it('offers what a line can name', async () => {
     const res = await as(request(server()).get('/stock/receiving-options')).expect(200);
 
-    expect(res.body.products).toHaveLength(1);
-    expect(res.body.products[0].units[0].code).toBe('sack');
-    expect(Number(res.body.products[0].units[0].factorToBase)).toBe(25000);
+    // The world's own product is on the shelf as well; this is about the one
+    // this spec gave a purchase unit to.
+    const rice = res.body.products.find((p: { id: string }) => p.id === riceId);
+    expect(rice.units[0].code).toBe('sack');
+    expect(Number(rice.units[0].factorToBase)).toBe(25000);
     expect(res.body.places[0].isDefault).toBe(true);
   });
 
@@ -171,7 +173,9 @@ describe('receiving goods', () => {
         }),
     ).expect(201);
 
-    const move = await fixture.prisma.stockMovement.findFirstOrThrow();
+    const move = await fixture.prisma.stockMovement.findFirstOrThrow({
+      where: { productId: riceId },
+    });
     expect(move.occurredAt.toISOString()).toBe(yesterday);
   });
 });

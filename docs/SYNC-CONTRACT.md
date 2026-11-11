@@ -66,6 +66,15 @@ apply failure on the side that is stricter, later, or older.
   snapshots and `/sync/rows`. Server code that writes a held value asks
   `SyncHealthService.mayWrite(branchId, table, column, value)` first and keeps to the older value
   while any live box of the branch is below. The parity check accepts a held server-only value.
+- A rule that looks at **more than one row** cannot be a CHECK, so it is a `CONSTRAINT TRIGGER`
+  — and such a trigger must not fire on replication. Rows arrive one at a time, in their own
+  transactions, in whatever order the outbox holds them: a dish and its tech card travel
+  separately, so a check run on the way in would park the dish until its lines caught up, every
+  time, on both sides. The row was already judged where it was written, so the trigger returns
+  early when `sync.origin` says apply is the writer (`dish_needs_a_tech_card` is the pattern), and
+  is `DEFERRABLE INITIALLY DEFERRED` so a service may write the parts in any order within one
+  transaction. A provisioning snapshot never reaches it: that loads under
+  `session_replication_role = replica`, which turns user triggers off.
 - Foreign keys between synced tables are allowed only when the parent is guaranteed to reach
   every box before the child (R3). A reference that may arrive out of order is a plain column
   without a FK (example: `orders.reservation_id`).
@@ -84,10 +93,17 @@ apply failure on the side that is stricter, later, or older.
 - Each box has a stable, unique node id (stored in `sync-config.json`), not the shared `local`.
 - **A box writes its own branch only.** Every pushed entry is checked against the token's branch,
   both as sent and as the server holds it (`push-scope.ts`): rows of another branch or tenant,
-  platform users and roles, and server-owned tables (`permissions`, `roles`, `role_permissions`,
+  platform users, roles and permissions, a role on another cafe's person, and server-owned tables (`permissions`, `roles`, `role_permissions`,
   `app_customers`) are dropped and logged in `sync_conflicts` as `refused (…)`, and the stream moves
   on. Media uploads from a box are create-only. A new synced table needs a branch rule here, or it is
-  refused when it names no branch. (Card #90.)
+  refused when it names no branch. (Card #90.) A table without the `zz_sync_capture` trigger on the
+  server is refused the same way, and refused entries are dropped for good: a table's trigger reaches
+  the server before any box pushes it. `rowPk` must name exactly the table's primary key, and an
+  upsert's payload the same key; the server applies the key as typed by the table. These checks hold
+  for the shared secret too. (Audit Ц-3.) A box cannot lift a limit either: `tenants.status`,
+  `branches.is_active` and `branches.tenant_id` are the cloud's, so a box's value for them is ignored
+  and the rest of the row applies, and a pushed DELETE of a `tenants` or `branches` row is
+  refused, because it would cascade to the subscription (`CLOUD_OWNED_COLUMNS` in `push-scope.ts`).
 
 ### R4 — Apply never blocks the stream
 

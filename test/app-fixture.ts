@@ -126,7 +126,12 @@ export class AppFixture {
         return;
       } catch (err: any) {
         const deadlock = /40P01|deadlock/i.test(String(err?.message ?? err));
-        if (!deadlock || attempt >= 5) throw err;
+        // Twelve, not five: every dish now has a tech card, so a sale reads
+        // and writes the ledger as well, and there is more in flight behind a
+        // test than there used to be. Giving up here does not fail one test —
+        // it leaves the next world to be built on yesterday's rows, and the
+        // suite then fails somewhere that has nothing to do with the cause.
+        if (!deadlock || attempt >= 12) throw err;
         await new Promise((r) => setTimeout(r, 50 * attempt));
       }
     }

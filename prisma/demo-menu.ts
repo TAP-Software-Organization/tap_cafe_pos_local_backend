@@ -6,6 +6,8 @@
 /// shift are untouched: those are the parts a demo is set up around.
 ///
 ///   npx ts-node prisma/demo-menu.ts
+import { randomUUID } from 'node:crypto';
+
 import { PrismaClient } from '@prisma/client';
 import { INGREDIENTS } from './dish-ingredients';
 
@@ -160,10 +162,79 @@ async function main(): Promise<void> {
     extraIds.set(extra.key, row.id);
   }
 
+  // A demo pantry. No dish may exist without a tech card, and a card points
+  // at the branch's own products — so a menu needs a shelf before it can be
+  // written. These are demo cards, not recipes anyone cooked from: enough
+  // that every dish takes something off the shelf, which is what the rule is
+  // about. The deliveries are large so nothing in a demo ever reads as out.
+  const PANTRY = [
+    { key: 'Bar', en: 'Milk', ru: 'Молоко', tm: 'Süýt', unit: 'ML' as const },
+    { key: 'Grill', en: 'Meat', ru: 'Мясо', tm: 'Et', unit: 'G' as const },
+  ];
+  const place =
+    (await prisma.storagePlace.findFirst({ where: { branchId: branch.id, isActive: true } })) ??
+    (await prisma.storagePlace.create({
+      data: {
+        branchId: branch.id,
+        warehouseId: (await prisma.warehouse.findFirstOrThrow({ where: { branchId: branch.id } }))
+          .id,
+        nameEn: 'Shelf',
+        nameRu: 'Полка',
+        nameTm: 'Tekje',
+        isDefault: true,
+      },
+    }));
+  const pantryId = new Map<string, string>();
+  for (const item of PANTRY) {
+    const row =
+      (await prisma.stockProduct.findFirst({
+        where: { branchId: branch.id, nameEn: item.en },
+      })) ??
+      (await prisma.stockProduct.create({
+        data: {
+          branchId: branch.id,
+          tenantId: branch.tenantId,
+          nameEn: item.en,
+          nameRu: item.ru,
+          nameTm: item.tm,
+          baseUnit: item.unit,
+        },
+      }));
+    pantryId.set(item.key, row.id);
+    await prisma.stockMovement.create({
+      data: {
+        id: randomUUID(),
+        branchId: branch.id,
+        storagePlaceId: place.id,
+        productId: row.id,
+        qtyDelta: 1_000_000,
+        valueDelta: 1000,
+        reason: 'PURCHASE',
+        sourceKind: 'PURCHASE_LINE',
+        sourceId: randomUUID(),
+        occurredAt: new Date(),
+      },
+    });
+  }
+
   const dishIds = new Map<string, string>();
   for (const dish of DISHES) {
+    // The card goes down first: a recipe line names its owner by id without a
+    // foreign key, so it can be written for a dish that is not there yet, and
+    // the dish then arrives to a card that already exists.
+    const dishId = randomUUID();
+    await prisma.stockRecipeLine.create({
+      data: {
+        branchId: branch.id,
+        ownerKind: 'DISH',
+        ownerId: dishId,
+        productId: pantryId.get(dish.station)!,
+        grossQty: 100,
+      },
+    });
     const row = await prisma.dish.create({
       data: {
+        id: dishId,
         branchId: branch.id,
         nameEn: dish.en,
         nameRu: dish.ru,

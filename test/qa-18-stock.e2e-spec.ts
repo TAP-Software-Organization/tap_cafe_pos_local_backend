@@ -255,7 +255,11 @@ describe('qa/18 — stock, end to end', () => {
     await produce(1, 9400).expect(201);
     await sell();
 
-    const movements = await fixture.prisma.stockMovement.findMany();
+    // Not the world's own delivery, which lands on the shelf the world was
+    // built with — this is about the rows this spec's own work wrote.
+    const movements = await fixture.prisma.stockMovement.findMany({
+      where: { productId: { not: world.productId } },
+    });
     expect(movements.length).toBeGreaterThan(3);
     // A movement with no place cannot be reported on, and the cafe admin's
     // "what is held, and where" would quietly lose rows (card #116).

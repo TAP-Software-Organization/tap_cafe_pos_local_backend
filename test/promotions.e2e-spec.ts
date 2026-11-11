@@ -1,6 +1,6 @@
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
-import { TestWorld, buildWorld } from './seed-fixture';
+import { TestWorld, buildWorld, makeDish } from './seed-fixture';
 
 /// A promotion aimed at a category, against the order a cafe actually takes:
 /// one dish from the promoted category and one from outside it. Reported from
@@ -32,15 +32,13 @@ describe('a promotion on a whole category', () => {
         nameTm: 'Nahar',
       },
     });
-    const plain = await fixture.prisma.dish.create({
-      data: {
-        branchId: world.branchId,
-        nameEn: 'Burger',
-        nameRu: 'Бургер',
-        nameTm: 'Burger',
-        price: 50,
-        kitchenStationId: world.stationId,
-      },
+    const plain = await makeDish(fixture.prisma, world, {
+      branchId: world.branchId,
+      nameEn: 'Burger',
+      nameRu: 'Бургер',
+      nameTm: 'Burger',
+      price: 50,
+      kitchenStationId: world.stationId,
     });
     await fixture.prisma.dishCategory.create({
       data: { dishId: plain.id, categoryId: food.id },
@@ -386,8 +384,15 @@ describe('a promotion on a whole category', () => {
       const theirStation = await fixture.prisma.kitchenStation.create({
         data: { branchId: other.id, name: 'Their pass' },
       });
-      const theirs = await fixture.prisma.dish.create({
-        data: {
+      // The other cafe's own shelf: a card points at a product of the branch
+      // whose dish it describes, and every dish needs one.
+      const theirProduct = await fixture.prisma.stockProduct.create({
+        data: { branchId: other.id, tenantId: world.tenantId, nameEn: 'Theirs', baseUnit: 'G' },
+      });
+      const theirs = await makeDish(
+        fixture.prisma,
+        { branchId: other.id, productId: theirProduct.id },
+        {
           branchId: other.id,
           nameEn: 'Theirs',
           nameRu: 'Чужое',
@@ -395,7 +400,7 @@ describe('a promotion on a whole category', () => {
           price: 5,
           kitchenStationId: theirStation.id,
         },
-      });
+      );
 
       await quote([{ dishId: theirs.id, quantity: 1 }]).expect(400);
     });
