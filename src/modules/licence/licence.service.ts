@@ -203,6 +203,11 @@ export class LicenceService implements OnModuleDestroy {
   private step(held: Licence): ReturnType<typeof ladder> & { now: number } {
     this.time.startFrom(held.issuedAt);
     const now = this.time.observe(held);
+    // Before the ladder is read: a start of the block ahead of effective time
+    // came from a date since put right, and counts for nothing. Said here, on
+    // every read, rather than where it is used — it must not survive to be
+    // believed again the day real time catches up with it.
+    this.time.forgetBlockAhead(now);
     const step = ladder(held.validUntil, now);
     if (step.state === 'BLOCKED' && !this.blockKnown(held)) {
       this.time.markBlocked(Math.max(blockedFrom(held.validUntil), this.time.stepBelievedAt));

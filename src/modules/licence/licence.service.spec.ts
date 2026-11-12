@@ -1246,6 +1246,65 @@ describe('LicenceService', () => {
         expect(refused(box, shift(system))).toBe(true);
       });
 
+      it.each([
+        ['forward', 2 * HOUR],
+        ['back', -2 * HOUR],
+      ])('is not un-believed by the clock being nudged %s mid-run', (_way, nudge) => {
+        // Card #153, defect 1. Past the ceiling the believed date is never
+        // written down — the ladder reads it from the clock on every call — so
+        // dropping the step hands the ladder a date from before the box was
+        // switched off, and a blocked till opens again.
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        system = day(40);
+        const box = restart(service);
+        box.status();
+        runFor(box, 24);
+        expect(box.status().state).toBe('BLOCKED');
+        const open = shift(system + 1);
+        expect(refused(box, open)).toBe(true);
+
+        // Somebody sets the clock two hours. Elapsed time cannot do this, and
+        // it says nothing about the date the box has already lived a day on.
+        system += nudge;
+
+        expect(box.status().state).toBe('BLOCKED');
+        expect(refused(box, open)).toBe(true);
+
+        // And it does not come back three days later either.
+        runFor(box, 72);
+        expect(box.status().state).toBe('BLOCKED');
+        expect(refused(box, open)).toBe(true);
+      });
+
+      it('does not hand a shift 24 hours when real time reaches a date since put right', () => {
+        // Card #153, defect 2. Same shape as the year typed wrong below, but
+        // the date is days ahead rather than years, so real time gets there:
+        // the start of the block that date wrote is still on disk when the
+        // licence genuinely lapses, and it counts a second time.
+        const service = licensed();
+        liveThrough(service, -29, -20);
+        system = day(40);
+        const box = restart(service);
+        box.status();
+        runFor(box, 24);
+        expect(box.status().state).toBe('BLOCKED');
+
+        system = day(-20);
+        expect(box.status().state).toBe('OK');
+
+        // The cafe really stops paying, with the clock right the whole way.
+        // A shift opened on day 30 is well inside the block, whose own start
+        // is day 21, so there is no reading at which it may still order.
+        for (let n = -19; n <= 45; n++) {
+          passTo(day(n));
+          if (box.status().state === 'BLOCKED') {
+            expect(refused(box, shift(day(30)))).toBe(true);
+          }
+        }
+        expect(box.status().state).toBe('BLOCKED');
+      });
+
       it('cannot switch the block off with a year typed wrong and put right', () => {
         // Believed for a day past the ceiling, the date marks the block's start
         // years ahead. Put right, that start must not hold the next block open.
