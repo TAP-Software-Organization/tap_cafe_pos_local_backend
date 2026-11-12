@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
@@ -7,6 +7,7 @@ import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
+import { MovementQueryDto } from './dto/stock-movements.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
 import { SaveCountDto, StartCountDto } from './dto/stock-count.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
@@ -46,6 +47,13 @@ export class StockController {
   @ApiOperation({ summary: 'What the branch holds, what it is worth, and what is running low' })
   balances(@CurrentContext() ctx: RequestContext) {
     return this.stock.balances(ctx);
+  }
+
+  @Get('movements')
+  @RequirePermission('stock.view', 'stock.move', 'menu.manage')
+  @ApiOperation({ summary: 'What happened to the stock: every movement, newest first' })
+  movements(@CurrentContext() ctx: RequestContext, @Query() query: MovementQueryDto) {
+    return this.stock.movements(ctx, query);
   }
 
   @Post('write-off')
