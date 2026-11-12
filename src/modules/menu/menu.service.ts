@@ -145,7 +145,11 @@ export class MenuService {
       include: DISH_RESPONSE_INCLUDE,
       orderBy: DISH_ORDER,
     });
-    return dishes.map((d) => this.toDishResponse(d));
+    const carded = await this.dishesWithACard(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
   }
 
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
@@ -189,7 +193,8 @@ export class MenuService {
 
     // A new dish changes what the branch can still make.
     this.availability.invalidate(ctx.branchId);
-    return this.toDishResponse(dish);
+    // Written in the same transaction a line above: there is no need to ask.
+    return this.toDishResponse(dish, true);
   }
 
   async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto) {
@@ -224,7 +229,7 @@ export class MenuService {
       },
       include: DISH_RESPONSE_INCLUDE,
     });
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async addDishCategories(ctx: RequestContext, dishId: string, categoryIds: string[]) {
@@ -243,7 +248,7 @@ export class MenuService {
     if (dish.dishCategories.length === 0) {
       httpFail(400, 'Dish must belong to at least one category');
     }
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async addCategoryDishes(ctx: RequestContext, categoryId: string, dishIds: string[]) {
@@ -259,7 +264,11 @@ export class MenuService {
       where: { id: { in: dishIds }, branchId: ctx.branchId, deletedAt: null },
       include: DISH_RESPONSE_INCLUDE,
     });
-    return dishes.map((d) => this.toDishResponse(d));
+    const carded = await this.dishesWithACard(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
   }
 
   async deleteDish(ctx: RequestContext, id: string) {
@@ -279,7 +288,7 @@ export class MenuService {
     // the kitchen disappears, or the two halves of the same switch behave
     // differently.
     this.events.menuChanged(ctx.branchId);
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async setComboActive(ctx: RequestContext, id: string, isActive: boolean) {
@@ -820,6 +829,31 @@ export class MenuService {
   // Shared helpers
   // ---------------------------------------------------------------------
 
+  /// Which of these dishes have a tech card.
+  ///
+  /// `stock_recipe_lines` has no foreign key to `dishes` — the card is
+  /// routinely written before the dish it describes, which is how a dish and
+  /// its card land in one transaction — so there is no relation to include
+  /// and the ids have to be asked for on their own.
+  private async dishesWithACard(branchId: string, dishIds: string[]): Promise<Set<string>> {
+    if (dishIds.length === 0) return new Set();
+    const lines = await this.prisma.stockRecipeLine.findMany({
+      where: { branchId, ownerKind: 'DISH', ownerId: { in: dishIds } },
+      select: { ownerId: true },
+      distinct: ['ownerId'],
+    });
+    return new Set(lines.map((l) => l.ownerId));
+  }
+
+  /// One dish, with the question asked for that dish alone.
+  private async oneDishResponse(
+    branchId: string,
+    dish: Parameters<MenuService['toDishResponse']>[0] & { id: string },
+  ) {
+    const carded = await this.dishesWithACard(branchId, [dish.id]);
+    return this.toDishResponse(dish, carded.has(dish.id));
+  }
+
   private toDishResponse(
     dish: {
       dishesExtras: { extraId: string }[];
@@ -827,6 +861,15 @@ export class MenuService {
       image: { id: string; folderName: string; ext: string } | null;
       variants?: VariantRow[];
     } & Record<string, unknown>,
+    /// Whether anything says what one portion takes off the shelf.
+    ///
+    /// A dish may not be created without a card, so on a cafe that started
+    /// after that rule this is always true. False means one of two things,
+    /// and the cafe has to fix both the same way: a dish from before the
+    /// rule, or one an old till wrote straight through replication, where
+    /// the rule deliberately stays silent rather than dropping somebody's
+    /// menu. Until a card is written the dish sells and deducts nothing.
+    hasTechCard: boolean,
   ) {
     const { dishesExtras, dishCategories, variants, ...rest } = dish;
     return {
@@ -834,6 +877,7 @@ export class MenuService {
       categoryIds: dishCategories.map((dc) => dc.categoryId),
       extraIds: dishesExtras.map((de) => de.extraId),
       variants: toVariantResponses(variants ?? []),
+      hasTechCard,
     };
   }
 

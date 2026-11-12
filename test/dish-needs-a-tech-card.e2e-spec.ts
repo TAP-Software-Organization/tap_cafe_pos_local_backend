@@ -175,4 +175,91 @@ describe('a dish may not be created without a tech card', () => {
       .send({ price: 12 })
       .expect(200);
   });
+
+  /// A dish the rule let through has to be findable afterwards.
+  ///
+  /// Replication is the door the rule leaves open on purpose, and a cafe
+  /// whose menu predates the rule walks through it by simply already
+  /// existing. Either way the dish sells and deducts nothing, so the list
+  /// the till draws its menu from has to say which ones those are — an
+  /// undeducted dish nobody can see is the drift the rule was written
+  /// against, just slower.
+  describe('and the list says which ones have none', () => {
+    /// How a dish with no card gets here at all: written as a peer's change,
+    /// which is where the trigger deliberately stays silent.
+    const asAnOlderBox = async (nameEn: string) => {
+      const id = randomUUID();
+      await fixture.prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT set_config('sync.origin', 'an-older-box', true)`);
+        await tx.dish.create({
+          data: {
+            id,
+            branchId: world.branchId,
+            nameEn,
+            price: 10,
+            kitchenStationId: world.stationId,
+          },
+        });
+      });
+      return id;
+    };
+
+    const list = () =>
+      request(fixture.app.getHttpServer())
+        .get('/menu/dishes')
+        .set('Authorization', `Bearer ${token}`);
+
+    it('tells the carded from the bare', async () => {
+      const carded = await create({
+        recipe: [{ productId: ingredientId, grossQty: 250 }],
+      }).expect(201);
+      const bare = await asAnOlderBox('Undescribed');
+
+      const res = await list().expect(200);
+      const flags = new Map<string, boolean>(
+        res.body.map((d: { id: string; hasTechCard: boolean }) => [d.id, d.hasTechCard]),
+      );
+
+      expect(flags.get(carded.body.id)).toBe(true);
+      expect(flags.get(bare)).toBe(false);
+    });
+
+    it('says it of the dish it just created, without being asked again', async () => {
+      const res = await create({
+        recipe: [{ productId: ingredientId, grossQty: 250 }],
+      }).expect(201);
+
+      expect(res.body.hasTechCard).toBe(true);
+    });
+
+    it('stops saying it the moment a card is written', async () => {
+      const bare = await asAnOlderBox('Undescribed');
+
+      await request(fixture.app.getHttpServer())
+        .post('/stock/recipes')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          ownerKind: 'DISH',
+          ownerId: bare,
+          lines: [{ productId: ingredientId, grossQty: 120 }],
+        })
+        .expect(201);
+
+      const res = await list().expect(200);
+      const row = res.body.find((d: { id: string }) => d.id === bare);
+      expect(row.hasTechCard).toBe(true);
+    });
+
+    it('answers for one dish too, not only for the list', async () => {
+      const bare = await asAnOlderBox('Undescribed');
+
+      const res = await request(fixture.app.getHttpServer())
+        .patch(`/menu/dishes/${bare}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ price: 12 })
+        .expect(200);
+
+      expect(res.body.hasTechCard).toBe(false);
+    });
+  });
 });
