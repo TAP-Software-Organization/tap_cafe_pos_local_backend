@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { KitchenService } from './kitchen.service';
@@ -36,7 +36,7 @@ const SWEEP_INTERVAL_MS = 120_000;
 /// premise is a single NestJS process on one in-cafe box — but a restart
 /// during the pause would strand an order, so [sweep] re-finds them.
 @Injectable()
-export class AutoPrintService implements OnModuleInit {
+export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AutoPrintService.name);
   private readonly pending = new Map<string, NodeJS.Timeout>();
   private readonly attempts = new Map<string, number>();
@@ -52,10 +52,33 @@ export class AutoPrintService implements OnModuleInit {
     private readonly realtime: RealtimeGateway,
   ) {}
 
+  /// The sweeper, kept so it can be stopped again.
+  private sweeper: NodeJS.Timeout | null = null;
+
   onModuleInit(): void {
-    setInterval(() => {
+    this.sweeper = setInterval(() => {
       detached(this.logger, 'auto-print sweep', this.sweep());
-    }, SWEEP_INTERVAL_MS).unref();
+    }, SWEEP_INTERVAL_MS);
+    this.sweeper.unref();
+  }
+
+  /// Stops both clocks this service keeps.
+  ///
+  /// `unref()` only lets the process exit; it does not stop the timer while
+  /// the process is alive, and neither does closing the app the service
+  /// belongs to. A sweeper left behind goes on reading the database every
+  /// two minutes with the Prisma client of an application nobody is using —
+  /// and, finding orders whose ticket has not gone out, prints them. In the
+  /// cafe that is invisible: the box runs one application until it is
+  /// restarted. In a test run it is one process after another, and the
+  /// sweeper of a closed app reached into whichever suite happened to be
+  /// running two minutes later, marked its orders printed, and failed it on
+  /// something that had nothing to do with printing.
+  onModuleDestroy(): void {
+    if (this.sweeper) clearInterval(this.sweeper);
+    this.sweeper = null;
+    for (const timer of this.pending.values()) clearTimeout(timer);
+    this.pending.clear();
   }
 
   /// Restart the quiet period for an order. Called every time its contents
