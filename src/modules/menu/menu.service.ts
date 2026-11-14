@@ -15,6 +15,7 @@ import {
   dishOffer,
   NamedRef,
 } from '../promotions/promotion-display';
+import { assertFolderMove, assertNotFolders } from './category-folders';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -109,6 +110,7 @@ export class MenuService {
   async createCategory(ctx: RequestContext, dto: CreateCategoryDto) {
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
+      assertFolderMove(dto, await this.folderFacts(dto.parentCategoryId, undefined));
     }
     const category = await this.prisma.category.create({
       data: { branchId: ctx.branchId, ...dto },
@@ -121,6 +123,7 @@ export class MenuService {
     await this.findOwned('category', id, ctx.branchId);
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
+      assertFolderMove({ id, ...dto }, await this.folderFacts(dto.parentCategoryId, id));
     }
     const category = await this.prisma.category.update({
       where: { id },
@@ -128,6 +131,36 @@ export class MenuService {
       include: { image: true },
     });
     return this.withImageUrl(category);
+  }
+
+  /**
+   * The two rows a folder move turns on: what the intended parent already is,
+   * and whether the category being moved is itself a folder.
+   */
+  private async folderFacts(parentId: string, id: string | undefined) {
+    const [parent, childCount] = await Promise.all([
+      this.prisma.category.findUnique({
+        where: { id: parentId },
+        select: { parentCategoryId: true, _count: { select: { dishCategories: true } } },
+      }),
+      id ? this.prisma.category.count({ where: { parentCategoryId: id } }) : Promise.resolve(0),
+    ]);
+    return {
+      parentHasParent: parent?.parentCategoryId != null,
+      parentDishCount: parent?._count.dishCategories ?? 0,
+      childCount,
+    };
+  }
+
+  /** A dish may not hang on a folder — rule 2, read from the dish's side. */
+  private async refuseFolders(categoryIds: string[] | undefined) {
+    if (!categoryIds?.length) return;
+    const folders = await this.prisma.category.findMany({
+      where: { parentCategoryId: { in: categoryIds } },
+      select: { parentCategoryId: true },
+      distinct: ['parentCategoryId'],
+    });
+    assertNotFolders(folders.map((f) => f.parentCategoryId!).filter(Boolean));
   }
 
   async deleteCategory(ctx: RequestContext, id: string) {
@@ -155,6 +188,7 @@ export class MenuService {
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
     const { extraIds, categoryIds, variants, recipe, ...fields } = dto;
     await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
+    await this.refuseFolders(categoryIds);
     if (fields.kitchenStationId) {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
     }
@@ -202,6 +236,7 @@ export class MenuService {
     const { extraIds, categoryIds, variants, ...fields } = dto;
     if (categoryIds) {
       await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
+      await this.refuseFolders(categoryIds);
       await this.prisma.dishCategory.deleteMany({ where: { dishId: id } });
     }
     if (fields.kitchenStationId) {
