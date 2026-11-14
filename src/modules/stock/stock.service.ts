@@ -7,6 +7,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
+import { MovementQueryDto } from './dto/stock-movements.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
 import { StockAccessService } from './stock-access.service';
 import { StockLedgerService } from './stock-ledger.service';
@@ -305,6 +306,99 @@ export class StockService {
         low: p.minQty != null && qty.lt(p.minQty),
       };
     });
+  }
+
+  /**
+   * One ingredient's life, or the whole store's: every movement, newest first.
+   *
+   * This is what a person reaches for when a balance looks wrong. The balance
+   * is a sum over these rows, so the two can never disagree — and each row
+   * carries what caused it, so «where did four kilos go» has an answer and not
+   * a shrug.
+   *
+   * Dated by `occurredAt`, when it happened, not by when the row was written:
+   * a delivery entered in the evening belongs to the morning it arrived.
+   */
+  async movements(ctx: RequestContext, q: MovementQueryDto) {
+    const branchId = ctx.branchId;
+    // The same narrowing the balances get (card #135): a person who holds the
+    // bar reads the bar's history and not the store room's.
+    const place = await this.access.placeFilter(ctx.userId, branchId);
+    const from = q.from ? new Date(q.from) : null;
+    const to = q.to ? new Date(q.to) : null;
+    const where: Prisma.StockMovementWhereInput = {
+      branchId,
+      ...place,
+      ...(q.productId ? { productId: q.productId } : {}),
+      ...(q.storagePlaceId ? { storagePlaceId: q.storagePlaceId } : {}),
+      ...(q.reason ? { reason: q.reason } : {}),
+      ...(from || to
+        ? { occurredAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } }
+        : {}),
+    };
+
+    const take = q.take ?? 100;
+    const [rows, total, totals] = await Promise.all([
+      this.prisma.stockMovement.findMany({
+        where,
+        // Two movements of one act share a moment; the write order breaks the
+        // tie, so a transfer never reads as arriving before it left.
+        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
+        take,
+        skip: q.skip ?? 0,
+        select: {
+          id: true,
+          occurredAt: true,
+          qtyDelta: true,
+          valueDelta: true,
+          reason: true,
+          wasteReason: true,
+          note: true,
+          sourceKind: true,
+          sourceId: true,
+          product: { select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true } },
+          storagePlace: { select: { id: true, nameEn: true, nameRu: true, nameTm: true } },
+          createdByUser: { select: { id: true, username: true, phone: true } },
+        },
+      }),
+      this.prisma.stockMovement.count({ where }),
+      this.periodTotals(q.productId ? where : null),
+    ]);
+
+    return { total, rows, totals };
+  }
+
+  /**
+   * In, out and thrown away over the whole filtered period — not over the page.
+   *
+   * Only for one ingredient. Kilos of mince and litres of oil add up to a
+   * number in no unit at all, so a mixed list gets no totals rather than a
+   * meaningless one.
+   */
+  private async periodTotals(where: Prisma.StockMovementWhereInput | null) {
+    if (!where) return null;
+    const [inward, outward, wasted] = await Promise.all([
+      this.prisma.stockMovement.aggregate({
+        where: { ...where, qtyDelta: { gt: 0 } },
+        _sum: { qtyDelta: true, valueDelta: true },
+      }),
+      this.prisma.stockMovement.aggregate({
+        where: { ...where, qtyDelta: { lt: 0 } },
+        _sum: { qtyDelta: true, valueDelta: true },
+      }),
+      this.prisma.stockMovement.aggregate({
+        where: { ...where, reason: 'WASTE' },
+        _sum: { qtyDelta: true, valueDelta: true },
+      }),
+    ]);
+    const zero = new Prisma.Decimal(0);
+    return {
+      in: inward._sum.qtyDelta ?? zero,
+      // Positive, because «ушло 4 кг» reads better than «ушло −4 кг».
+      out: (outward._sum.qtyDelta ?? zero).negated(),
+      waste: (wasted._sum.qtyDelta ?? zero).negated(),
+      wasteValue: (wasted._sum.valueDelta ?? zero).negated().toDecimalPlaces(2),
+    };
   }
 
   /**

@@ -7,6 +7,7 @@ import {
   CreateProductUnitDto,
   CreateStoragePlaceDto,
   CreateSupplierDto,
+  RecipeLineDto,
   SetRecipeDto,
   UpdateProductDto,
 } from './dto/stock-catalog.dto';
@@ -285,8 +286,15 @@ export class StockCatalogService {
    * Replace rather than merge: a recipe is read as a whole, and a half-saved
    * one would deduct a half-dish at the next sale.
    */
-  async setRecipe(branchId: string, dto: SetRecipeDto) {
-    const ids = dto.lines.map((l) => l.productId);
+  /**
+   * The checks every recipe has to pass, wherever it is written from.
+   *
+   * Shared because a tech card is now also written while a dish is being
+   * created (`MenuService.createDish`), and two copies of «is this product
+   * even ours» is how one of them ends up laxer than the other.
+   */
+  async assertLinesUsable(branchId: string, lines: RecipeLineDto[]) {
+    const ids = lines.map((l) => l.productId);
     if (new Set(ids).size !== ids.length) {
       throw new BadRequestException('The same product is in this recipe twice');
     }
@@ -294,6 +302,11 @@ export class StockCatalogService {
     if (known !== new Set(ids).size) {
       throw new BadRequestException('A line points at a product this branch does not have');
     }
+  }
+
+  async setRecipe(branchId: string, dto: SetRecipeDto) {
+    const ids = dto.lines.map((l) => l.productId);
+    await this.assertLinesUsable(branchId, dto.lines);
     if (dto.ownerKind === 'PRODUCT') {
       await this.refuseCycle(branchId, dto.ownerId, ids);
     }

@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { StockAvailabilityService } from '../stock/stock-availability.service';
+import { StockCatalogService } from '../stock/stock-catalog.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
 import { RequestContext } from '../../common/types/request-context';
@@ -14,6 +15,7 @@ import {
   dishOffer,
   NamedRef,
 } from '../promotions/promotion-display';
+import { assertFolderMove, assertNotFolders } from './category-folders';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -89,6 +91,7 @@ export class MenuService {
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
     private readonly availability: StockAvailabilityService,
+    private readonly catalog: StockCatalogService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -107,6 +110,7 @@ export class MenuService {
   async createCategory(ctx: RequestContext, dto: CreateCategoryDto) {
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
+      assertFolderMove(dto, await this.folderFacts(dto.parentCategoryId, undefined));
     }
     const category = await this.prisma.category.create({
       data: { branchId: ctx.branchId, ...dto },
@@ -119,6 +123,7 @@ export class MenuService {
     await this.findOwned('category', id, ctx.branchId);
     if (dto.parentCategoryId) {
       await this.requireSameBranch('category', dto.parentCategoryId, ctx.branchId);
+      assertFolderMove({ id, ...dto }, await this.folderFacts(dto.parentCategoryId, id));
     }
     const category = await this.prisma.category.update({
       where: { id },
@@ -126,6 +131,36 @@ export class MenuService {
       include: { image: true },
     });
     return this.withImageUrl(category);
+  }
+
+  /**
+   * The two rows a folder move turns on: what the intended parent already is,
+   * and whether the category being moved is itself a folder.
+   */
+  private async folderFacts(parentId: string, id: string | undefined) {
+    const [parent, childCount] = await Promise.all([
+      this.prisma.category.findUnique({
+        where: { id: parentId },
+        select: { parentCategoryId: true, _count: { select: { dishCategories: true } } },
+      }),
+      id ? this.prisma.category.count({ where: { parentCategoryId: id } }) : Promise.resolve(0),
+    ]);
+    return {
+      parentHasParent: parent?.parentCategoryId != null,
+      parentDishCount: parent?._count.dishCategories ?? 0,
+      childCount,
+    };
+  }
+
+  /** A dish may not hang on a folder — rule 2, read from the dish's side. */
+  private async refuseFolders(categoryIds: string[] | undefined) {
+    if (!categoryIds?.length) return;
+    const folders = await this.prisma.category.findMany({
+      where: { parentCategoryId: { in: categoryIds } },
+      select: { parentCategoryId: true },
+      distinct: ['parentCategoryId'],
+    });
+    assertNotFolders(folders.map((f) => f.parentCategoryId!).filter(Boolean));
   }
 
   async deleteCategory(ctx: RequestContext, id: string) {
@@ -143,30 +178,57 @@ export class MenuService {
       include: DISH_RESPONSE_INCLUDE,
       orderBy: DISH_ORDER,
     });
-    return dishes.map((d) => this.toDishResponse(d));
+    const carded = await this.dishesWithACard(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
   }
 
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
-    const { extraIds, categoryIds, variants, ...fields } = dto;
+    const { extraIds, categoryIds, variants, recipe, ...fields } = dto;
     await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
+    await this.refuseFolders(categoryIds);
     if (fields.kitchenStationId) {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
     }
     if (extraIds?.length) await this.requireAllSameBranch('extra', extraIds, ctx.branchId);
 
-    const dish = await this.prisma.dish.create({
-      data: {
-        branchId: ctx.branchId,
-        ...fields,
-        dishCategories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
-        dishesExtras: extraIds?.length
-          ? { create: extraIds.map((extraId) => ({ extraId })) }
-          : undefined,
-        variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
-      },
-      include: DISH_RESPONSE_INCLUDE,
+    // Every dish has a tech card. Checked before anything is written, so a
+    // refused card does not leave a dish behind that nobody asked for.
+    await this.catalog.assertLinesUsable(ctx.branchId, recipe);
+
+    const dish = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.dish.create({
+        data: {
+          branchId: ctx.branchId,
+          ...fields,
+          dishCategories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
+          dishesExtras: extraIds?.length
+            ? { create: extraIds.map((extraId) => ({ extraId })) }
+            : undefined,
+          variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
+        },
+        include: DISH_RESPONSE_INCLUDE,
+      });
+      for (const line of recipe) {
+        await tx.stockRecipeLine.create({
+          data: {
+            branchId: ctx.branchId,
+            ownerKind: 'DISH',
+            ownerId: created.id,
+            productId: line.productId,
+            grossQty: line.grossQty,
+          },
+        });
+      }
+      return created;
     });
-    return this.toDishResponse(dish);
+
+    // A new dish changes what the branch can still make.
+    this.availability.invalidate(ctx.branchId);
+    // Written in the same transaction a line above: there is no need to ask.
+    return this.toDishResponse(dish, true);
   }
 
   async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto) {
@@ -174,6 +236,7 @@ export class MenuService {
     const { extraIds, categoryIds, variants, ...fields } = dto;
     if (categoryIds) {
       await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
+      await this.refuseFolders(categoryIds);
       await this.prisma.dishCategory.deleteMany({ where: { dishId: id } });
     }
     if (fields.kitchenStationId) {
@@ -201,7 +264,7 @@ export class MenuService {
       },
       include: DISH_RESPONSE_INCLUDE,
     });
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async addDishCategories(ctx: RequestContext, dishId: string, categoryIds: string[]) {
@@ -220,7 +283,7 @@ export class MenuService {
     if (dish.dishCategories.length === 0) {
       httpFail(400, 'Dish must belong to at least one category');
     }
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async addCategoryDishes(ctx: RequestContext, categoryId: string, dishIds: string[]) {
@@ -236,7 +299,11 @@ export class MenuService {
       where: { id: { in: dishIds }, branchId: ctx.branchId, deletedAt: null },
       include: DISH_RESPONSE_INCLUDE,
     });
-    return dishes.map((d) => this.toDishResponse(d));
+    const carded = await this.dishesWithACard(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
   }
 
   async deleteDish(ctx: RequestContext, id: string) {
@@ -256,7 +323,7 @@ export class MenuService {
     // the kitchen disappears, or the two halves of the same switch behave
     // differently.
     this.events.menuChanged(ctx.branchId);
-    return this.toDishResponse(dish);
+    return this.oneDishResponse(ctx.branchId, dish);
   }
 
   async setComboActive(ctx: RequestContext, id: string, isActive: boolean) {
@@ -601,7 +668,25 @@ export class MenuService {
   /// since a combo could belong to zero categories and would otherwise be
   /// undiscoverable.
   async getCatalog(ctx: RequestContext) {
-    const [categories, dishes, combos, promotions, short] = await Promise.all([
+    const [branch, page, categories, dishes, combos, promotions, short] = await Promise.all([
+      // What the cafe looks like, carried with the menu it belongs to. The
+      // guest tablet caches the catalogue whole and opens from that cache
+      // with the router unplugged, so its appearance has to travel the same
+      // road as its dishes — anything fetched separately is a blank screen on
+      // the morning the box is off.
+      this.prisma.branch.findUnique({
+        where: { id: ctx.branchId },
+        select: { themeColor: true },
+      }),
+      // What the cafe chose in «Внешний вид», as the cloud sanitised and
+      // stored it. Passed through rather than picked apart: every knob added
+      // later — the theme, the shape of a card, where the categories sit —
+      // is a key in this object, and a box that forwards the whole of it
+      // never needs changing again for one.
+      this.prisma.branchPageSettings.findUnique({
+        where: { branchId: ctx.branchId },
+        select: { settings: true },
+      }),
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
@@ -784,6 +869,16 @@ export class MenuService {
     };
 
     return {
+      // One build serves every cafe: the colour is data, not a flag passed to
+      // the compiler, so changing it is a setting rather than a new APK on
+      // every tablet in the room.
+      appearance: {
+        accent: branch?.themeColor ?? null,
+        // Null until the cafe has opened «Внешний вид» at all, and null on a
+        // box that has not synced the table yet: the tablet then shows the
+        // look it has always shown rather than nothing.
+        page: page?.settings ?? null,
+      },
       categories: categoriesWithContent,
       combos: combosWithCategoryIds,
       // Only buy_x_get_y here — percent/fixed item promos already show as
@@ -797,6 +892,31 @@ export class MenuService {
   // Shared helpers
   // ---------------------------------------------------------------------
 
+  /// Which of these dishes have a tech card.
+  ///
+  /// `stock_recipe_lines` has no foreign key to `dishes` — the card is
+  /// routinely written before the dish it describes, which is how a dish and
+  /// its card land in one transaction — so there is no relation to include
+  /// and the ids have to be asked for on their own.
+  private async dishesWithACard(branchId: string, dishIds: string[]): Promise<Set<string>> {
+    if (dishIds.length === 0) return new Set();
+    const lines = await this.prisma.stockRecipeLine.findMany({
+      where: { branchId, ownerKind: 'DISH', ownerId: { in: dishIds } },
+      select: { ownerId: true },
+      distinct: ['ownerId'],
+    });
+    return new Set(lines.map((l) => l.ownerId));
+  }
+
+  /// One dish, with the question asked for that dish alone.
+  private async oneDishResponse(
+    branchId: string,
+    dish: Parameters<MenuService['toDishResponse']>[0] & { id: string },
+  ) {
+    const carded = await this.dishesWithACard(branchId, [dish.id]);
+    return this.toDishResponse(dish, carded.has(dish.id));
+  }
+
   private toDishResponse(
     dish: {
       dishesExtras: { extraId: string }[];
@@ -804,6 +924,15 @@ export class MenuService {
       image: { id: string; folderName: string; ext: string } | null;
       variants?: VariantRow[];
     } & Record<string, unknown>,
+    /// Whether anything says what one portion takes off the shelf.
+    ///
+    /// A dish may not be created without a card, so on a cafe that started
+    /// after that rule this is always true. False means one of two things,
+    /// and the cafe has to fix both the same way: a dish from before the
+    /// rule, or one an old till wrote straight through replication, where
+    /// the rule deliberately stays silent rather than dropping somebody's
+    /// menu. Until a card is written the dish sells and deducts nothing.
+    hasTechCard: boolean,
   ) {
     const { dishesExtras, dishCategories, variants, ...rest } = dish;
     return {
@@ -811,6 +940,7 @@ export class MenuService {
       categoryIds: dishCategories.map((dc) => dc.categoryId),
       extraIds: dishesExtras.map((de) => de.extraId),
       variants: toVariantResponses(variants ?? []),
+      hasTechCard,
     };
   }
 

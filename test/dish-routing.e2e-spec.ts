@@ -9,6 +9,9 @@ import { TestWorld, buildWorld } from './seed-fixture';
 describe('routing a dish to a station', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
+  /// This spec makes dishes, and a dish needs a tech card pointing at a
+  /// product of its own branch.
+  let ingredientId: string;
   let token: string;
 
   beforeAll(() => fixture.start());
@@ -17,6 +20,7 @@ describe('routing a dish to a station', () => {
   beforeEach(async () => {
     await fixture.reset();
     world = await buildWorld(fixture.prisma);
+    ingredientId = await fixture.anIngredient(world.cashierCtx);
     token = fixture.tokenFor(world.cashierCtx);
   });
 
@@ -51,6 +55,10 @@ describe('routing a dish to a station', () => {
       nameTm: 'Kebap',
       price: 50,
       categoryIds: [world.categoryId],
+      // This test is about the station; the tech card is what every dish
+      // needs now, and leaving it out would refuse both calls for the
+      // wrong reason.
+      recipe: [{ productId: ingredientId, grossQty: 100 }],
     };
 
     await request(fixture.app.getHttpServer())

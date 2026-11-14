@@ -2,7 +2,7 @@ import request from 'supertest';
 import { AutoPrintService } from '../src/modules/kitchen/auto-print.service';
 import { AppFixture } from './app-fixture';
 import { FakePrinter, PRINTER_STATUS } from './fake-printer';
-import { TestWorld, buildWorld } from './seed-fixture';
+import { TestWorld, buildWorld, makeDish } from './seed-fixture';
 
 /// A combo has no station of its own — it is a bundle of dishes that may be
 /// made in different places. A business lunch is a pizza from one station, a
@@ -64,13 +64,11 @@ describe('routing a combo across stations', () => {
 
     drinkDishId = world.dishId; // already on the fixture's station
     mainDishId = (
-      await fixture.prisma.dish.create({
-        data: {
-          branchId: world.branchId,
-          nameEn: 'Steak',
-          price: 50,
-          kitchenStationId: grillStationId,
-        },
+      await makeDish(fixture.prisma, world, {
+        branchId: world.branchId,
+        nameEn: 'Steak',
+        price: 50,
+        kitchenStationId: grillStationId,
       })
     ).id;
 

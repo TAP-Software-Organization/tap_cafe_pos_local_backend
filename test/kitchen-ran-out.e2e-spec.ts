@@ -1,6 +1,6 @@
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
-import { TestWorld, buildWorld } from './seed-fixture';
+import { TestWorld, buildWorld, makeDish } from './seed-fixture';
 
 /// The kitchen saying a dish has run out.
 ///
@@ -109,16 +109,23 @@ describe('a cook says a dish has run out', () => {
     const theirStation = await fixture.prisma.kitchenStation.create({
       data: { branch: { connect: { id: other.id } }, name: 'Их станция' },
     });
-    const theirs = await fixture.prisma.dish.create({
-      data: {
-        branch: { connect: { id: other.id } },
-        kitchenStation: { connect: { id: theirStation.id } },
+    // The other cafe's own shelf: a card points at a product of the branch
+    // whose dish it describes, and every dish needs one.
+    const theirProduct = await fixture.prisma.stockProduct.create({
+      data: { branchId: other.id, tenantId: world.tenantId, nameEn: 'Theirs', baseUnit: 'G' },
+    });
+    const theirs = await makeDish(
+      fixture.prisma,
+      { branchId: other.id, productId: theirProduct.id },
+      {
+        branchId: other.id,
+        kitchenStationId: theirStation.id,
         nameEn: 'Theirs',
         nameRu: 'Их блюдо',
         nameTm: 'Theirs',
         price: 10,
       },
-    });
+    );
 
     await ranOut(theirs.id).expect(404);
 
