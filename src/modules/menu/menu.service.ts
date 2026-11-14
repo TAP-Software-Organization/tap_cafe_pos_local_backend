@@ -668,7 +668,16 @@ export class MenuService {
   /// since a combo could belong to zero categories and would otherwise be
   /// undiscoverable.
   async getCatalog(ctx: RequestContext) {
-    const [categories, dishes, combos, promotions, short] = await Promise.all([
+    const [branch, categories, dishes, combos, promotions, short] = await Promise.all([
+      // What the cafe looks like, carried with the menu it belongs to. The
+      // guest tablet caches the catalogue whole and opens from that cache
+      // with the router unplugged, so its appearance has to travel the same
+      // road as its dishes — anything fetched separately is a blank screen on
+      // the morning the box is off.
+      this.prisma.branch.findUnique({
+        where: { id: ctx.branchId },
+        select: { themeColor: true },
+      }),
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
@@ -851,6 +860,10 @@ export class MenuService {
     };
 
     return {
+      // One build serves every cafe: the colour is data, not a flag passed to
+      // the compiler, so changing it is a setting rather than a new APK on
+      // every tablet in the room.
+      appearance: { accent: branch?.themeColor ?? null },
       categories: categoriesWithContent,
       combos: combosWithCategoryIds,
       // Only buy_x_get_y here — percent/fixed item promos already show as
