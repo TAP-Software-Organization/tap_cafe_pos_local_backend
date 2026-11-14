@@ -668,7 +668,7 @@ export class MenuService {
   /// since a combo could belong to zero categories and would otherwise be
   /// undiscoverable.
   async getCatalog(ctx: RequestContext) {
-    const [branch, categories, dishes, combos, promotions, short] = await Promise.all([
+    const [branch, page, categories, dishes, combos, promotions, short] = await Promise.all([
       // What the cafe looks like, carried with the menu it belongs to. The
       // guest tablet caches the catalogue whole and opens from that cache
       // with the router unplugged, so its appearance has to travel the same
@@ -677,6 +677,15 @@ export class MenuService {
       this.prisma.branch.findUnique({
         where: { id: ctx.branchId },
         select: { themeColor: true },
+      }),
+      // What the cafe chose in «Внешний вид», as the cloud sanitised and
+      // stored it. Passed through rather than picked apart: every knob added
+      // later — the theme, the shape of a card, where the categories sit —
+      // is a key in this object, and a box that forwards the whole of it
+      // never needs changing again for one.
+      this.prisma.branchPageSettings.findUnique({
+        where: { branchId: ctx.branchId },
+        select: { settings: true },
       }),
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
@@ -863,7 +872,13 @@ export class MenuService {
       // One build serves every cafe: the colour is data, not a flag passed to
       // the compiler, so changing it is a setting rather than a new APK on
       // every tablet in the room.
-      appearance: { accent: branch?.themeColor ?? null },
+      appearance: {
+        accent: branch?.themeColor ?? null,
+        // Null until the cafe has opened «Внешний вид» at all, and null on a
+        // box that has not synced the table yet: the tablet then shows the
+        // look it has always shown rather than nothing.
+        page: page?.settings ?? null,
+      },
       categories: categoriesWithContent,
       combos: combosWithCategoryIds,
       // Only buy_x_get_y here — percent/fixed item promos already show as
