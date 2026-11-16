@@ -350,6 +350,9 @@ model Branch {
   pageSettings BranchPageSettings?
 
   @@map("branches")
+  /// Ведёт ли этот филиал склад. Выключено по умолчанию: правило «блюдо без
+  /// техкарты не бывает» осмысленно только там, где склад и правда ведут.
+  stockEnabled         Boolean   @default(false) @map("stock_enabled")
 }
 
 model User {

@@ -160,10 +160,13 @@ export class CreateDishDto {
       'sells without ever being deducted — the shelf drifts from the day it ' +
       'is added, and nobody finds out until a stocktake.',
   })
+  // Обязателен ровно там, где филиал ведёт склад; это проверяет служба,
+  // потому что здесь неизвестно, о каком филиале речь.
+  @IsOptional()
   @IsArray()
   @ArrayNotEmpty()
   @ArrayMaxSize(200)
   @ValidateNested({ each: true })
   @Type(() => RecipeLineDto)
-  recipe!: RecipeLineDto[];
+  recipe?: RecipeLineDto[];
 }

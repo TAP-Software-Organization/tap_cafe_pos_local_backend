@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { StockAvailabilityService } from '../stock/stock-availability.service';
@@ -194,9 +194,23 @@ export class MenuService {
     }
     if (extraIds?.length) await this.requireAllSameBranch('extra', extraIds, ctx.branchId);
 
-    // Every dish has a tech card. Checked before anything is written, so a
-    // refused card does not leave a dish behind that nobody asked for.
-    await this.catalog.assertLinesUsable(ctx.branchId, recipe);
+    // Техкарта обязательна там, где филиал ведёт склад. Где не ведёт —
+    // блюдо живёт и без неё: требовать учёта у того, кто его не просил,
+    // значит не пускать кафе завести блюдо ради склада, которого нет.
+    //
+    // Проверяется до любой записи, чтобы отказанная карта не оставила после
+    // себя блюдо, которого никто не просил.
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: ctx.branchId },
+      select: { stockEnabled: true },
+    });
+    if (branch?.stockEnabled === true && !recipe?.length) {
+      throw new BadRequestException(
+        'Этот филиал ведёт склад: у блюда должна быть техкарта. ' +
+          'Укажите, что одна порция снимает с полки, или выключите склад в настройках филиала',
+      );
+    }
+    if (recipe?.length) await this.catalog.assertLinesUsable(ctx.branchId, recipe);
 
     const dish = await this.prisma.$transaction(async (tx) => {
       const created = await tx.dish.create({
@@ -211,7 +225,7 @@ export class MenuService {
         },
         include: DISH_RESPONSE_INCLUDE,
       });
-      for (const line of recipe) {
+      for (const line of recipe ?? []) {
         await tx.stockRecipeLine.create({
           data: {
             branchId: ctx.branchId,
