@@ -597,6 +597,7 @@ model Category {
   nameEn           String  @map("name_en") @db.VarChar(50)
   nameRu           String? @map("name_ru") @db.VarChar(50)
   nameTm           String? @map("name_tm") @db.VarChar(50)
+  nameTr           String? @map("name_tr") @db.VarChar(50)
   sortOrder        Int     @default(0) @map("sort_order")
   isActive         Boolean @default(true) @map("is_active")
 
@@ -660,15 +661,18 @@ model Dish {
   nameEn           String    @map("name_en") @db.VarChar(250)
   nameRu           String?   @map("name_ru") @db.VarChar(250)
   nameTm           String?   @map("name_tm") @db.VarChar(250)
+  nameTr           String?   @map("name_tr") @db.VarChar(250)
   descriptionEn    String?   @map("description_en") @db.VarChar(250)
   descriptionRu    String?   @map("description_ru") @db.VarChar(250)
   descriptionTm    String?   @map("description_tm") @db.VarChar(250)
+  descriptionTr    String?   @map("description_tr") @db.VarChar(250)
   /// What is in the dish, as free text the kitchen types in. Per language
   /// like every other dish copy: a guest reading the Turkmen menu should not
   /// be handed an ingredient list in Russian.
   ingredientsEn    String?   @map("ingredients_en") @db.VarChar(500)
   ingredientsRu    String?   @map("ingredients_ru") @db.VarChar(500)
   ingredientsTm    String?   @map("ingredients_tm") @db.VarChar(500)
+  ingredientsTr    String?   @map("ingredients_tr") @db.VarChar(500)
   price            Decimal   @db.Decimal(10, 2)
   isActive         Boolean   @default(true) @map("is_active")
   isNew            Boolean   @default(false) @map("is_new")
@@ -721,6 +725,7 @@ model Extra {
   nameEn     String  @map("name_en") @db.VarChar(50)
   nameRu     String? @map("name_ru") @db.VarChar(50)
   nameTm     String? @map("name_tm") @db.VarChar(50)
+  nameTr     String? @map("name_tr") @db.VarChar(50)
   priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   isActive   Boolean @default(true) @map("is_active")
 
@@ -765,9 +770,11 @@ model Combo {
   nameEn        String    @map("name_en") @db.VarChar(50)
   nameRu        String?   @map("name_ru") @db.VarChar(50)
   nameTm        String?   @map("name_tm") @db.VarChar(50)
+  nameTr        String?   @map("name_tr") @db.VarChar(50)
   descriptionEn String?   @map("description_en") @db.VarChar(250)
   descriptionRu String?   @map("description_ru") @db.VarChar(250)
   descriptionTm String?   @map("description_tm") @db.VarChar(250)
+  descriptionTr String?   @map("description_tr") @db.VarChar(250)
   basePrice     Decimal   @map("base_price") @db.Decimal(10, 2)
   isActive      Boolean   @default(true) @map("is_active")
   deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
@@ -804,6 +811,7 @@ model ComboSlot {
   nameEn       String  @map("name_en") @db.VarChar(50)
   nameRu       String? @map("name_ru") @db.VarChar(50)
   nameTm       String? @map("name_tm") @db.VarChar(50)
+  nameTr       String? @map("name_tr") @db.VarChar(50)
   sortOrder    Int     @default(0) @map("sort_order")
   quantity     Int     @default(1)
   minSelection Int     @default(1) @map("min_selection")
@@ -1099,6 +1107,7 @@ model OrderItem {
   /// the size may have been renamed.
   variantNameRu     String?              @map("variant_name_ru") @db.VarChar(120)
   variantNameTm     String?              @map("variant_name_tm") @db.VarChar(120)
+  variantNameTr     String?              @map("variant_name_tr") @db.VarChar(120)
   variantPriceDelta Decimal?             @map("variant_price_delta") @db.Decimal(10, 2)
 
   /// Serves the "what is still live on this order" read, which filters
@@ -1216,6 +1225,7 @@ model Promotion {
   nameEn            String         @map("name_en") @db.VarChar(50)
   nameRu            String?        @map("name_ru") @db.VarChar(50)
   nameTm            String?        @map("name_tm") @db.VarChar(50)
+  nameTr            String?        @map("name_tr") @db.VarChar(50)
   type              PromotionType
   scope             PromotionScope @default(ITEMS)
   /// PERCENT_OFF only — e.g. 20.00 = -20%.
@@ -1244,6 +1254,7 @@ model Promotion {
   badgeEn           String?        @map("badge_en") @db.VarChar(30)
   badgeRu           String?        @map("badge_ru") @db.VarChar(30)
   badgeTm           String?        @map("badge_tm") @db.VarChar(30)
+  badgeTr           String?        @map("badge_tr") @db.VarChar(30)
   bannerUrl         String?        @map("banner_url") @db.VarChar(500)
   showOnHome        Boolean        @default(false) @map("show_on_home")
   priority          Int            @default(0)
@@ -1478,6 +1489,7 @@ model DishSize {
   nameEn   String? @map("name_en") @db.VarChar(50)
   nameRu   String? @map("name_ru") @db.VarChar(50)
   nameTm   String? @map("name_tm") @db.VarChar(50)
+  nameTr   String? @map("name_tr") @db.VarChar(50)
   price    Decimal @db.Decimal(10, 2)
 
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
@@ -1508,6 +1520,7 @@ model DishIngredient {
   nameEn       String? @map("name_en") @db.VarChar(50)
   nameRu       String? @map("name_ru") @db.VarChar(50)
   nameTm       String? @map("name_tm") @db.VarChar(50)
+  nameTr       String? @map("name_tr") @db.VarChar(50)
   value        String? @db.VarChar(50)
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
@@ -1717,6 +1730,7 @@ model DishVariant {
   nameEn     String  @map("name_en") @db.VarChar(120)
   nameRu     String? @map("name_ru") @db.VarChar(120)
   nameTm     String? @map("name_tm") @db.VarChar(120)
+  nameTr     String? @map("name_tr") @db.VarChar(120)
   priceDelta Decimal @default(0) @map("price_delta") @db.Decimal(10, 2)
   sortOrder  Int     @default(0) @map("sort_order")
 
