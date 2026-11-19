@@ -591,6 +591,8 @@ model Category {
   branchId         String  @map("branch_id") @db.Uuid
   parentCategoryId String? @map("parent_category_id") @db.Uuid
   imageId          String? @map("image_id") @db.Uuid
+  /// Широкий кадр для планшета. Пусто — планшет берёт квадратный.
+  imageWideId      String? @map("image_wide_id") @db.Uuid
   /// en is the required base translation; ru/tm are optional overlays —
   /// a client falls back to nameEn when the branch hasn't translated a
   /// category yet.
@@ -604,6 +606,7 @@ model Category {
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  imageWide Image?            @relation("CategoryImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   parentCategory   Category?         @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
   childCategories  Category[]        @relation("CategoryParent")
   dishCategories   DishCategory[]
@@ -645,6 +648,12 @@ model Image {
   combos      Combo[]
   orderItems  OrderItem[]
 
+  // Второй кадр — широкий, для планшета. Имя связи здесь нужно потому, что
+  // от каждой из этих таблиц к снимку теперь ведут две дороги.
+  categoriesWide Category[] @relation("CategoryImageWide")
+  dishesWide     Dish[]     @relation("DishImageWide")
+  combosWide     Combo[]    @relation("ComboImageWide")
+
   @@map("images")
 }
 
@@ -652,6 +661,8 @@ model Dish {
   id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId         String    @map("branch_id") @db.Uuid
   imageId          String?   @map("image_id") @db.Uuid
+  /// Широкий кадр для планшета. Пусто — планшет берёт квадратный.
+  imageWideId      String?   @map("image_wide_id") @db.Uuid
   /// Where this dish is made, and so where its ticket prints. Required: a
   /// dish with nowhere to go is one the kitchen never sees, and the failure
   /// is silent — the order still reaches SENT_TO_KITCHEN with nothing on
@@ -688,6 +699,7 @@ model Dish {
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  imageWide Image?            @relation("DishImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   kitchenStation            KitchenStation             @relation(fields: [kitchenStationId], references: [id], onDelete: Restrict)
   dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
@@ -767,6 +779,8 @@ model Combo {
   id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId      String    @map("branch_id") @db.Uuid
   imageId       String?   @map("image_id") @db.Uuid
+  /// Широкий кадр для планшета. Пусто — планшет берёт квадратный.
+  imageWideId   String?   @map("image_wide_id") @db.Uuid
   nameEn        String    @map("name_en") @db.VarChar(50)
   nameRu        String?   @map("name_ru") @db.VarChar(50)
   nameTm        String?   @map("name_tm") @db.VarChar(50)
@@ -782,6 +796,7 @@ model Combo {
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
+  imageWide Image?            @relation("ComboImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   slots            ComboSlot[]
   orderItems       OrderItem[]
   comboCategories  ComboCategory[]

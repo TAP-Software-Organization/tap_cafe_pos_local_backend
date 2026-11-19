@@ -114,7 +114,7 @@ export class MenuService {
     }
     const category = await this.prisma.category.create({
       data: { branchId: ctx.branchId, ...dto },
-      include: { image: true },
+      include: { image: true, imageWide: true },
     });
     return this.withImageUrl(category);
   }
@@ -128,7 +128,7 @@ export class MenuService {
     const category = await this.prisma.category.update({
       where: { id },
       data: dto,
-      include: { image: true },
+      include: { image: true, imageWide: true },
     });
     return this.withImageUrl(category);
   }
@@ -354,6 +354,7 @@ export class MenuService {
                   include: {
                     image: true,
                     dishesExtras: { include: { extra: true } },
+          imageWide: true,
                   },
                 },
               },
@@ -419,6 +420,7 @@ export class MenuService {
                   include: {
                     image: true,
                     dishesExtras: { include: { extra: true } },
+          imageWide: true,
                   },
                 },
               },
@@ -451,6 +453,7 @@ export class MenuService {
         descriptionRu: dto.descriptionRu,
         descriptionTm: dto.descriptionTm,
         imageId: dto.imageId,
+        imageWideId: dto.imageWideId,
         slots: {
           create: dto.slots.map((slot) => ({
             nameEn: slot.nameEn,
@@ -477,6 +480,7 @@ export class MenuService {
                   include: {
                     image: true,
                     dishesExtras: { include: { extra: true } },
+          imageWide: true,
                   },
                 },
               },
@@ -516,6 +520,7 @@ export class MenuService {
                   include: {
                     image: true,
                     dishesExtras: { include: { extra: true } },
+          imageWide: true,
                   },
                 },
               },
@@ -582,6 +587,7 @@ export class MenuService {
                 include: {
                   image: true,
                   dishesExtras: { include: { extra: true } },
+          imageWide: true,
                 },
               },
             },
@@ -626,16 +632,18 @@ export class MenuService {
         dishesExtras: { include: { extra: true } },
         dishCategories: true,
         image: true,
+        imageWide: true,
       },
     });
 
     if (dish) {
-      const { dishesExtras, dishCategories, image, ...rest } = dish;
+      const { dishesExtras, dishCategories, image, imageWide, ...rest } = dish;
       return {
         itemType: 'DISH' as const,
         ...rest,
         categoryIds: dishCategories.map((dc) => dc.categoryId),
-        imageUrl: imageUrl(image),
+        // Планшету — широкий кадр, пока кафе его сняло; иначе прежний.
+        imageUrl: imageUrl(imageWide ?? image),
         extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
       };
     }
@@ -656,6 +664,7 @@ export class MenuService {
                   include: {
                     image: true,
                     dishesExtras: { include: { extra: true } },
+          imageWide: true,
                   },
                 },
               },
@@ -704,12 +713,13 @@ export class MenuService {
       this.prisma.category.findMany({
         where: { branchId: ctx.branchId, isActive: true },
         orderBy: { sortOrder: 'asc' },
-        include: { image: true },
+        include: { image: true, imageWide: true },
       }),
       this.prisma.dish.findMany({
         where: { branchId: ctx.branchId, isActive: true, deletedAt: null },
         include: {
           dishesExtras: { include: { extra: true } },
+          imageWide: true,
           dishCategories: true,
           image: true,
           variants: { orderBy: { sortOrder: 'asc' } },
@@ -726,6 +736,7 @@ export class MenuService {
                   dish: {
                     include: {
                       image: true,
+                      imageWide: true,
                       dishesExtras: { include: { extra: true } },
                     },
                   },
@@ -756,12 +767,13 @@ export class MenuService {
     const categoriesWithImage = categories.map((c) => this.withImageUrl(c));
 
     const dishesWithExtras = dishes.map((dish) => {
-      const { dishesExtras, dishCategories, image, variants, ...rest } = dish;
+      const { dishesExtras, dishCategories, image, imageWide, variants, ...rest } = dish;
       const categoryIds = dishCategories.map((dc) => dc.categoryId);
       return {
         ...rest,
         categoryIds,
-        imageUrl: imageUrl(image),
+        // Планшету — широкий кадр, пока кафе его сняло; иначе прежний.
+        imageUrl: imageUrl(imageWide ?? image),
         // The sizes this dish is sold in. Empty for a dish sold one way only;
         // where there are any, the till must make the guest pick one.
         variants: toVariantResponses(variants),
@@ -1003,11 +1015,20 @@ export class MenuService {
 
   /// Resolves a fetched `image` relation (or null) into a ready-to-use
   /// `imageUrl` — see main.ts for the static file serving this points at.
+  ///
+  /// Кадра у блюда два: квадратный для гостевого сайта и широкий для
+  /// планшета. Здесь подменяется сам `imageUrl`, а не кладётся второе поле:
+  /// планшет рисует один кадр и про второй знать не обязан — так широкий
+  /// снимок достаётся и тому приложению, которое про эту колонку никогда не
+  /// слышало. Пока широкого нет, остаётся прежний квадратный.
   private withImageUrl<
-    T extends { image: { id: string; folderName: string; ext: string } | null } & Record<string, unknown>,
+    T extends {
+      image: { id: string; folderName: string; ext: string } | null;
+      imageWide?: { id: string; folderName: string; ext: string } | null;
+    } & Record<string, unknown>,
   >(entity: T) {
-    const { image, ...rest } = entity;
-    return { ...rest, imageUrl: imageUrl(image) };
+    const { image, imageWide, ...rest } = entity;
+    return { ...rest, imageUrl: imageUrl(imageWide ?? image) };
   }
 
   private async findOwned(
