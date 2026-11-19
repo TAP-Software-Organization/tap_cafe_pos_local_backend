@@ -90,6 +90,11 @@ export class SettingsService {
         lastSeatingMinutes: true,
         specialDays: true,
         timezone: true,
+        // Ведёт ли филиал склад. Касса читает это, чтобы не требовать
+        // техкарту там, где склада нет: правило техкарт условное с
+        // миграции 20261116120000, а экран блюда об этом не знал и
+        // отказывал всем подряд.
+        stockEnabled: true,
       },
     });
     const { menuPasswordHash, ...rest } = branch;

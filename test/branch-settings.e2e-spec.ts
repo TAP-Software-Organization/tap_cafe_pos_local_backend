@@ -31,6 +31,27 @@ describe('the settings a branch keeps about itself', () => {
   const write = (body: Record<string, unknown>) =>
     auth(request(server()).patch('/settings')).send(body);
 
+  // Ведёт ли филиал склад. Касса читает это из настроек, чтобы не требовать
+  // техкарту там, где склада нет: правило техкарт условное с миграции
+  // `stock_is_optional`, а экран блюда об этом узнать было неоткуда и
+  // требовал карту у всех — у филиала без склада блюдо не заводилось совсем.
+  describe('ведёт ли филиал склад', () => {
+    it('по умолчанию выключен, и настройки так и говорят', async () => {
+      const res = await read().expect(200);
+      expect(res.body.stockEnabled).toBe(false);
+    });
+
+    it('включённый склад виден в настройках', async () => {
+      await fixture.prisma.branch.update({
+        where: { id: world.branchId },
+        data: { stockEnabled: true },
+      });
+
+      const res = await read().expect(200);
+      expect(res.body.stockEnabled).toBe(true);
+    });
+  });
+
   describe('delivery', () => {
     it('keeps what the manager set, and says it in money', async () => {
       await write({
