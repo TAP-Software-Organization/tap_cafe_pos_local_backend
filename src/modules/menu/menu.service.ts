@@ -642,8 +642,9 @@ export class MenuService {
         itemType: 'DISH' as const,
         ...rest,
         categoryIds: dishCategories.map((dc) => dc.categoryId),
-        // Планшету — широкий кадр, пока кафе его сняло; иначе прежний.
-        imageUrl: imageUrl(imageWide ?? image),
+        // Оба адреса: выбирает тот, кто рисует.
+        imageUrl: imageUrl(image),
+        imageWideUrl: imageUrl(imageWide),
         extras: dishesExtras.filter((de) => de.extra.isActive).map((de) => de.extra),
       };
     }
@@ -772,8 +773,9 @@ export class MenuService {
       return {
         ...rest,
         categoryIds,
-        // Планшету — широкий кадр, пока кафе его сняло; иначе прежний.
-        imageUrl: imageUrl(imageWide ?? image),
+        // Оба адреса: выбирает тот, кто рисует.
+        imageUrl: imageUrl(image),
+        imageWideUrl: imageUrl(imageWide),
         // The sizes this dish is sold in. Empty for a dish sold one way only;
         // where there are any, the till must make the guest pick one.
         variants: toVariantResponses(variants),
@@ -1017,10 +1019,9 @@ export class MenuService {
   /// `imageUrl` — see main.ts for the static file serving this points at.
   ///
   /// Кадра у блюда два: квадратный для гостевого сайта и широкий для
-  /// планшета. Здесь подменяется сам `imageUrl`, а не кладётся второе поле:
-  /// планшет рисует один кадр и про второй знать не обязан — так широкий
-  /// снимок достаётся и тому приложению, которое про эту колонку никогда не
-  /// слышало. Пока широкого нет, остаётся прежний квадратный.
+  /// планшета. Отдаются оба адреса, а выбирает тот, кто рисует: он один
+  /// знает свою рамку. Пока второго кадра нет, его поле пустое, и клиент
+  /// берёт тот, который есть.
   private withImageUrl<
     T extends {
       image: { id: string; folderName: string; ext: string } | null;
@@ -1028,7 +1029,7 @@ export class MenuService {
     } & Record<string, unknown>,
   >(entity: T) {
     const { image, imageWide, ...rest } = entity;
-    return { ...rest, imageUrl: imageUrl(imageWide ?? image) };
+    return { ...rest, imageUrl: imageUrl(image), imageWideUrl: imageUrl(imageWide ?? null) };
   }
 
   private async findOwned(
