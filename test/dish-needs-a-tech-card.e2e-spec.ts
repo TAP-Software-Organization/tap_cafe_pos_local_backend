@@ -33,6 +33,15 @@ describe('a dish may not be created without a tech card', () => {
     world = await buildWorld(fixture.prisma);
     ingredientId = await fixture.anIngredient(world.cashierCtx);
     token = fixture.tokenFor(world.cashierCtx);
+    // Правило техкарт — про филиал, который ведёт склад. С миграции
+    // `stock_is_optional` и служба, и триггер базы сперва спрашивают
+    // `branches.stock_enabled`, а он по умолчанию выключен: филиалу, который
+    // учёта не просил, блюдо без карты разрешено. Весь набор ниже — про
+    // филиал, который склад ведёт; про второй — отдельный describe в конце.
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { stockEnabled: true },
+    });
   });
 
   const create = (body: Record<string, unknown>) =>
@@ -260,6 +269,58 @@ describe('a dish may not be created without a tech card', () => {
         .expect(200);
 
       expect(res.body.hasTechCard).toBe(false);
+    });
+  });
+
+  /// Филиал, который склада не ведёт.
+  ///
+  /// Требовать у него техкарту значило не пускать кафе завести блюдо ради
+  /// учёта, которого оно не просило: полка у такого филиала пуста, и писать
+  /// карту не из чего. Поэтому правило смолкает целиком — и в службе, и в
+  /// триггере базы.
+  describe('а филиал без склада заводит блюдо и без карты', () => {
+    beforeEach(() =>
+      fixture.prisma.branch.update({
+        where: { id: world.branchId },
+        data: { stockEnabled: false },
+      }),
+    );
+
+    it('через ручку меню', async () => {
+      const res = await create({}).expect(201);
+
+      expect(
+        await fixture.prisma.stockRecipeLine.count({
+          where: { ownerKind: 'DISH', ownerId: res.body.id },
+        }),
+      ).toBe(0);
+    });
+
+    it('и прямо в таблицу: триггер тоже молчит', async () => {
+      const id = randomUUID();
+
+      await fixture.prisma.dish.create({
+        data: {
+          id,
+          branchId: world.branchId,
+          nameEn: 'No shelf here',
+          price: 10,
+          kitchenStationId: world.stationId,
+        },
+      });
+
+      expect(await fixture.prisma.dish.findUnique({ where: { id } })).not.toBeNull();
+    });
+
+    it('а когда склад включат обратно, правило снова действует', async () => {
+      // Выключение склада не стирает ни карт, ни правила: включённый обратно
+      // филиал снова требует карту у нового блюда.
+      await fixture.prisma.branch.update({
+        where: { id: world.branchId },
+        data: { stockEnabled: true },
+      });
+
+      await create({}).expect(400);
     });
   });
 });
