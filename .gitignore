@@ -10,11 +10,17 @@ generated/
 # ignored above; these were not, so one `git add -A` would have put the
 # database password and JWT_SECRET in the repository.
 .env.bak.*
+# И через дефис тоже: шаблон выше ловил `.env.bak.1`, но не
+# `.env.bak-before-staging`, а руками пишут и так и так.
+.env.bak*
 
 # Written by the backend when a box is provisioned through the app, and it
 # holds that branch's token. Never source — it belongs to the machine.
 /sync-config.json
 /sync-config.json.*.tmp
+# Любая копия рядом — `.before-staging`, `.local-demo`: в ней тот же токен
+# филиала, что и в оригинале, и ценность у неё та же.
+/sync-config.json.*
 
 # The signed licence and the highest time this box has seen, written beside it.
 /licence.json
