@@ -207,6 +207,189 @@ describe('a guest ordering again on an accepted order', () => {
     expect(order.items.every((item) => item.lockedAt !== null)).toBe(true);
   });
 
+  /// Карточка стола на этаже. Пуш о дозаказе приходит один раз, и официант,
+  /// который был занят, в другом зале или только что открыл приложение, его
+  /// не увидит — значит на карточке должно быть видно и без пуша.
+  const tableCard = async () => {
+    const response = await request(server())
+      .get('/tables/tables')
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(200);
+    const tables = response.body as {
+      id: string;
+      status: string;
+      pendingOrdersCount: number;
+    }[];
+    return tables.find((t) => t.id === world.assignedTableId)!;
+  };
+
+  it('the table card shows the follow-up waiting, though the order is sent', async () => {
+    await orderWithKitchen();
+    expect((await tableCard()).pendingOrdersCount).toBe(0);
+
+    await guestOrders();
+
+    expect((await tableCard()).pendingOrdersCount).toBe(1);
+  });
+
+  it('the table card goes quiet once the waiter accepts the follow-up', async () => {
+    const orderId = await orderWithKitchen();
+    await guestOrders();
+
+    await request(server())
+      .post(`/orders/${orderId}/accept-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(201);
+
+    expect((await tableCard()).pendingOrdersCount).toBe(0);
+  });
+
+  it('a dish the waiter added themselves leaves the card quiet', async () => {
+    // Иначе официант звал бы сам себя каждый раз, когда что-то добавил.
+    const orderId = await orderWithKitchen();
+
+    await request(server())
+      .post(`/orders/${orderId}/items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .send({ itemType: 'DISH', dishId: world.dishId, quantity: 1 })
+      .expect(201);
+
+    expect((await tableCard()).pendingOrdersCount).toBe(0);
+  });
+
+  it('turns down the waiting items without troubling a cashier', async () => {
+    // Кнопка рядом с «отправить на кухню»: гость ткнул не туда, официант
+    // снимает строку сам. Печати не было, в счёт она не попала — решать про
+    // деньги некому и незачем.
+    const orderId = await orderWithKitchen();
+    const alone = (await reload(orderId)).total.toString();
+    await guestOrders();
+    expect((await reload(orderId)).total.toString()).not.toBe(alone);
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(201);
+
+    const order = await reload(orderId);
+    expect(order.items[1].cancelledAt).not.toBeNull();
+    expect(order.items[1].chargeGuest).toBe(false);
+    expect(order.items[1].printedAt).toBeNull();
+    // Кухня своего заказа не теряет.
+    expect(order.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(order.items[0].cancelledAt).toBeNull();
+    // И снятое с гостя не берут — счёт вернулся к тому, что кухня готовит.
+    expect(order.total.toString()).toBe(alone);
+  });
+
+  it('the table card goes quiet once the follow-up is turned down', async () => {
+    const orderId = await orderWithKitchen();
+    await guestOrders();
+    expect((await tableCard()).pendingOrdersCount).toBe(1);
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(201);
+
+    expect((await tableCard()).pendingOrdersCount).toBe(0);
+  });
+
+  it('a first order turned down whole cancels the order and frees the table', async () => {
+    // Иначе на этаже осталась бы пустая строчка: платить не за что, кухне
+    // нечего готовить, а стол числится занятым.
+    const created = await guestOrders();
+    const orderId = created.body.id as string;
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(201);
+
+    const order = await reload(orderId);
+    expect(order.orderStatus).toBe('CANCELLED');
+
+    const card = await tableCard();
+    expect(card.pendingOrdersCount).toBe(0);
+    expect(card.status).toBe('FREE');
+  });
+
+  it('turns down one of the two the guest ordered and sends the other', async () => {
+    // Официант подошёл уточнить, гость попросил убрать одно блюдо. Второе
+    // должно уехать на кухню как ни в чём не бывало.
+    const orderId = await orderWithKitchen();
+    await guestOrders();
+    await guestOrders();
+    const waiting = (await reload(orderId)).items.filter(
+      (item) => item.lockedAt === null,
+    );
+    expect(waiting).toHaveLength(2);
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .send({ itemIds: [waiting[0].id] })
+      .expect(201);
+
+    const order = await reload(orderId);
+    expect(order.items.find((i) => i.id === waiting[0].id)!.cancelledAt).not.toBeNull();
+    const kept = order.items.find((i) => i.id === waiting[1].id)!;
+    expect(kept.cancelledAt).toBeNull();
+    expect(kept.lockedAt).toBeNull();
+    // Стол всё ещё зовёт — второе блюдо ждёт отправки.
+    expect((await tableCard()).pendingOrdersCount).toBe(1);
+
+    await request(server())
+      .post(`/orders/${orderId}/accept-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(201);
+    await autoPrint.flush(orderId);
+
+    const sent = await reload(orderId);
+    expect(sent.items.find((i) => i.id === waiting[1].id)!.printedAt).not.toBeNull();
+    // А снятое не печатается и после общего «отправить».
+    expect(sent.items.find((i) => i.id === waiting[0].id)!.printedAt).toBeNull();
+  });
+
+  it('refuses an item that is not waiting rather than quietly skipping it', async () => {
+    // Иначе официант уходит от стола уверенный, что блюдо снято.
+    const orderId = await orderWithKitchen();
+    await guestOrders();
+    const alreadySent = (await reload(orderId)).items[0];
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .send({ itemIds: [alreadySent.id] })
+      .expect(400);
+
+    expect((await reload(orderId)).items[0].cancelledAt).toBeNull();
+  });
+
+  it('refuses when there is nothing waiting to turn down', async () => {
+    const orderId = await orderWithKitchen();
+
+    await request(server())
+      .post(`/orders/${orderId}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(400);
+  });
+
+  it('a waiter cannot turn down items at a table that is not theirs', async () => {
+    const created = await request(server())
+      .post('/public/orders')
+      .send({
+        tableId: world.otherTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      })
+      .expect(201);
+
+    await request(server())
+      .post(`/orders/${created.body.id as string}/reject-items`)
+      .set('Authorization', `Bearer ${waiterToken}`)
+      .expect(403);
+  });
+
   it('a waiter cannot accept items at a table that is not theirs', async () => {
     const created = await request(server())
       .post('/public/orders')

@@ -51,6 +51,7 @@ import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
+import { RejectItemsDto } from './dto/reject-items.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
@@ -1772,7 +1773,11 @@ export class OrdersService {
     try {
       accepted = await this.prisma.$transaction(async (tx) => {
         await tx.orderItem.updateMany({
-          where: { orderId: order.id, lockedAt: null },
+          // Снятая строка не принимается вместе с остальными. Раньше условие
+          // было одно — «не принято», — и снятого «не принятого» не бывало.
+          // Теперь бывает: официант убрал одно блюдо из двух и отправил
+          // второе, и без этой оговорки на кухню уехали бы оба.
+          where: { orderId: order.id, lockedAt: null, cancelledAt: null },
           data: { lockedAt: new Date() },
         });
         return tx.order.update({
@@ -1829,7 +1834,11 @@ export class OrdersService {
     );
     await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
 
-    const waiting = order.items.filter((item) => item.lockedAt === null);
+    // Снятое официантом сюда не попадает: «не принято» и «ждёт принятия» —
+    // это с некоторых пор разные вещи.
+    const waiting = order.items.filter(
+      (item) => item.lockedAt === null && item.cancelledAt === null,
+    );
     if (waiting.length === 0) {
       httpFail(400, 'This order has no items waiting to be accepted');
     }
@@ -1846,6 +1855,78 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(orderId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// Отклонить то, что гость заказал, а официант не принял.
+  ///
+  /// Зеркало [acceptPendingItems], и стоит рядом с ней на экране: подойдя к
+  /// столу, официант либо отправляет заказ на кухню, либо снимает его —
+  /// гость ткнул не туда, передумал, заказал второй раз то же самое. До сих
+  /// пор второго выхода не было вовсе: принять или оставить висеть.
+  ///
+  /// Кассир здесь не нужен, и это не послабление. Непринятая строка не
+  /// печаталась, кухня её не видела, продуктов на неё не потратили, и в счёт
+  /// она попадёт только после принятия. Снять её — часть приёма заказа, а не
+  /// списание денег; поэтому право то же, что на «отправить» (`orders.create`),
+  /// и официант ограничен своими столами так же, как там.
+  ///
+  /// Строки помечаются отменёнными, а не удаляются: заказ — это ещё и то, что
+  /// на столе происходило, и «гость заказал и передумал» стоит того, чтобы
+  /// остаться в истории. На счёт они не попадают — [isBillable] их не считает.
+  async rejectPendingItems(
+    ctx: RequestContext,
+    orderId: string,
+    dto: RejectItemsDto = {},
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(
+      order,
+      APPENDABLE_STATUSES,
+      'Order is closed — nothing left to turn down',
+    );
+    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    const waiting = order.items.filter(
+      (item) => item.lockedAt === null && item.cancelledAt === null,
+    );
+    if (waiting.length === 0) {
+      httpFail(400, 'This order has no items waiting to be accepted');
+    }
+
+    // Названные строки, если их назвали. Гость, попросивший убрать одно блюдо
+    // из двух, не должен лишиться второго.
+    const chosen = dto.itemIds
+      ? waiting.filter((item) => dto.itemIds!.includes(item.id))
+      : waiting;
+    if (dto.itemIds && chosen.length !== dto.itemIds.length) {
+      httpFail(400, 'Some of those items are not waiting to be accepted');
+    }
+
+    await this.prisma.orderItem.updateMany({
+      where: { id: { in: chosen.map((item) => item.id) } },
+      data: {
+        cancelledAt: new Date(),
+        cancelledBy: ctx.userId,
+        cancelReason: 'GUEST_CHANGED_MIND',
+        // Снято до кухни — платить не за что.
+        chargeGuest: false,
+      },
+    });
+    await this.recomputeTotals(orderId);
+
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    // Первый заказ гостя, снятый целиком, не должен оставаться пустой
+    // строчкой на столе: платить не за что, кухне нечего готовить, стол
+    // свободен. Дозаказ сюда не попадает — на заказе остаётся то, что
+    // кухня уже готовит.
+    if (!updated.items.some(isBillable)) {
+      return this.cancelOrder(ctx, orderId, {
+        reason: 'Гость отменил заказ до отправки на кухню',
+      });
+    }
+
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
