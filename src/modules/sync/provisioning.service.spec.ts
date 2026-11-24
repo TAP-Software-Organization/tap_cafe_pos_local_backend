@@ -4,6 +4,11 @@ import type { AddressInfo } from 'net';
 import { ProvisioningService } from './provisioning.service';
 import type { SyncConfig } from './sync.config';
 
+/// Only `status()` reads the database, and only to count the staff who could
+/// sign in — which is what decides whether a handover still needs one.
+const prismaStub = (staff = 1) =>
+  ({ user: { count: jest.fn(async () => staff) } }) as any;
+
 /// What a refused bind does to a box that is working.
 ///
 /// `/auth/branch/provision` answers for the owner's password and never sees
@@ -37,7 +42,7 @@ describe('ProvisioningService, when a bind is refused', () => {
       urls.push(url);
       return url.includes('/auth/branch/provision') ? bind() : token();
     }) as unknown as typeof fetch;
-    return new ProvisioningService(client as any, {} as any, {} as any, {
+    return new ProvisioningService(client as any, {} as any, {} as any, prismaStub(), {
       remoteUrl: 'https://cloud.test/api',
       ...cfg,
     } as SyncConfig);
@@ -220,7 +225,7 @@ describe('ProvisioningService, when a bind is refused', () => {
       return release;
     };
     const service = () =>
-      new ProvisioningService(client as any, {} as any, {} as any, {
+      new ProvisioningService(client as any, {} as any, {} as any, prismaStub(), {
         remoteUrl: 'https://cloud.test/api',
         branchToken: 'in-force',
       } as SyncConfig);
@@ -319,7 +324,7 @@ describe('ProvisioningService, when a bind is refused', () => {
         res.end();
       });
       try {
-        const service = new ProvisioningService(client as any, {} as any, {} as any, {
+        const service = new ProvisioningService(client as any, {} as any, {} as any, prismaStub(), {
           remoteUrl: oldHost.url,
           branchToken: 'in-force',
         } as SyncConfig);
@@ -344,7 +349,7 @@ describe('ProvisioningService, when a bind is refused', () => {
         urls.push(url);
         return token();
       }) as unknown as typeof fetch;
-      return new ProvisioningService(client as any, {} as any, {} as any, {
+      return new ProvisioningService(client as any, {} as any, {} as any, prismaStub(), {
         role: 'client',
         enabled: true,
         remoteUrl: 'https://cloud.test/api',
@@ -535,7 +540,7 @@ describe('ProvisioningService, when a bind is refused', () => {
         urls.push(url);
         return url.includes('/auth/branch/provision') ? held : Promise.resolve(tokenAlive());
       }) as unknown as typeof fetch;
-      box = new ProvisioningService(client as any, {} as any, {} as any, {
+      box = new ProvisioningService(client as any, {} as any, {} as any, prismaStub(), {
         role: 'client',
         enabled: true,
         remoteUrl: 'https://cloud.test/api',
@@ -569,7 +574,7 @@ describe('ProvisioningService, fetching the snapshot', () => {
       init = options;
       return snapshot();
     }) as unknown as typeof fetch;
-    return new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, {
+    return new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, prismaStub(), {
       remoteUrl: 'https://cloud.test/api',
     } as SyncConfig).provision(attempt);
   };
@@ -654,7 +659,7 @@ describe('ProvisioningService, a bind that fails after the token was issued', ()
       }
       return snapshot();
     }) as unknown as typeof fetch;
-    box = new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, {
+    box = new ProvisioningService(client as any, engine as any, { clearLocal: jest.fn() } as any, prismaStub(), {
       remoteUrl: 'https://cloud.test/api',
       ...cfg,
     } as SyncConfig);
@@ -795,7 +800,7 @@ describe('ProvisioningService, a bind that fails after the token was issued', ()
       tokenChecks++;
       throw new Error('ECONNRESET');
     }) as unknown as typeof fetch;
-    box = new ProvisioningService(client as any, engine as any, {} as any, {
+    box = new ProvisioningService(client as any, engine as any, {} as any, prismaStub(), {
       remoteUrl: 'https://cloud.test/api',
       branchToken: 'old-token',
     } as SyncConfig);
@@ -813,6 +818,60 @@ describe('ProvisioningService, a bind that fails after the token was issued', ()
     await bindWith({ snapshot: () => json(200, { cursor: '1', tables: [] }) }).provision(attempt);
 
     expect(timeout).toHaveBeenCalledWith(15 * 60 * 1000);
+  });
+});
+
+/// What `/setup/status` tells the app about who may hand this till over.
+///
+/// The till has two places to offer the handover from and only one of them
+/// carries a token: the button under the login sends none. On a working box
+/// that request was refused every time, and the refusal arrived as a banner
+/// that ran out before it could be read — so the button looked dead. It now
+/// asks first, and the answer has to be the one `BoundBoxGuard` would give,
+/// which is why both read the same function.
+describe('ProvisioningService.status, on who may hand the till over', () => {
+  const engine = { getStatus: async () => ({ pendingOutbox: 0 }) } as any;
+
+  const boxThat = (client: Record<string, unknown>, staff = 1) =>
+    new ProvisioningService(
+      { readProvisioned: () => ({ branchId: 'branch-1' }), ...client } as any,
+      engine,
+      {} as any,
+      prismaStub(staff),
+      { remoteUrl: 'https://cloud.test/api' } as SyncConfig,
+    );
+
+  const bound = { isBound: () => true, suspendedReason: () => null };
+
+  it('a working box asks for a signed-in manager', async () => {
+    const status = await boxThat(bound).status();
+
+    expect(status.handoverNeedsManager).toBe(true);
+  });
+
+  it('a box out of the carton does not — there is nobody to sign in as', async () => {
+    const status = await boxThat({
+      isBound: () => false,
+      suspendedReason: () => null,
+      readProvisioned: () => null,
+    }).status();
+
+    expect(status.handoverNeedsManager).toBe(false);
+  });
+
+  it('a stopped box does not: binding again is the way out of being stopped', async () => {
+    const status = await boxThat({
+      isBound: () => true,
+      suspendedReason: () => 'the server refused this box',
+    }).status();
+
+    expect(status.handoverNeedsManager).toBe(false);
+  });
+
+  it('a box with no staff left does not — a failed re-bind must be retryable', async () => {
+    const status = await boxThat(bound, 0).status();
+
+    expect(status.handoverNeedsManager).toBe(false);
   });
 });
 

@@ -29,6 +29,14 @@ export class CreateCategoryDto {
   @IsUUID()
   imageId?: string;
 
+  /// Второй кадр — широкий, для планшета. Гостевой сайт рисует блюдо в
+  /// квадрате, планшет — в той форме, какой кафе сняло меню. Пусто —
+  /// планшету достаётся квадратный.
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  imageWideId?: string;
+
   @ApiPropertyOptional({ default: 0 })
   @IsOptional()
   @IsInt()

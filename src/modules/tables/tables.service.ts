@@ -97,7 +97,19 @@ const JOINED_TABLES = {
 
 const LIVE_ORDERS_FOR_TABLE = {
   where: { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
-  select: { id: true, orderStatus: true, total: true },
+  select: {
+    id: true,
+    orderStatus: true,
+    total: true,
+    /// Хоть одна строка, которую персонал ещё не принял. `lockedAt` ставится
+    /// в момент принятия, так что null — это «гость заказал, никто не брал».
+    /// Больше одной знать незачем: карточке нужен флаг, а не счёт.
+    items: {
+      where: { lockedAt: null, cancelledAt: null },
+      select: { id: true },
+      take: 1,
+    },
+  },
 } satisfies Prisma.DiningTable$ordersArgs;
 
 @Injectable()
@@ -818,7 +830,11 @@ export class TablesService {
       name: string;
       maxPeople: number;
     }[];
-    const live = (orders ?? []) as { orderStatus: string; total: unknown }[];
+    const live = (orders ?? []) as {
+      orderStatus: string;
+      total: unknown;
+      items?: { id: string }[];
+    }[];
     return {
       ...rest,
       assignedWaiterIds: waiterAssignments.map((a: any) => a.waiterId),
@@ -830,8 +846,21 @@ export class TablesService {
         (total, t) => total + t.maxPeople,
         (rest.maxPeople as number) ?? 0,
       ),
-      // Unchanged meaning: how many orders are still waiting to be accepted.
-      pendingOrdersCount: live.filter((o) => o.orderStatus === 'PENDING').length,
+      // Сколько заказов стола ждут официанта.
+      //
+      // Считался только статус PENDING — заказ, который целиком никто не
+      // принял. Но гость, который доел и захотел чай с тортом, ничего нового
+      // не создаёт: его строки ложатся в тот же заказ, а тот давно
+      // SENT_TO_KITCHEN. Карточка стола показывала ноль, официант ничего не
+      // видел, и дозаказ находился только если открыть стол руками — то
+      // есть не находился. Пуш о нём приходит один раз, и официанту,
+      // который был в этот момент занят или не в сети, не доставался вовсе.
+      //
+      // Непринятая строка — это и есть работа, ждущая официанта, в каком бы
+      // статусе ни был заказ вокруг неё.
+      pendingOrdersCount: live.filter(
+        (o) => o.orderStatus === 'PENDING' || (o.items?.length ?? 0) > 0,
+      ).length,
       openOrdersCount: live.length,
       dueTotal: live
         .reduce((sum, o) => sum.add(o.total as never), ZERO)

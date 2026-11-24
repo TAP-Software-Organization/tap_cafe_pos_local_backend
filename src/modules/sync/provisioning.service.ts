@@ -12,6 +12,8 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { detached } from '../../common/detached';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { boxHasNothingToProtect } from './bound-box.guard';
 import { SyncClientService } from './sync-client.service';
 import { SyncEngineService } from './sync-engine.service';
 import { ImageMirrorService } from './image-mirror.service';
@@ -69,6 +71,7 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
     private readonly client: SyncClientService,
     private readonly engine: SyncEngineService,
     private readonly images: ImageMirrorService,
+    private readonly prisma: PrismaService,
     @Inject(SYNC_CONFIG) private readonly cfg: SyncConfig,
   ) {}
 
@@ -421,6 +424,15 @@ export class ProvisioningService implements OnApplicationBootstrap, OnModuleDest
       // until it is bound again. The app shows it rather than leaving someone
       // to wonder why a till that looks provisioned is not talking to anyone.
       suspended: provisioned?.suspended ?? null,
+      // Whether binding this box now needs a signed-in manager, or whether the
+      // owner's cloud password alone will do.
+      //
+      // The app asks because it has two places to offer the handover from, and
+      // only one of them holds a token: the button under the login sends none,
+      // so on a working box it was refused every single time. It now asks here
+      // first and offers the button only where it would be taken, which is the
+      // same answer BoundBoxGuard gives the request itself.
+      handoverNeedsManager: !(await boxHasNothingToProtect(this.client, this.prisma)),
       sync,
     };
   }

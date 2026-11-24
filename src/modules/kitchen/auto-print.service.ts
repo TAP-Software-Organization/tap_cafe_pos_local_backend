@@ -111,7 +111,12 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
           // Unprinted *and* accepted. A guest who adds a dessert to an order
           // the kitchen already has does not get to send it themselves — a
           // waiter accepts it first, and that is what stamps lockedAt.
-          where: { printedAt: null, lockedAt: { not: null } },
+          //
+          // И не снятое. Строка, которую приняли, а потом сняли до того, как
+          // вышла бумага, печататься не должна: кухня получила бы заказ на
+          // блюдо, которое уже отменили, и узнала бы об этом только из
+          // стоп-тикета следом.
+          where: { printedAt: null, lockedAt: { not: null }, cancelledAt: null },
           include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } },
           orderBy: { sortOrder: 'asc' },
         },

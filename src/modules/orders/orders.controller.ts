@@ -27,6 +27,7 @@ import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
+import { RejectItemsDto } from './dto/reject-items.dto';
 import { OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 
@@ -277,6 +278,24 @@ export class OrdersController {
   })
   acceptPendingItems(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.ordersService.acceptPendingItems(ctx, id);
+  }
+
+  @Post(':id/reject-items')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Turn down the items a guest ordered but a waiter has not accepted',
+    description:
+      'The other half of accept-items, and the button next to it on the floor. The lines were ' +
+      'never printed and are not on the bill yet, so nothing is sent to the kitchen and no ' +
+      'cashier has to settle them. If that leaves the order with nothing to charge for, the ' +
+      'order itself is cancelled and the table goes free.',
+  })
+  rejectPendingItems(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: RejectItemsDto,
+  ) {
+    return this.ordersService.rejectPendingItems(ctx, id, dto);
   }
 
   @Post(':id/bill')
