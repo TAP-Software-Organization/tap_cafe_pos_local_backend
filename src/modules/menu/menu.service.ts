@@ -31,6 +31,31 @@ import { UpsertComboSlotDto } from './dto/upsert-combo-slot.dto';
 /// next.
 export const UNCATEGORIZED_CATEGORY_ID = 'uncategorized';
 
+/// Which categories a dish belongs to.
+///
+/// A box keeps membership in `dish_categories`, where a dish may sit in
+/// several. The cloud has only ever had one category per dish, in
+/// `dishes.category_id`, and the cabinet writes nothing into the link table —
+/// so a menu built there arrives here with every link missing. Read from the
+/// links alone such a dish belongs nowhere, and the till drew the whole menu
+/// as one flat `Uncategorized` heap. On prod that was 161 branches of 166 and
+/// 29 442 dishes of 30 212: every cafe whose menu was imported or typed into
+/// the cabinet rather than edited here.
+///
+/// The column stands in only when there are no links, rather than being added
+/// to them. A dish that has links had its categories chosen on this box, and
+/// the single column is then the older and narrower half of the pair — adding
+/// it back would put a dish into a category someone had taken it out of.
+export function dishCategoryIds(dish: {
+  categoryId: string | null;
+  dishCategories: { categoryId: string }[];
+}): string[] {
+  if (dish.dishCategories.length > 0) {
+    return dish.dishCategories.map((dc) => dc.categoryId);
+  }
+  return dish.categoryId ? [dish.categoryId] : [];
+}
+
 const DISH_RESPONSE_INCLUDE = {
   dishesExtras: true,
   dishCategories: true,
@@ -218,6 +243,13 @@ export class MenuService {
           branchId: ctx.branchId,
           ...fields,
           dishCategories: { create: categoryIds.map((categoryId) => ({ categoryId })) },
+          // The cloud's half of the pair, written here too. The cabinet and
+          // the guest site read only this column and know nothing of the link
+          // table, so a dish created on a till and left out of it would be
+          // uncategorized there — the same fault this release fixes, pointing
+          // the other way. The first category sent is the primary one: it is
+          // the one whoever filled the form picked first.
+          categoryId: categoryIds[0] ?? null,
           dishesExtras: extraIds?.length
             ? { create: extraIds.map((extraId) => ({ extraId })) }
             : undefined,
@@ -273,6 +305,9 @@ export class MenuService {
         dishCategories: categoryIds
           ? { create: categoryIds.map((categoryId) => ({ categoryId })) }
           : undefined,
+        // Moved with the links, never on its own: a request that says nothing
+        // about categories leaves both halves alone.
+        categoryId: categoryIds ? (categoryIds[0] ?? null) : undefined,
         dishesExtras: extraIds ? { create: extraIds.map((extraId) => ({ extraId })) } : undefined,
         variants: variants?.length ? { create: variantCreateRows(variants) } : undefined,
       },
@@ -288,6 +323,13 @@ export class MenuService {
     await this.prisma.dishCategory.createMany({
       data: categoryIds.map((categoryId) => ({ dishId, categoryId })),
       skipDuplicates: true,
+    });
+    // Only when nothing claims the column yet. Adding a dish to one more
+    // category must not move the primary one the cafe already settled on —
+    // that is what the cabinet and the guest site would show instead.
+    await this.prisma.dish.updateMany({
+      where: { id: dishId, categoryId: null },
+      data: { categoryId: categoryIds[0] ?? null },
     });
 
     const dish = await this.prisma.dish.findUniqueOrThrow({
@@ -307,6 +349,12 @@ export class MenuService {
     await this.prisma.dishCategory.createMany({
       data: dishIds.map((dishId) => ({ dishId, categoryId })),
       skipDuplicates: true,
+    });
+    // Same rule from the category's side: fill the cloud's column for the
+    // dishes that have none, leave the ones that already have a primary.
+    await this.prisma.dish.updateMany({
+      where: { id: { in: dishIds }, categoryId: null },
+      data: { categoryId },
     });
 
     const dishes = await this.prisma.dish.findMany({
@@ -641,7 +689,7 @@ export class MenuService {
       return {
         itemType: 'DISH' as const,
         ...rest,
-        categoryIds: dishCategories.map((dc) => dc.categoryId),
+        categoryIds: dishCategoryIds({ ...rest, dishCategories }),
         // Оба адреса: выбирает тот, кто рисует.
         imageUrl: imageUrl(image),
         imageWideUrl: imageUrl(imageWide),
@@ -769,7 +817,7 @@ export class MenuService {
 
     const dishesWithExtras = dishes.map((dish) => {
       const { dishesExtras, dishCategories, image, imageWide, variants, ...rest } = dish;
-      const categoryIds = dishCategories.map((dc) => dc.categoryId);
+      const categoryIds = dishCategoryIds({ ...rest, dishCategories });
       return {
         ...rest,
         categoryIds,
@@ -949,6 +997,10 @@ export class MenuService {
     dish: {
       dishesExtras: { extraId: string }[];
       dishCategories: { categoryId: string }[];
+      /// Named rather than left to the index signature: the links stand on
+      /// their own only when there are any, and `dishCategoryIds` needs this
+      /// as a string, not as `unknown`.
+      categoryId: string | null;
       image: { id: string; folderName: string; ext: string } | null;
       variants?: VariantRow[];
     } & Record<string, unknown>,
@@ -965,7 +1017,7 @@ export class MenuService {
     const { dishesExtras, dishCategories, variants, ...rest } = dish;
     return {
       ...this.withImageUrl(rest),
-      categoryIds: dishCategories.map((dc) => dc.categoryId),
+      categoryIds: dishCategoryIds({ ...rest, dishCategories }),
       extraIds: dishesExtras.map((de) => de.extraId),
       variants: toVariantResponses(variants ?? []),
       hasTechCard,
