@@ -79,3 +79,77 @@ export function assertNotFolders(folderIds: string[]): void {
       'Выберите категорию внутри папки',
   );
 }
+
+/**
+ * Имена автоматической папки. Создаётся кодом, а не человеком, поэтому
+ * подписана на всех языках сразу: иначе кафе, работающее по-туркменски,
+ * увидит в своём меню русское слово.
+ */
+export const OTHERS_FOLDER = {
+  nameEn: 'Other',
+  nameRu: 'Другие',
+  nameTm: 'Beýlekiler',
+  nameTr: 'Diğerleri',
+} as const;
+
+/** Категория глазами правила о папках: кто чей и кто из них «Другие». */
+export interface FolderRow {
+  id: string;
+  parentCategoryId: string | null;
+  isOthers: boolean;
+}
+
+/** Что сделать, чтобы меню отвечало правилу. */
+export interface FolderPlan {
+  /** Кого убрать с верхнего уровня в «Другие». */
+  sweep: string[];
+  /**
+   * `keep` — оставить как есть;
+   * `empty` — «Другие» пуста и не нужна, удалить;
+   * `dissolve` — настоящих папок не осталось, вернуть её детей наверх и
+   * удалить её саму.
+   */
+  others: 'keep' | 'empty' | 'dissolve';
+}
+
+/**
+ * Третье правило: пока папок нет — все категории живут наверху, и это
+ * нормально. Но стоит завести первую папку, и наверху не должно остаться ни
+ * одной категории: всё, что не разложено руками, уходит в папку «Другие».
+ *
+ * Решено так (Расул, 25 ноября): меню наполовину разложенное читается хуже
+ * плоского — гость видит две папки и россыпь разделов рядом и не понимает,
+ * по какому принципу его просят искать.
+ *
+ * Обратный ход тоже нужен, иначе «Другие» останется навсегда: распустил
+ * человек свою папку — настоящих папок не осталось, и меню возвращается к
+ * плоскому виду, а не застревает одной папкой на всё.
+ *
+ * Сама «Другие» наверх не сметается и в счёт настоящих папок не идёт: иначе
+ * она удерживала бы себя же.
+ *
+ * Чистая: читает строки, возвращает решение. База — забота вызывающего.
+ */
+export function planFolders(rows: readonly FolderRow[]): FolderPlan {
+  const hasChildren = (id: string) =>
+    rows.some((r) => r.parentCategoryId === id);
+
+  const others = rows.find((r) => r.isOthers) ?? null;
+  const realFolders = rows.filter((r) => !r.isOthers && hasChildren(r.id));
+
+  if (realFolders.length === 0) {
+    return { sweep: [], others: others && hasChildren(others.id) ? 'dissolve' : others ? 'empty' : 'keep' };
+  }
+
+  const sweep = rows
+    .filter(
+      (r) =>
+        r.parentCategoryId === null && !r.isOthers && !hasChildren(r.id),
+    )
+    .map((r) => r.id);
+
+  if (sweep.length === 0 && others && !hasChildren(others.id)) {
+    return { sweep, others: 'empty' };
+  }
+  return { sweep, others: 'keep' };
+}

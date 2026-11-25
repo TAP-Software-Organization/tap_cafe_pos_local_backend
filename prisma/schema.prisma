@@ -600,6 +600,11 @@ model Category {
   nameRu           String? @map("name_ru") @db.VarChar(50)
   nameTm           String? @map("name_tm") @db.VarChar(50)
   nameTr           String? @map("name_tr") @db.VarChar(50)
+  
+  /// Папка «Другие», которую завёл сам код: в неё уходит всё, что не
+  /// разложили руками, когда в меню появилась первая папка. Признаком, а
+  /// не именем — иначе переименованная папка превращается во вторую.
+  isAutoFolder     Boolean @default(false) @map("is_auto_folder")
   sortOrder        Int     @default(0) @map("sort_order")
   isActive         Boolean @default(true) @map("is_active")
 

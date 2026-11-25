@@ -15,7 +15,12 @@ import {
   dishOffer,
   NamedRef,
 } from '../promotions/promotion-display';
-import { assertFolderMove, assertNotFolders } from './category-folders';
+import {
+  assertFolderMove,
+  assertNotFolders,
+  OTHERS_FOLDER,
+  planFolders,
+} from './category-folders';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -141,6 +146,7 @@ export class MenuService {
       data: { branchId: ctx.branchId, ...dto },
       include: { image: true, imageWide: true },
     });
+    await this.settleFolders(ctx.branchId);
     return this.withImageUrl(category);
   }
 
@@ -155,7 +161,68 @@ export class MenuService {
       data: dto,
       include: { image: true, imageWide: true },
     });
+    await this.settleFolders(ctx.branchId);
     return this.withImageUrl(category);
+  }
+
+
+  /**
+   * Приводит меню филиала к третьему правилу: если есть хоть одна папка,
+   * наверху не остаётся ни одной категории — нераспределённые уходят в
+   * «Другие».
+   *
+   * Вызывается после всего, что меняет родство: создания категории, смены
+   * папки и удаления. Решение считает `planFolders`, здесь только запись.
+   *
+   * «Другие» узнаётся по признаку `is_auto_folder`, а не по имени: кафе
+   * может звать её как угодно, кодом она останется той же. По имени это
+   * сперва и делалось — и переименование заводило вторую свалку.
+   */
+  private async settleFolders(branchId: string): Promise<void> {
+    const rows = await this.prisma.category.findMany({
+      where: { branchId, isActive: true },
+      select: { id: true, parentCategoryId: true, isAutoFolder: true },
+    });
+    const withFlag = rows.map((r) => ({
+      id: r.id,
+      parentCategoryId: r.parentCategoryId,
+      isOthers: r.isAutoFolder,
+    }));
+    const plan = planFolders(withFlag);
+    const others = withFlag.find((r) => r.isOthers) ?? null;
+
+    if (plan.others === 'dissolve' && others) {
+      await this.prisma.category.updateMany({
+        where: { parentCategoryId: others.id },
+        data: { parentCategoryId: null },
+      });
+    }
+    if (plan.others !== 'keep' && others) {
+      await this.prisma.category.delete({ where: { id: others.id } });
+      return;
+    }
+    if (plan.sweep.length === 0) return;
+
+    const folderId =
+      others?.id ??
+      (
+        await this.prisma.category.create({
+          data: {
+            branchId,
+            ...OTHERS_FOLDER,
+            isAutoFolder: true,
+            // В конец: это свалка для нераспределённого, а не первое, что
+            // кафе хочет показать гостю.
+            sortOrder: rows.length + 1,
+          },
+          select: { id: true },
+        })
+      ).id;
+
+    await this.prisma.category.updateMany({
+      where: { id: { in: plan.sweep } },
+      data: { parentCategoryId: folderId },
+    });
   }
 
   /**
@@ -190,7 +257,14 @@ export class MenuService {
 
   async deleteCategory(ctx: RequestContext, id: string) {
     await this.findOwned('category', id, ctx.branchId);
-    return this.prisma.category.update({ where: { id }, data: { isActive: false } });
+    const gone = await this.prisma.category.update({
+      where: { id },
+      data: { isActive: false },
+    });
+    // Удалили последнюю настоящую папку — «Другие» больше не нужна, меню
+    // возвращается к плоскому виду.
+    await this.settleFolders(ctx.branchId);
+    return gone;
   }
 
   // ---------------------------------------------------------------------

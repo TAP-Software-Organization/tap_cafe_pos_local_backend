@@ -118,4 +118,98 @@ describe('folders over categories', () => {
       expect(res.status).toBe(201);
     });
   });
+
+  /// Наверху либо все, либо никто.
+  ///
+  /// Пока папок нет, категории живут верхним уровнем — так у большинства
+  /// кафе. Но стоит завести первую папку, и наверху не должно остаться ни
+  /// одной: меню наполовину разложенное читается хуже плоского.
+  describe('а когда появилась первая папка', () => {
+    /// Имена того, что сейчас лежит наверху.
+    const topLevel = async () => {
+      const res = await as(request(server()).get('/menu/categories'));
+      return (res.body as { nameEn: string; parentCategoryId: string | null }[])
+        .filter((c) => c.parentCategoryId === null)
+        .map((c) => c.nameEn)
+        .sort();
+    };
+
+    const inside = async (nameEn: string) => {
+      const res = await as(request(server()).get('/menu/categories'));
+      const list = res.body as {
+        id: string;
+        nameEn: string;
+        parentCategoryId: string | null;
+      }[];
+      const folder = list.find((c) => c.nameEn === nameEn);
+      return list
+        .filter((c) => c.parentCategoryId === folder?.id)
+        .map((c) => c.nameEn)
+        .sort();
+    };
+
+    /// Папка «Bar», а не «Drinks»: категория с таким именем уже есть в
+    /// тестовом мире, и совпадение пряталo бы ошибку.
+    const aFolderWithOneChild = async () => {
+      const bar = await newCategory('Bar');
+      await newCategory('Tea', bar.body.id);
+      return bar.body.id as string;
+    };
+
+    it('оставшиеся наверху категории уходят в «Другие»', async () => {
+      await newCategory('Food');
+      await newCategory('Salad');
+
+      await aFolderWithOneChild();
+
+      expect(await topLevel()).toEqual(['Bar', 'Other']);
+      // «Drinks» — из тестового мира, её тоже сметает: наверху не остаётся
+      // ни одной нераспределённой категории.
+      expect(await inside('Other')).toEqual(['Drinks', 'Food', 'Salad']);
+    });
+
+    it('новая категория тоже не остаётся наверху', async () => {
+      await aFolderWithOneChild();
+
+      await newCategory('Fresh');
+
+      expect(await topLevel()).toEqual(['Bar', 'Other']);
+      expect(await inside('Other')).toContain('Fresh');
+    });
+
+    it('«Другие» пустеет и уходит, когда всё разложили', async () => {
+      const bar = await aFolderWithOneChild();
+      expect((await inside('Other')).length).toBeGreaterThan(0);
+
+      const res = await as(request(server()).get('/menu/categories'));
+      const list = res.body as {
+        id: string;
+        nameEn: string;
+        parentCategoryId: string | null;
+      }[];
+      const other = list.find((c) => c.nameEn === 'Other')!;
+      for (const c of list.filter((x) => x.parentCategoryId === other.id)) {
+        await as(request(server()).patch(`/menu/categories/${c.id}`)).send({
+          parentCategoryId: bar,
+        });
+      }
+
+      expect(await topLevel()).toEqual(['Bar']);
+    });
+
+    it('распустил последнюю папку — меню снова плоское, без «Другие»', async () => {
+      const bar = await newCategory('Bar');
+      const tea = await newCategory('Tea', bar.body.id);
+      expect(await topLevel()).toEqual(['Bar', 'Other']);
+
+      await as(request(server()).patch(`/menu/categories/${tea.body.id}`)).send({
+        parentCategoryId: null,
+      });
+
+      const top = await topLevel();
+      expect(top).not.toContain('Other');
+      expect(top).toContain('Tea');
+      expect(top).toContain('Drinks');
+    });
+  });
 });
