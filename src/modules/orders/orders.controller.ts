@@ -19,6 +19,7 @@ import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
+import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
@@ -162,6 +163,19 @@ export class OrdersController {
     @Body() dto: SetBookingFeeDto,
   ) {
     return this.ordersService.setBookingFee(ctx, id, dto);
+  }
+
+  @Patch(':id/type')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Move an order between takeaway and delivery — the guest changed their mind',
+  })
+  changeOrderType(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: ChangeOrderTypeDto,
+  ) {
+    return this.ordersService.changeOrderType(ctx, id, dto);
   }
 
   @Patch(':id/table')

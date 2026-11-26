@@ -44,6 +44,7 @@ import { BookingHold, TablesService } from '../tables/tables.service';
 import { LicenceService } from '../licence/licence.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
@@ -1121,6 +1122,81 @@ export class OrdersService {
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
     if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
+  }
+
+  /**
+   * Перевести заказ между «с собой» и доставкой.
+   *
+   * Гость передумал забирать сам, или наоборот — приехал за тем, что просил
+   * привезти. Тип заказа писался один раз, при создании, и поменять его было
+   * нечем: кассиру оставалось отменить заказ и набрать его заново, потеряв
+   * номер, время и то, что кухня уже готовит.
+   *
+   * Стоимость доставки не задаётся здесь: её пересчитает `recomputeTotals`
+   * по цене филиала и сумме блюд — та же арифметика, что при создании, и с
+   * той же бесплатной доставкой от порога. Оттуда же приходит и отмена
+   * напечатанного счёта: бумага в руке кассира не должна расходиться с
+   * суммой, которая только что изменилась.
+   */
+  async changeOrderType(ctx: RequestContext, orderId: string, dto: ChangeOrderTypeDto) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed');
+    await this.assertCanEditOrder(ctx, order);
+
+    if (order.orderType === 'DINE_IN') {
+      httpFail(
+        400,
+        'A dine-in order holds a table — free the table first (POST /orders/:id/cancel ' +
+          'or finish the bill); this route moves an order between takeaway and delivery',
+      );
+    }
+    if (order.orderType === dto.orderType) {
+      httpFail(400, 'The order is already of that kind');
+    }
+
+    // Деньги уже лежат против суммы, которая сейчас изменится: доставка либо
+    // уйдёт из счёта, либо в него придёт. Разбираться с этим надо до смены
+    // типа — вернуть курьерские или провести возврат.
+    if (money(order.amountPaid).gt(0)) {
+      httpFail(
+        400,
+        'This order has been paid for — give the money back first; the total is about to change',
+      );
+    }
+
+    // Курьеру уже отдали заказ. Перевести его в «с собой» значит сказать
+    // кассе, что гость заберёт сам, пока еда едет по городу.
+    const run = await this.prisma.delivery.findUnique({ where: { orderId: order.id } });
+    if (run && !['REJECTED', 'FAILED'].includes(run.status)) {
+      httpFail(
+        400,
+        'A courier is already carrying this order — cancel the run first ' +
+          '(POST /orders/:id/courier-returned)',
+      );
+    }
+
+    const address = (dto.deliveryAddress ?? order.deliveryAddress ?? '').trim();
+    if (dto.orderType === 'DELIVERY' && address.length === 0) {
+      httpFail(400, 'A delivery needs an address');
+    }
+
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: {
+        orderType: dto.orderType,
+        // Адрес остаётся при заказе, даже когда его забирают сами: это то,
+        // что гость продиктовал, и обратный перевод не должен спрашивать его
+        // заново. На тикете и в чеке адрес печатается по типу заказа.
+        deliveryAddress: address.length > 0 ? address : null,
+      },
+    });
+    // Снимает или начисляет доставку и гасит отпечатанный счёт, если сумма
+    // поехала.
+    await this.recomputeTotals(order.id);
+
+    const changed = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
+    return changed;
   }
 
   async requestItemCancel(
