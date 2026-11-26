@@ -18,6 +18,7 @@ import type { RequestContext } from '../../common/types/request-context';
 import { KitchenService } from './kitchen.service';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
+import { PrinterTestDto } from './dto/printer-test.dto';
 import { UpdateItemStatusDto } from './dto/update-item-status.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
 import { KitchenQueueQueryDto } from './dto/kitchen-queue-query.dto';
@@ -60,9 +61,17 @@ export class KitchenController {
 
   @Post('stations/:id/test')
   @RequirePermission('menu.manage')
-  @ApiOperation({ summary: "Ask a station's printer how it is — paper, cover, errors" })
-  testStation(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
-    return this.kitchenService.testStation(ctx, id);
+  @ApiOperation({
+    summary:
+      "Ask a station's printer how it is — paper, cover, errors. " +
+      'With { print: true } also print a test page at the station paper width',
+  })
+  testStation(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: PrinterTestDto,
+  ) {
+    return this.kitchenService.testStation(ctx, id, dto?.print === true);
   }
 
   @Delete('stations/:id')

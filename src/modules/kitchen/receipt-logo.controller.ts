@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Post, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { IsString } from 'class-validator';
@@ -25,8 +25,9 @@ export class ReceiptLogoController {
   @Get()
   @RequirePermission('settings.manage')
   @ApiOperation({ summary: 'The logo as the printer will print it' })
-  async current(@Res() res: Response) {
-    const logo = await this.logo.preview();
+  async current(@Res() res: Response, @Query('paperWidth') paperWidth?: string) {
+    // The logo as a printer of that paper prints it; 80 mm when not said.
+    const logo = await this.logo.preview(Number(paperWidth) === 58 ? 58 : 80);
     if (!logo) {
       res.status(204).end();
       return;

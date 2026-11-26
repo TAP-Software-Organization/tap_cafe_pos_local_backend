@@ -3,6 +3,13 @@ import { PNG } from 'pngjs';
 /// Dots across an 80mm roll. The rest of the printer code counts characters
 /// (ROLL_WIDTH = 48); a raster counts dots, and these are the same paper.
 export const ROLL_DOTS = 576;
+/// Dots across a 58mm roll (32 columns at 12 dots a character).
+export const NARROW_ROLL_DOTS = 384;
+
+/// Dots across the paper a printer is set to, by the same rule the text
+/// builders use: 58 is the narrow roll, anything else prints as 80.
+export const rollDots = (paperWidth?: number | null): number =>
+  paperWidth === 58 ? NARROW_ROLL_DOTS : ROLL_DOTS;
 
 /// Anything lighter than this is paper, anything darker is ink.
 ///

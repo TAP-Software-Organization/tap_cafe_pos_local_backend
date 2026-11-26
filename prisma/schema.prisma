@@ -225,6 +225,8 @@ model Branch {
   receiptPrinterPort     Int     @default(9100) @map("receipt_printer_port")
   /// What language the guest's bill prints in.
   receiptPrinterLanguage String  @default("en") @map("receipt_printer_language") @db.VarChar(2)
+  /// Paper the receipt printer takes, in mm: 80 or 58.
+  receiptPaperWidth      Int     @default(80) @map("receipt_paper_width") @db.SmallInt
 
   /// How the guest's bill is dressed. A thermal printer has its own fonts
   /// and a fixed 48-character roll, so this is everything that can be
@@ -869,6 +871,9 @@ model KitchenStation {
   /// cooking, ready. BOTH is for a screen kitchen that wants paper as well,
   /// so a tablet that dies mid-service does not take the orders with it.
   ticketMode  KitchenTicketMode @default(PRINTER) @map("ticket_mode")
+  /// Paper the printer takes, in mm: 80 (48 columns) or 58 (32). Anything
+  /// else prints as 80.
+  paperWidth  Int               @default(80) @map("paper_width") @db.SmallInt
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]

@@ -4,9 +4,63 @@ import { discountLines } from '../orders/bill-discounts';
 import type { AppliedPromotion } from '../orders/bill-discounts';
 
 /// Columns on the roll at normal font. An 80mm printer gives 48, a 58mm one
-/// 32; the builders lay every line out against this, so a different roll is a
-/// one-line change.
+/// 32. Each printer says which paper it takes (`paperWidth`, in mm), and the
+/// builders lay every line out against the columns that paper has.
 export const ROLL_WIDTH = 48;
+export const NARROW_ROLL_WIDTH = 32;
+
+/// The paper a printer takes, in mm. 80 is every printer set up before this
+/// was a choice; 58 is the narrow roll (sold as 57 and 58, and the 50 mm
+/// printers print the same 32 columns).
+export type PaperWidth = 80 | 58;
+export const PAPER_WIDTHS: readonly PaperWidth[] = [80, 58];
+
+/// Columns at normal font for a printer's paper. Anything that is not the
+/// narrow roll prints as 80 mm: an unknown value written by some newer code
+/// should give the ticket every printer used to get, not a broken one.
+export const rollColumns = (paperWidth?: number | null): number =>
+  paperWidth === 58 ? NARROW_ROLL_WIDTH : ROLL_WIDTH;
+
+/// Where every column of every table on the roll falls, for one paper.
+///
+/// 80 mm keeps the four-column bill — item, qty, price, sum — exactly as it
+/// always printed. 32 columns cannot hold four readable ones: with the
+/// frame's five verticals the name would get six characters. So the narrow
+/// bill drops the price column, and a line of more than one prints its unit
+/// price under the name (`3 x 24.00`) where a guest checking the sum finds it.
+interface Layout {
+  width: number;
+  /// Bill table columns, borders excluded.
+  cols: number[];
+  /// Whether `cols` has a price column (80 mm) or not (58 mm).
+  priced: boolean;
+  /// The rows under the items: the label, and one wide amount.
+  summaryCols: number[];
+  /// Kitchen ticket: how many, and what.
+  kitchenCols: number[];
+  /// The two kitchen columns merged, for the order's note.
+  kitchenWide: number[];
+}
+
+function layoutFor(paperWidth?: number | null): Layout {
+  const width = rollColumns(paperWidth);
+  // Four columns and five verticals fill 48 exactly; three and four fill 32.
+  // The narrow sum is a character wider than the wide one's, so a 15000.00
+  // line fits rather than losing its last digit.
+  const cols = width === ROLL_WIDTH ? [21, 5, 8, 9] : [13, 5, 10];
+  const figures = cols.slice(1);
+  const kitchenCols = [5, width - 5 - 3];
+  return {
+    width,
+    cols,
+    priced: cols.length === 4,
+    summaryCols: [cols[0], figures.reduce((a, b) => a + b, 0) + figures.length - 1],
+    kitchenCols,
+    kitchenWide: [kitchenCols[0] + kitchenCols[1] + 1],
+  };
+}
+
+const WIDE_LAYOUT = layoutFor(80);
 
 const ESC = '\x1b';
 const GS = '\x1d';
@@ -73,6 +127,8 @@ export const isTicketLang = (value: string): value is TicketLang =>
 const WORDS = {
   order: { en: 'Order', ru: 'Заказ', tm: 'Sargyt' },
   item: { en: 'Item', ru: 'Наименование', tm: 'Ady' },
+  /// The same heading for the narrow bill, whose name column is 11 wide.
+  itemShort: { en: 'Item', ru: 'Блюдо', tm: 'Ady' },
   qty: { en: 'Qty', ru: 'Кол', tm: 'Sany' },
   price: { en: 'Price', ru: 'Цена', tm: 'Bahasy' },
   lineTotal: { en: 'Total', ru: 'Сумма', tm: 'Jemi' },
@@ -99,6 +155,15 @@ const WORDS = {
   moved: { en: '** MOVED **', ru: '** ПЕРЕСЕЛИ **', tm: '** GEÇDILER **' },
   takeTo: { en: 'TAKE TO:', ru: 'НЕСТИ НА:', tm: 'ELTMELI:' },
   from: { en: 'was', ru: 'было', tm: 'öňki' },
+  testPrint: { en: 'TEST PRINT', ru: 'ТЕСТ ПЕЧАТИ', tm: 'SYNAG ÇAP' },
+  paper: { en: 'Paper', ru: 'Бумага', tm: 'Kagyz' },
+  mm: { en: 'mm', ru: 'мм', tm: 'mm' },
+  columns: { en: 'columns', ru: 'знаков', tm: 'harp' },
+  testFits: {
+    en: 'Both frames must close at the right edge.',
+    ru: 'Обе рамки должны закрываться у правого края.',
+    tm: 'Iki çarçuwa hem sag gyrada ýapylmaly.',
+  },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -277,8 +342,8 @@ export function styleOf(
 /// How wide this block wraps. Double-width characters fit half as many to
 /// the roll, and a slogan the printer breaks wherever the paper ends reads
 /// as a fault rather than as a slogan.
-const widthFor = (style: Required<ElementStyle>): number =>
-  style.size === 'BIG' ? Math.floor(ROLL_WIDTH / 2) : ROLL_WIDTH;
+const widthFor = (style: Required<ElementStyle>, L: Layout = WIDE_LAYOUT): number =>
+  style.size === 'BIG' ? Math.floor(L.width / 2) : L.width;
 
 /// One line of text wearing its block's styling, reset at the end.
 ///
@@ -511,24 +576,31 @@ function wrap(text: string, width: number = ROLL_WIDTH): string[] {
   return out;
 }
 
-/// Column widths for the item table on the bill. The name takes whatever the
-/// three figure columns leave, and the figures are wide enough for a four
-/// digit total — a bill is read down its columns, so they have to be fixed.
-const QTY_COL = 3;
-const PRICE_COL = 9;
-const TOTAL_COL = 10;
-const NAME_COL = ROLL_WIDTH - QTY_COL - PRICE_COL - TOTAL_COL - 3;
-
 /// One item as rows of the ruled table. The name wraps inside its column and
 /// the figures stay on the first line, beside the item they belong to.
 function itemRows(
+  L: Layout,
   name: string,
   qty: string,
   price: string,
   total: string,
 ): string[] {
+  const COLS = L.cols;
   const chunks = wrap(sanitize(name), COLS[0] - PAD);
   if (chunks.length === 0) chunks.push('');
+  if (!L.priced) {
+    // No price column on the narrow roll: the figure goes under the name,
+    // and only when it differs from the sum beside it.
+    const rows = chunks.map((chunk, index) =>
+      framed([
+        cell(chunk, COLS[0], 'left'),
+        cell(index === 0 ? qty : '', COLS[1], 'right'),
+        cell(index === 0 ? total : '', COLS[2], 'right'),
+      ]),
+    );
+    if (qty !== '1') rows.push(...detailRows(L, `${qty} x ${price}`));
+    return rows;
+  }
   return chunks.map((chunk, index) =>
     framed([
       cell(chunk, COLS[0], 'left'),
@@ -539,37 +611,50 @@ function itemRows(
   );
 }
 
+/// The figure cells of a row with nothing in them but the last, which holds
+/// `last` — the shape of every row under an item, whichever paper.
+const figureCells = (L: Layout, last = ''): string[] =>
+  L.cols
+    .slice(1)
+    .map((w, i, all) => cell(i === all.length - 1 ? last : '', w, 'right'));
+
 /// What an offer took off the item above: indented like a detail, but with
 /// the money in the last column — the one a guest runs a finger down.
-function discountRows(label: string, amount: string): string[] {
-  const chunks = wrap(sanitize(label), COLS[0] - PAD - 2);
+function discountRows(L: Layout, label: string, amount: string): string[] {
+  const chunks = wrap(sanitize(label), L.cols[0] - PAD - 2);
   if (chunks.length === 0) chunks.push('');
   return chunks.map((chunk, index, all) =>
     framed([
-      cell(`  ${chunk}`, COLS[0], 'left'),
-      cell('', COLS[1], 'right'),
-      cell('', COLS[2], 'right'),
-      cell(index === all.length - 1 ? amount : '', COLS[3], 'right'),
+      cell(`  ${chunk}`, L.cols[0], 'left'),
+      ...figureCells(L, index === all.length - 1 ? amount : ''),
     ]),
   );
 }
 
 /// A line under an item — an extra, or a combo slot — indented in the name
 /// column with the figure columns left empty.
-function detailRows(text: string): string[] {
-  return wrap(sanitize(text), COLS[0] - PAD - 2).map((chunk) =>
-    framed([
-      cell('  ' + chunk, COLS[0], 'left'),
-      cell('', COLS[1], 'right'),
-      cell('', COLS[2], 'right'),
-      cell('', COLS[3], 'right'),
-    ]),
+function detailRows(L: Layout, text: string): string[] {
+  return wrap(sanitize(text), L.cols[0] - PAD - 2).map((chunk) =>
+    framed([cell('  ' + chunk, L.cols[0], 'left'), ...figureCells(L)]),
   );
 }
 
 /// A summary line below the items: a label, and one wide amount cell.
-function summaryRow(label: string, amount: string): string[] {
-  return wrap(sanitize(label), SUMMARY_COLS[0] - PAD).map((chunk, index, all) =>
+function summaryRow(L: Layout, label: string, amount: string): string[] {
+  const SUMMARY_COLS = L.summaryCols;
+  // An amount too long for its cell would be clipped — a total with its
+  // last digits cut off. On the narrow roll it takes the row below instead.
+  const room = SUMMARY_COLS[1] - PAD;
+  const chunks = wrap(sanitize(label), SUMMARY_COLS[0] - PAD);
+  if (amount.length > room) {
+    return [
+      ...chunks.map((chunk) =>
+        framed([cell(chunk, SUMMARY_COLS[0], 'left'), cell('', SUMMARY_COLS[1], 'right')]),
+      ),
+      framed([cell(amount, SUMMARY_COLS[0] + SUMMARY_COLS[1] + 1, 'right')]),
+    ];
+  }
+  return chunks.map((chunk, index, all) =>
     framed([
       cell(chunk, SUMMARY_COLS[0], 'left'),
       cell(index === all.length - 1 ? amount : '', SUMMARY_COLS[1], 'right'),
@@ -577,48 +662,20 @@ function summaryRow(label: string, amount: string): string[] {
   );
 }
 
-/// A label on the left and an amount hard against the right margin.
-/// A label on the left and an amount hard against the right margin.
-///
-/// When the two cannot share a line the label wraps and the amount takes the
-/// line below on its own — a price pushed off the edge, or silently truncated,
-/// is worse than one on its own line.
-function moneyRow(left: string, right: string): string[] {
-  const label = sanitize(left);
-  if (label.length + 1 + right.length <= ROLL_WIDTH) {
-    return [label + ' '.repeat(ROLL_WIDTH - label.length - right.length) + right];
-  }
-  const lines = wrap(label, ROLL_WIDTH - right.length - 1);
-  const last = lines.pop() ?? '';
-  if (last.length + 1 + right.length <= ROLL_WIDTH) {
-    lines.push(last + ' '.repeat(ROLL_WIDTH - last.length - right.length) + right);
-  } else {
-    lines.push(last, right.padStart(ROLL_WIDTH));
-  }
-  return lines;
-}
-
-const rule = (char = '-') => char.repeat(ROLL_WIDTH);
+const rule = (char = '-', L: Layout = WIDE_LAYOUT) => char.repeat(L.width);
 
 // ---------------------------------------------------------------------------
 // The item table
 // ---------------------------------------------------------------------------
 
-/// Column widths of the ruled table, borders excluded. Four columns and the
-/// five verticals between and around them fill the roll exactly. Each cell
-/// keeps a space of padding on either side, so the text it holds is two
-/// narrower than the column.
-const COLS = [21, 5, 8, 9];
+/// Column widths of the ruled tables are in [Layout]: the columns and the
+/// verticals between and around them fill the roll exactly. Each cell keeps a
+/// space of padding on either side, so the text it holds is two narrower than
+/// the column. The summary rows below the items merge the figure columns into
+/// one wide amount, which is where a total with its currency fits. The
+/// kitchen ticket is two columns: how many, and what — a cook reads down the
+/// quantity and across the name, so the name gets everything left over.
 const PAD = 2;
-/// The summary rows below the items merge the last three columns into one
-/// wide amount, which is where a total with its currency fits.
-const SUMMARY_COLS = [COLS[0], COLS[1] + COLS[2] + COLS[3] + 2];
-
-/// The kitchen ticket is two columns: how many, and what. A cook reads down
-/// the quantity and across the name, so the name gets everything left over.
-const KITCHEN_COLS = [5, ROLL_WIDTH - 5 - 3];
-/// The two merged into one, for the order's note under the items.
-const KITCHEN_WIDE = [KITCHEN_COLS[0] + KITCHEN_COLS[1] + 1];
 
 type Align = 'left' | 'right';
 
@@ -639,30 +696,24 @@ function frameRule(widths: number[], left: string, joint: string, right: string)
   return left + widths.map((w) => '─'.repeat(w)).join(joint) + right;
 }
 
-const tableTop = () => frameRule(COLS, '┌', '┬', '┐');
+const tableTop = (L: Layout) => frameRule(L.cols, '┌', '┬', '┐');
 /// Under the heading, and between one item and the next: an item can run to
 /// several lines, so without a rule two of them read as one.
-const tableDivider = () => frameRule(COLS, '├', '┼', '┤');
-/// Where the item rows end and the summary begins: the first three columns
-/// close and become one.
-const tableMergeRule = () =>
-  '├' + '─'.repeat(COLS[0]) + '┼' + COLS.slice(1).map((w) => '─'.repeat(w)).join('┴') + '┤';
-const tableBottom = () => frameRule(SUMMARY_COLS, '└', '┴', '┘');
+const tableDivider = (L: Layout) => frameRule(L.cols, '├', '┼', '┤');
+/// Where the item rows end and the summary begins: the figure columns close
+/// and become one.
+const tableMergeRule = (L: Layout) =>
+  '├' + '─'.repeat(L.cols[0]) + '┼' + L.cols.slice(1).map((w) => '─'.repeat(w)).join('┴') + '┤';
+const tableBottom = (L: Layout) => frameRule(L.summaryCols, '└', '┴', '┘');
 
-const kitchenTop = () => frameRule(KITCHEN_COLS, '┌', '┬', '┐');
-const kitchenDivider = () => frameRule(KITCHEN_COLS, '├', '┼', '┤');
+const kitchenTop = (L: Layout) => frameRule(L.kitchenCols, '┌', '┬', '┐');
+const kitchenDivider = (L: Layout) => frameRule(L.kitchenCols, '├', '┼', '┤');
 /// Where the items end and the order's note begins: the two columns close
 /// into one.
-const kitchenMergeRule = () =>
-  '├' + '─'.repeat(KITCHEN_COLS[0]) + '┴' + '─'.repeat(KITCHEN_COLS[1]) + '┤';
-const kitchenBottom = () => frameRule(KITCHEN_WIDE, '└', '┴', '┘');
-const summaryRule = () => frameRule(SUMMARY_COLS, '├', '┼', '┤');
-
-const centered = (text: string) => {
-  const clean = sanitize(text);
-  if (clean.length >= ROLL_WIDTH) return clean;
-  return ' '.repeat(Math.floor((ROLL_WIDTH - clean.length) / 2)) + clean;
-};
+const kitchenMergeRule = (L: Layout) =>
+  '├' + '─'.repeat(L.kitchenCols[0]) + '┴' + '─'.repeat(L.kitchenCols[1]) + '┤';
+const kitchenBottom = (L: Layout) => frameRule(L.kitchenWide, '└', '┴', '┘');
+const summaryRule = (L: Layout) => frameRule(L.summaryCols, '├', '┼', '┤');
 
 /// Day and time in one short, unambiguous piece. `toLocaleString` follows the
 /// server's locale, which puts an American date on a Turkmen counter.
@@ -702,6 +753,7 @@ function branchWords(
   sheet: Sheet,
   design: ReceiptDesign | undefined,
   half: 'top' | 'bottom',
+  L: Layout,
 ): void {
   const before = sheet.lines.length;
 
@@ -713,7 +765,7 @@ function branchWords(
     if (text === null) continue;
 
     const style = styleOf(design, element);
-    for (const chunk of wrap(text, widthFor(style))) {
+    for (const chunk of wrap(text, widthFor(style, L))) {
       // Centred in both halves. At the top the header is already centred and
       // this changes nothing; at the foot the table has just set the printer
       // back to the left, and the same words left-aligned under a bill they
@@ -740,6 +792,7 @@ function header(
   /// Who served and who billed, ready to print. Empty on a kitchen ticket:
   /// the rail knows who sent it and has no room to spare.
   staff: string[] = [],
+  L: Layout = WIDE_LAYOUT,
 ): void {
   sheet.add(
     'name',
@@ -759,7 +812,7 @@ function header(
   // the console, and a manager who wants the phone loud enough to read
   // across a counter should not have to make the street address loud with
   // it.
-  branchWords(sheet, design, 'top');
+  branchWords(sheet, design, 'top', L);
 
   sheet.add(
     'order',
@@ -778,7 +831,7 @@ function header(
     sheet.add(null, dress(styleOf(design, 'stamp'), line));
   }
 
-  sheet.add(null, ALIGN_LEFT + rule('='));
+  sheet.add(null, ALIGN_LEFT + rule('=', L));
 }
 
 /// Branch-supplied text, ready for the roll — or null when there is none.
@@ -790,12 +843,6 @@ function clean(value: string | null | undefined): string | null {
   const text = sanitize(value).trim();
   return text.length > 0 ? text : null;
 }
-
-const footer = (closing?: string): string[] => [
-  rule('='),
-  ...(closing ? [ALIGN_CENTER + closing + ALIGN_LEFT] : []),
-  FEED_AND_CUT,
-];
 
 // ---------------------------------------------------------------------------
 // Tickets
@@ -821,7 +868,8 @@ export interface KitchenLine {
 /// step back but pushed all but the shortest names onto a second line, and a
 /// name split across two lines is slower to read than a smaller one that is
 /// not.
-function kitchenLines(item: KitchenLine): string[] {
+function kitchenLines(L: Layout, item: KitchenLine): string[] {
+  const KITCHEN_COLS = L.kitchenCols;
   const nameWidth = KITCHEN_COLS[1] - PAD;
   const rows: string[] = [];
 
@@ -863,18 +911,18 @@ function kitchenLines(item: KitchenLine): string[] {
 /// Those are not tables: each is a single instruction a cook has to catch
 /// from across the pass, so the dish keeps the double height that the order
 /// ticket gave up for the sake of fitting long names on one line.
-function calloutLines(item: KitchenLine): string[] {
+function calloutLines(L: Layout, item: KitchenLine): string[] {
   const lines: string[] = [];
-  for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, ROLL_WIDTH)) {
+  for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
     lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   for (const detail of item.details) {
-    for (const chunk of wrap(`- ${sanitize(detail)}`, ROLL_WIDTH - 3)) {
+    for (const chunk of wrap(`- ${sanitize(detail)}`, L.width - 3)) {
       lines.push('   ' + chunk);
     }
   }
   if (item.note != null && item.note.trim().length > 0) {
-    for (const chunk of wrap(`! ${sanitize(item.note)}`, ROLL_WIDTH - 3)) {
+    for (const chunk of wrap(`! ${sanitize(item.note)}`, L.width - 3)) {
       lines.push(BOLD_ON + '   ' + chunk + BOLD_OFF);
     }
   }
@@ -893,12 +941,17 @@ export function buildTicket(params: {
   /// dish. It reached the bill and never the kitchen, which is the one place
   /// that has to act on it.
   orderNote?: string | null;
+  /// The paper this printer takes, in mm. Absent or 80 is the 48-column
+  /// roll every printer had before; 58 lays the ticket out on 32.
+  paperWidth?: number | null;
 }): string {
   const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
+  const KITCHEN_COLS = L.kitchenCols;
   // The kitchen's own ticket takes the header's shape but none of the
   // branch's bill styling — it is a work order, not a bill.
   const sheet = new Sheet();
-  header(sheet, params.stationName, params.orderNumber, lang, params.tableLabel);
+  header(sheet, params.stationName, params.orderNumber, lang, params.tableLabel, undefined, [], L);
   const lines = sheet.lines;
 
   if (params.orderType) {
@@ -907,10 +960,10 @@ export function buildTicket(params: {
         `** ${orderTypeWord(params.orderType, lang)} **` +
         BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
     );
-    lines.push(rule('='));
+    lines.push(rule('=', L));
   }
 
-  lines.push(LINE_SPACING_TIGHT + kitchenTop());
+  lines.push(LINE_SPACING_TIGHT + kitchenTop(L));
   lines.push(
     BOLD_ON +
       framed([
@@ -919,20 +972,20 @@ export function buildTicket(params: {
       ]) +
       BOLD_OFF,
   );
-  lines.push(kitchenDivider());
+  lines.push(kitchenDivider(L));
 
   params.items.forEach((item, index) => {
-    if (index > 0) lines.push(kitchenDivider());
-    lines.push(...kitchenLines(item));
+    if (index > 0) lines.push(kitchenDivider(L));
+    lines.push(...kitchenLines(L, item));
   });
 
   const note = params.orderNote?.trim();
   if (note != null && note.length > 0) {
-    lines.push(kitchenMergeRule());
-    for (const chunk of wrap(`${word('note', lang)}: ${sanitize(note)}`, KITCHEN_WIDE[0] - PAD)) {
-      lines.push(BOLD_ON + framed([cell(chunk, KITCHEN_WIDE[0], 'left')]) + BOLD_OFF);
+    lines.push(kitchenMergeRule(L));
+    for (const chunk of wrap(`${word('note', lang)}: ${sanitize(note)}`, L.kitchenWide[0] - PAD)) {
+      lines.push(BOLD_ON + framed([cell(chunk, L.kitchenWide[0], 'left')]) + BOLD_OFF);
     }
-    lines.push(kitchenBottom() + LINE_SPACING_DEFAULT);
+    lines.push(kitchenBottom(L) + LINE_SPACING_DEFAULT);
   } else {
     lines.push(frameRule(KITCHEN_COLS, '└', '┴', '┘') + LINE_SPACING_DEFAULT);
   }
@@ -953,23 +1006,27 @@ export function buildCancelTicket(params: {
   reason: string;
   lang: TicketLang;
   note?: string | null;
+  /// The paper this printer takes, in mm. Absent or 80 is the 48-column
+  /// roll every printer had before; 58 lays the ticket out on 32.
+  paperWidth?: number | null;
 }): string {
   const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
   const lines = [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
-    ALIGN_LEFT + rule('='),
-    ...calloutLines({
+    ALIGN_LEFT + rule('=', L),
+    ...calloutLines(L, {
       name: params.itemName,
       quantity: params.quantity,
       note: params.note,
       details: [],
     }),
-    rule(),
-    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`),
-    rule('='),
+    rule('-', L),
+    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
+    rule('=', L),
     ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
     FEED_AND_CUT,
   ];
@@ -989,16 +1046,20 @@ export function buildAmendTicket(params: {
   details: string[];
   lang: TicketLang;
   note?: string | null;
+  /// The paper this printer takes, in mm. Absent or 80 is the 48-column
+  /// roll every printer had before; 58 lays the ticket out on 32.
+  paperWidth?: number | null;
 }): string {
   const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
   const lines = [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
-    ALIGN_LEFT + rule('='),
+    ALIGN_LEFT + rule('=', L),
     word('nowMake', lang),
-    ...calloutLines({
+    ...calloutLines(L, {
       name: params.itemName,
       quantity: params.nowQuantity,
       note: params.note,
@@ -1006,10 +1067,10 @@ export function buildAmendTicket(params: {
     }),
   ];
   if (params.wasQuantity !== params.nowQuantity) {
-    lines.push(rule(), `(${word('was', lang)} ${params.wasQuantity}x)`);
+    lines.push(rule('-', L), `(${word('was', lang)} ${params.wasQuantity}x)`);
   }
   lines.push(
-    rule('='),
+    rule('=', L),
     ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT,
     FEED_AND_CUT,
   );
@@ -1028,21 +1089,64 @@ export function buildMoveTicket(params: {
   fromLabel: string;
   toLabel: string;
   lang: TicketLang;
+  /// The paper this printer takes, in mm. Absent or 80 is the 48-column
+  /// roll every printer had before; 58 lays the ticket out on 32.
+  paperWidth?: number | null;
 }): string {
   const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
   return [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('moved', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang),
     stamp(),
-    ALIGN_LEFT + rule('='),
+    ALIGN_LEFT + rule('=', L),
     word('takeTo', lang),
     SIZE_BIG + BOLD_ON + sanitize(params.toLabel) + BOLD_OFF + SIZE_NORMAL,
-    rule(),
+    rule('-', L),
     `(${word('from', lang)} ${sanitize(params.fromLabel)})`,
-    rule('='),
+    rule('=', L),
     FEED_AND_CUT,
   ].join('\n');
+}
+
+/// What the test button prints: the paper this printer is set to, a ruler
+/// exactly as wide as that paper, and both kinds of table at full width.
+///
+/// It is how a cafe finds out the setting is wrong. A 58 mm printer set to 80
+/// prints the ruler and the frames broken over two lines; an 80 mm printer
+/// set to 58 prints them ending two thirds of the way across.
+export function buildTestPage(params: {
+  printerName: string;
+  lang: TicketLang;
+  paperWidth?: number | null;
+}): string {
+  const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
+  const mm = L.width === NARROW_ROLL_WIDTH ? 58 : 80;
+  const ruler = Array.from({ length: L.width }, (_, i) => `${(i + 1) % 10}`).join('');
+  const lines = [
+    START + ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('testPrint', lang) + BOLD_OFF + SIZE_NORMAL,
+    BOLD_ON + sanitize(params.printerName) + BOLD_OFF,
+    stamp(),
+    `${word('paper', lang)}: ${mm} ${word('mm', lang)} - ${L.width} ${word('columns', lang)}`,
+    ALIGN_LEFT + rule('=', L),
+    ruler,
+    LINE_SPACING_TIGHT + kitchenTop(L),
+    framed([
+      cell(word('qty', lang), L.kitchenCols[0], 'right'),
+      cell(word('item', lang), L.kitchenCols[1], 'left'),
+    ]),
+    frameRule(L.kitchenCols, '└', '┴', '┘'),
+    tableTop(L),
+    framed(L.cols.map((w, i) => cell(i === 0 ? 'ABC' : '0.00', w, i === 0 ? 'left' : 'right'))),
+    frameRule(L.cols, '└', '┴', '┘') + LINE_SPACING_DEFAULT,
+    ...wrap('АБВГДЕЁЖЗ абвгдеёжз äňöşüýžç', L.width),
+    rule('=', L),
+    ...wrap(word('testFits', lang), L.width),
+    FEED_AND_CUT,
+  ];
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,6 +1225,9 @@ export interface ReceiptParams {
   /// How this branch has dressed its bill. Absent means the receipt this
   /// code printed before any of it existed.
   design?: ReceiptDesign;
+  /// The paper this printer takes, in mm. Absent or 80 is the 48-column
+  /// roll every printer had before; 58 lays the ticket out on 32.
+  paperWidth?: number | null;
 }
 
 /// The bill, and beside every line the block it came from.
@@ -1133,6 +1240,8 @@ export function composeReceipt(params: ReceiptParams): {
 } {
   const lang = params.lang;
   const design = params.design;
+  const L = layoutFor(params.paperWidth);
+  const COLS = L.cols;
   const sheet = new Sheet();
 
   // A guest with a question about the bill has a name to ask for, and a
@@ -1153,38 +1262,48 @@ export function composeReceipt(params: ReceiptParams): {
     params.tableLabel,
     design,
     staff,
+    L,
   );
 
   if (params.deliveryAddress || params.customerPhone) {
     sheet.add(null, BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
     // Wrapped to the roll rather than truncated — half an address is worse
     // than no address.
-    if (params.deliveryAddress) sheet.add(null, ...wrap(sanitize(params.deliveryAddress)));
+    if (params.deliveryAddress) sheet.add(null, ...wrap(sanitize(params.deliveryAddress), L.width));
     if (params.customerPhone) {
       sheet.add(null, BOLD_ON + `${word('phone', lang)}: ${sanitize(params.customerPhone)}` + BOLD_OFF);
     }
-    sheet.add(null, rule());
+    sheet.add(null, rule('-', L));
   }
 
-  sheet.add(null, LINE_SPACING_TIGHT + tableTop());
+  sheet.add(null, LINE_SPACING_TIGHT + tableTop(L));
   sheet.add(
     'tableHeader',
     dress(
       styleOf(design, 'tableHeader'),
-      framed([
-        cell(word('item', lang), COLS[0], 'left'),
-        cell(word('qty', lang), COLS[1], 'right'),
-        cell(word('price', lang), COLS[2], 'right'),
-        cell(word('lineTotal', lang), COLS[3], 'right'),
-      ]),
+      framed(
+        L.priced
+          ? [
+              cell(word('item', lang), COLS[0], 'left'),
+              cell(word('qty', lang), COLS[1], 'right'),
+              cell(word('price', lang), COLS[2], 'right'),
+              cell(word('lineTotal', lang), COLS[3], 'right'),
+            ]
+          : [
+              cell(word('itemShort', lang), COLS[0], 'left'),
+              cell(word('qty', lang), COLS[1], 'right'),
+              cell(word('lineTotal', lang), COLS[2], 'right'),
+            ],
+      ),
     ),
   );
-  sheet.add(null, tableDivider());
+  sheet.add(null, tableDivider(L));
 
   const itemStyle = styleOf(design, 'items');
   params.items.forEach((item, index) => {
-    if (index > 0) sheet.add(null, tableDivider());
+    if (index > 0) sheet.add(null, tableDivider(L));
     for (const row of itemRows(
+      L,
       item.name,
       `${item.quantity}`,
       item.unitPrice,
@@ -1193,10 +1312,10 @@ export function composeReceipt(params: ReceiptParams): {
       sheet.add('items', dress(itemStyle, row));
     }
     for (const detail of item.details) {
-      for (const row of detailRows(detail)) sheet.add('items', dress(itemStyle, row));
+      for (const row of detailRows(L, detail)) sheet.add('items', dress(itemStyle, row));
     }
     for (const off of item.discounts ?? []) {
-      for (const row of discountRows(off.label, `-${off.amount}`)) {
+      for (const row of discountRows(L, off.label, `-${off.amount}`)) {
         sheet.add('items', dress(itemStyle, row));
       }
     }
@@ -1234,33 +1353,34 @@ export function composeReceipt(params: ReceiptParams): {
     summary.push([word('booking', lang), params.bookingFee!]);
   }
 
-  sheet.add(null, tableMergeRule());
+  sheet.add(null, tableMergeRule(L));
   const summaryStyle = styleOf(design, 'summary');
   summary.forEach(([label, amount], index) => {
-    if (index > 0) sheet.add(null, summaryRule());
-    for (const row of summaryRow(label, amount)) {
+    if (index > 0) sheet.add(null, summaryRule(L));
+    for (const row of summaryRow(L, label, amount)) {
       sheet.add('summary', dress(summaryStyle, row));
     }
   });
 
-  sheet.add(null, summaryRule());
+  sheet.add(null, summaryRule(L));
   // The total stays inside the frame, so its size is the frame's to decide
   // and only its weight is the branch's. Which is the one a manager wants:
   // a bold total reads as shouting on a small bill.
   const totalStyle = styleOf(design, 'total');
   for (const row of summaryRow(
+    L,
     word('total', lang),
     `${params.total} ${params.currency}`,
   )) {
     sheet.add('total', dress(totalStyle, row));
   }
-  sheet.add(null, tableBottom() + LINE_SPACING_DEFAULT);
+  sheet.add(null, tableBottom(L) + LINE_SPACING_DEFAULT);
 
   // The branch's own words again, for a branch that put them down here —
   // under the figures, above the QR and the sign-off. The order matches the
   // order the console lists them in, so what a manager reads on the screen
   // top to bottom is what comes off the roll top to bottom.
-  branchWords(sheet, design, 'bottom');
+  branchWords(sheet, design, 'bottom', L);
 
   // A branch that has turned the QR off gets no QR even when the caller has
   // a URL to print — the setting is the branch's answer, not the caller's.
@@ -1276,7 +1396,7 @@ export function composeReceipt(params: ReceiptParams): {
   const closing = clean(design?.footer);
   const footerStyle = styleOf(design, 'footer');
   const chunks = closing
-    ? wrap(closing, widthFor(footerStyle))
+    ? wrap(closing, widthFor(footerStyle, L))
     : [word('thanks', lang)];
   chunks.forEach((chunk, index) => {
     // The align command rides on the first line of the sign-off. Pushed as

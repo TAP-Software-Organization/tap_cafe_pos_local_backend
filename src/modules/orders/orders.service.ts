@@ -1459,6 +1459,7 @@ export class OrdersService {
       branchName: branch.name,
       orderNumber: order.orderNumber,
       lang,
+      paperWidth: branch.receiptPaperWidth,
       tableLabel: table?.name,
       // The courier needs a number to call from the door; a dine-in guest does
       // not need their own phone printed back at them.
@@ -1543,7 +1544,7 @@ export class OrdersService {
       // cafe has given us one. Binary, so the text is encoded separately and
       // the two are handed to the socket as bytes.
       const logo = branch.receiptShowLogo
-        ? await this.receiptLogo.command()
+        ? await this.receiptLogo.command(branch.receiptPaperWidth)
         : null;
       const paper = logo
         ? Buffer.concat([logo, encodeTicket(receipt)])
