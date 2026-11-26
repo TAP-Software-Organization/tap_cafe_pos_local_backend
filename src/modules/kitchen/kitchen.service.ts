@@ -29,6 +29,7 @@ import {
   buildAmendTicket,
   buildMoveTicket,
   buildCancelTicket,
+  buildTestPage,
   buildTicket,
   probeStatus,
   sendTicket,
@@ -262,13 +263,35 @@ export class KitchenService {
 
   /// Live condition of a station's printer, for the console's test button.
   /// A station with no address has nothing to ask, which is its own answer.
-  async testStation(ctx: RequestContext, id: string): Promise<PrinterStatus & { fault: string | null }> {
+  /// Asks the station's printer how it is and, when `print` is set and
+  /// nothing stands in the way, prints a test page laid out for the paper the
+  /// station is set to — the way a cafe sees that the setting is right.
+  ///
+  /// Without `print` this is the status probe it always was: a till from
+  /// before the test page sends no body and gets no paper.
+  async testStation(
+    ctx: RequestContext,
+    id: string,
+    print = false,
+  ): Promise<PrinterStatus & { fault: string | null; printed?: boolean; printError?: string }> {
     const station = await this.findOwnedStation(id, ctx.branchId);
     if (!station.printerIp) {
       throw new BadRequestException('This station has no printer address');
     }
     const status = await probeStatus(station.printerIp, station.printerPort);
-    return { ...status, fault: blockingFault(status) };
+    const fault = blockingFault(status);
+    if (!print) return { ...status, fault };
+    if (fault) return { ...status, fault, printed: false };
+    const result = await sendTicket(
+      station.printerIp,
+      station.printerPort,
+      buildTestPage({
+        printerName: station.name,
+        lang: this.langOf(station),
+        paperWidth: station.paperWidth,
+      }),
+    );
+    return { ...status, fault, printed: result.success, printError: result.error };
   }
 
   /// A station's language, falling back to English if the column ever holds
@@ -315,6 +338,7 @@ export class KitchenService {
           fromLabel,
           toLabel,
           lang: this.langOf(station),
+          paperWidth: station.paperWidth,
         }),
       );
       if (!result.success) {
@@ -869,6 +893,7 @@ export class KitchenService {
       station.printerIp,
       station.printerPort,
       buildCancelTicket({
+        paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
@@ -933,6 +958,7 @@ export class KitchenService {
       station.printerIp,
       station.printerPort,
       buildAmendTicket({
+        paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
@@ -1062,6 +1088,7 @@ async printTicketsFor(
 
       const lang = this.langOf(station);
       const ticket = buildTicket({
+        paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,
@@ -1293,6 +1320,7 @@ async printTicketsFor(
       const items = order.items.filter((i) => stationOf(i) === station.id);
       const lang = this.langOf(station);
       const ticket = buildTicket({
+        paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
         lang,

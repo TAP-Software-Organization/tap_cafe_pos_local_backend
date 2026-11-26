@@ -61,6 +61,35 @@ describe('printer status', () => {
     fixture.prisma.order.findUniqueOrThrow({ where: { id }, include: { items: true } });
 
   describe('the test button', () => {
+    it('prints nothing when the till only asks how the printer is', async () => {
+      await wireStation();
+
+      const res = await testStation().expect(201);
+
+      expect(res.body.printed).toBeUndefined();
+      expect(printer.received).toHaveLength(0);
+    });
+
+    it('prints a test page ruled for the paper the station is set to', async () => {
+      await wireStation();
+      await fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { paperWidth: 58 },
+      });
+
+      const res = await testStation().send({ print: true }).expect(201);
+
+      expect(res.body).toMatchObject({ reachable: true, fault: null, printed: true });
+      // The write is acknowledged on the box's side of the socket; the fake
+      // printer reads it a moment later.
+      for (let i = 0; i < 50 && printer.received.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const lines = printer.printedText.split('\n');
+      expect(lines).toContain('12345678901234567890123456789012');
+      expect(lines.some((l) => /^\d{33,}/.test(l))).toBe(false);
+    });
+
     it('reports a printer that is ready to print', async () => {
       await wireStation();
 

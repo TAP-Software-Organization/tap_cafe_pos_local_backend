@@ -8,6 +8,7 @@ import type { RequestContext } from '../../common/types/request-context';
 import { SetBranchHoursDto } from './dto/branch-hours.dto';
 import { UpdateBranchSettingsDto } from './dto/update-settings.dto';
 import { SettingsService } from './settings.service';
+import { PrinterTestDto } from '../kitchen/dto/printer-test.dto';
 
 @ApiTags('settings')
 @ApiBearerAuth()
@@ -61,8 +62,8 @@ export class SettingsController {
   @Post('receipt-printer/test')
   @RequirePermission('settings.manage')
   @ApiOperation({ summary: 'Ask the receipt printer how it is — paper, cover, errors' })
-  testReceiptPrinter(@CurrentContext() ctx: RequestContext) {
-    return this.settingsService.testReceiptPrinter(ctx);
+  testReceiptPrinter(@CurrentContext() ctx: RequestContext, @Body() dto: PrinterTestDto) {
+    return this.settingsService.testReceiptPrinter(ctx, dto?.print === true);
   }
 
   @Patch()

@@ -176,6 +176,15 @@ export class UpdateBranchSettingsDto {
   @IsIn(['en', 'ru', 'tm'])
   receiptPrinterLanguage?: string;
 
+  @ApiPropertyOptional({
+    enum: [80, 58],
+    default: 80,
+    description: 'Paper the receipt printer takes, in mm. 58 lays the bill out on 32 columns',
+  })
+  @IsOptional()
+  @IsIn([80, 58])
+  receiptPaperWidth?: number;
+
   // --- How the bill is dressed ------------------------------------------
   //
   // Free text goes on a thermal roll 48 characters wide. The lengths below

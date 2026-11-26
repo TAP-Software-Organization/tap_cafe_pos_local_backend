@@ -50,4 +50,13 @@ export class UpdateStationDto {
   @IsOptional()
   @IsIn(['PRINTER', 'SCREEN', 'BOTH'])
   ticketMode?: 'PRINTER' | 'SCREEN' | 'BOTH';
+
+  @ApiPropertyOptional({
+    enum: [80, 58],
+    default: 80,
+    description: 'Paper the printer takes, in mm. 58 lays tickets out on 32 columns, 80 on 48',
+  })
+  @IsOptional()
+  @IsIn([80, 58])
+  paperWidth?: number;
 }

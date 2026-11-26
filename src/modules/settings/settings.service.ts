@@ -4,7 +4,9 @@ import * as bcrypt from 'bcrypt';
 import {
   PreviewLine,
   PrinterStatus,
-  ROLL_WIDTH,
+  rollColumns,
+  buildTestPage,
+  sendTicket,
   blockingFault,
   composeReceipt,
   isTicketLang,
@@ -63,6 +65,7 @@ export class SettingsService {
         receiptPrinterIp: true,
         receiptPrinterLanguage: true,
         receiptPrinterPort: true,
+        receiptPaperWidth: true,
         receiptSlogan: true,
         receiptAddress: true,
         receiptPhone: true,
@@ -121,18 +124,39 @@ export class SettingsService {
 
   /// Live condition of the receipt printer, for the console's test button.
   /// A branch with no receipt printer has nothing to ask.
+  /// With `print`, and nothing in the way, it also prints a test page laid
+  /// out for the paper the printer is set to.
   async testReceiptPrinter(
     ctx: RequestContext,
-  ): Promise<PrinterStatus & { fault: string | null }> {
+    print = false,
+  ): Promise<PrinterStatus & { fault: string | null; printed?: boolean; printError?: string }> {
     const branch = await this.prisma.branch.findUniqueOrThrow({
       where: { id: ctx.branchId },
-      select: { receiptPrinterIp: true, receiptPrinterPort: true },
+      select: {
+        name: true,
+        receiptPrinterIp: true,
+        receiptPrinterPort: true,
+        receiptPrinterLanguage: true,
+        receiptPaperWidth: true,
+      },
     });
     if (!branch.receiptPrinterIp) {
       throw new BadRequestException('No receipt printer is configured');
     }
     const status = await probeStatus(branch.receiptPrinterIp, branch.receiptPrinterPort);
-    return { ...status, fault: blockingFault(status) };
+    const fault = blockingFault(status);
+    if (!print) return { ...status, fault };
+    if (fault) return { ...status, fault, printed: false };
+    const result = await sendTicket(
+      branch.receiptPrinterIp,
+      branch.receiptPrinterPort,
+      buildTestPage({
+        printerName: branch.name,
+        lang: isTicketLang(branch.receiptPrinterLanguage) ? branch.receiptPrinterLanguage : 'en',
+        paperWidth: branch.receiptPaperWidth,
+      }),
+    );
+    return { ...status, fault, printed: result.success, printError: result.error };
   }
 
   /// A bill with invented figures, dressed the way the console is proposing.
@@ -149,6 +173,7 @@ export class SettingsService {
       sent === undefined ? stored : sent;
 
     const language = pick(dto.receiptPrinterLanguage, saved.receiptPrinterLanguage);
+    const paperWidth = pick(dto.receiptPaperWidth, saved.receiptPaperWidth);
 
     // The sample charges what this branch charges, so the manager is not
     // shown a service line the cafe does not have — or shown "0%" beside a
@@ -161,6 +186,7 @@ export class SettingsService {
       branchName: saved.name,
       orderNumber: 108,
       lang: isTicketLang(language) ? language : 'en',
+      paperWidth,
       tableLabel: 'Stol 4',
       // The sample carries names because every real bill will. A manager
       // styling the stamp block is styling these lines too, and should be able
@@ -203,7 +229,7 @@ export class SettingsService {
     // The preview reads the very string that would go down the socket, and
     // carries the block tags alongside it so the console knows what a line
     // is when a manager taps it.
-    return { width: ROLL_WIDTH, lines: renderPreview(bill.ticket, bill.elements) };
+    return { width: rollColumns(paperWidth), lines: renderPreview(bill.ticket, bill.elements) };
   }
 
   /// The week as it stands, with whether the doors are open right now.
@@ -289,6 +315,9 @@ export class SettingsService {
           : {}),
         ...(dto.receiptPrinterLanguage !== undefined
           ? { receiptPrinterLanguage: dto.receiptPrinterLanguage }
+          : {}),
+        ...(dto.receiptPaperWidth !== undefined
+          ? { receiptPaperWidth: dto.receiptPaperWidth }
           : {}),
         // An empty box means "print nothing here", so it is stored as null
         // rather than as an empty string the builder would have to guess at.

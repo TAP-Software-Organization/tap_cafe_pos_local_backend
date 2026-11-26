@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { httpFail } from '../../common/utils/http-fail';
-import { RasterLogo, rasterize } from './receipt-logo';
+import { RasterLogo, rasterize, rollDots } from './receipt-logo';
 
 /// Where the logo lives on the box.
 ///
@@ -24,20 +24,23 @@ const MAX_BYTES = 2 * 1024 * 1024;
 export class ReceiptLogoService {
   private readonly logger = new Logger(ReceiptLogoService.name);
 
-  /// The built command, kept between prints. Rasterising is cheap but not
-  /// free, and a receipt prints on every table that settles up.
-  private cached: RasterLogo | null = null;
+  /// The built command, kept between prints, one per paper width. Rasterising
+  /// is cheap but not free, and a receipt prints on every table that settles
+  /// up. A raster is as wide as its roll — a 576-dot picture sent to a 384-dot
+  /// head breaks into rows of noise — so each width has its own.
+  private source: Buffer | null = null;
+  private cached = new Map<number, RasterLogo | null>();
   private loaded = false;
 
   /// The bytes to print, or null when the cafe has not given us a logo.
-  async command(): Promise<Buffer | null> {
-    const logo = await this.current();
+  async command(paperWidth?: number | null): Promise<Buffer | null> {
+    const logo = await this.current(paperWidth);
     return logo?.command ?? null;
   }
 
   /// What the logo looks like as the printer will print it, for the console.
-  async preview(): Promise<RasterLogo | null> {
-    return this.current();
+  async preview(paperWidth?: number | null): Promise<RasterLogo | null> {
+    return this.current(paperWidth);
   }
 
   /// Store a new logo, having checked it actually prints.
@@ -57,7 +60,8 @@ export class ReceiptLogoService {
 
     await mkdir(dirname(LOGO_PATH), { recursive: true });
     await writeFile(LOGO_PATH, png);
-    this.cached = logo;
+    this.source = png;
+    this.cached = new Map([[rollDots(), logo]]);
     this.loaded = true;
     this.logger.log(`receipt logo saved: ${logo.width}x${logo.height} dots`);
     return logo;
@@ -66,21 +70,29 @@ export class ReceiptLogoService {
   /// Back to a bill with no logo on it.
   async clear(): Promise<void> {
     await rm(LOGO_PATH, { force: true });
-    this.cached = null;
+    this.source = null;
+    this.cached = new Map();
     this.loaded = true;
   }
 
-  private async current(): Promise<RasterLogo | null> {
-    if (this.loaded) return this.cached;
-    try {
-      const png = await readFile(LOGO_PATH);
-      this.cached = rasterize(png);
-    } catch {
-      // No logo, or one that no longer decodes. Neither is a reason to hold
-      // up a bill: the receipt simply prints without it.
-      this.cached = null;
+  private async current(paperWidth?: number | null): Promise<RasterLogo | null> {
+    if (!this.loaded) {
+      this.source = await readFile(LOGO_PATH).catch(() => null);
+      this.loaded = true;
     }
-    this.loaded = true;
-    return this.cached;
+    if (!this.source) return null;
+    const dots = rollDots(paperWidth);
+    if (!this.cached.has(dots)) {
+      let logo: RasterLogo | null;
+      try {
+        logo = rasterize(this.source, dots);
+      } catch {
+        // A logo that no longer decodes is no reason to hold up a bill: the
+        // receipt simply prints without it.
+        logo = null;
+      }
+      this.cached.set(dots, logo);
+    }
+    return this.cached.get(dots) ?? null;
   }
 }
