@@ -282,16 +282,21 @@ export class KitchenService {
     const fault = blockingFault(status);
     if (!print) return { ...status, fault };
     if (fault) return { ...status, fault, printed: false };
-    const result = await sendTicket(
-      station.printerIp,
-      station.printerPort,
-      buildTestPage({
+    const result = await this.printTo(station, buildTestPage({
         printerName: station.name,
         lang: this.langOf(station),
         paperWidth: station.paperWidth,
       }),
     );
     return { ...status, fault, printed: result.success, printError: result.error };
+  }
+
+  /// Sends paper to a station's printer, encoded for the make it is.
+  private printTo(
+    station: { printerIp: string | null; printerPort: number; printerModel: string },
+    ticket: string,
+  ) {
+    return sendTicket(station.printerIp!, station.printerPort, ticket, undefined, station.printerModel);
   }
 
   /// A station's language, falling back to English if the column ever holds
@@ -329,10 +334,7 @@ export class KitchenService {
 
     for (const station of stations) {
       if (station.ticketMode === 'SCREEN' || !station.printerIp) continue;
-      const result = await sendTicket(
-        station.printerIp,
-        station.printerPort,
-        buildMoveTicket({
+      const result = await this.printTo(station, buildMoveTicket({
           stationName: station.name,
           orderNumber: order.orderNumber,
           fromLabel,
@@ -889,10 +891,7 @@ export class KitchenService {
         : table.name
       : undefined;
 
-    const result = await sendTicket(
-      station.printerIp,
-      station.printerPort,
-      buildCancelTicket({
+    const result = await this.printTo(station, buildCancelTicket({
         paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
@@ -954,10 +953,7 @@ export class KitchenService {
         : table.name
       : undefined;
 
-    const result = await sendTicket(
-      station.printerIp,
-      station.printerPort,
-      buildAmendTicket({
+    const result = await this.printTo(station, buildAmendTicket({
         paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
@@ -1113,7 +1109,7 @@ async printTicketsFor(
         this.logger.warn(`Station "${station.name}" is running low on paper`);
       }
 
-      const result = await sendTicket(station.printerIp, station.printerPort, ticket);
+      const result = await this.printTo(station, ticket);
       if (result.success) {
         this.logger.log(
           `Printed ${stationJobs.length} item(s) of order #${order.orderNumber} to "${station.name}"`,
@@ -1341,7 +1337,7 @@ async printTicketsFor(
         this.logger.warn(`Station "${station.name}" has no printerIp configured — skipping print`);
         continue;
       }
-      const result = await sendTicket(station.printerIp, station.printerPort, ticket);
+      const result = await this.printTo(station, ticket);
       if (result.success) {
         this.logger.log(`Printed order #${order.orderNumber} to "${station.name}"`);
       } else {

@@ -66,6 +66,7 @@ export class SettingsService {
         receiptPrinterLanguage: true,
         receiptPrinterPort: true,
         receiptPaperWidth: true,
+        receiptPrinterModel: true,
         receiptSlogan: true,
         receiptAddress: true,
         receiptPhone: true,
@@ -138,6 +139,7 @@ export class SettingsService {
         receiptPrinterPort: true,
         receiptPrinterLanguage: true,
         receiptPaperWidth: true,
+        receiptPrinterModel: true,
       },
     });
     if (!branch.receiptPrinterIp) {
@@ -155,6 +157,8 @@ export class SettingsService {
         lang: isTicketLang(branch.receiptPrinterLanguage) ? branch.receiptPrinterLanguage : 'en',
         paperWidth: branch.receiptPaperWidth,
       }),
+      undefined,
+      branch.receiptPrinterModel,
     );
     return { ...status, fault, printed: result.success, printError: result.error };
   }
@@ -318,6 +322,9 @@ export class SettingsService {
           : {}),
         ...(dto.receiptPaperWidth !== undefined
           ? { receiptPaperWidth: dto.receiptPaperWidth }
+          : {}),
+        ...(dto.receiptPrinterModel !== undefined
+          ? { receiptPrinterModel: dto.receiptPrinterModel }
           : {}),
         // An empty box means "print nothing here", so it is stored as null
         // rather than as an empty string the builder would have to guess at.

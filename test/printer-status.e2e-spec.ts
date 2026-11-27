@@ -90,6 +90,27 @@ describe('printer status', () => {
       expect(lines.some((l) => /^\d{33,}/.test(l))).toBe(false);
     });
 
+    it('prints the test page in Zywell code pages for a Zywell station', async () => {
+      await wireStation();
+      await fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { printerModel: 'zywell' },
+      });
+
+      const res = await testStation().send({ print: true }).expect(201);
+
+      expect(res.body).toMatchObject({ printed: true });
+      for (let i = 0; i < 50 && printer.received.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const bytes = Buffer.concat(printer.received);
+      // ESC t 17 / 18 are Xprinter's pages; a Zywell only ever gets page 2.
+      for (let i = 0; i < bytes.length - 2; i++) {
+        if (bytes[i] === 0x1b && bytes[i + 1] === 0x74) expect(bytes[i + 2]).toBe(2);
+      }
+      expect(bytes.includes(Buffer.from([0x1b, 0x74, 2]))).toBe(true);
+    });
+
     it('reports a printer that is ready to print', async () => {
       await wireStation();
 

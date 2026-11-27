@@ -59,4 +59,13 @@ export class UpdateStationDto {
   @IsOptional()
   @IsIn([80, 58])
   paperWidth?: number;
+
+  @ApiPropertyOptional({
+    enum: ['xprinter', 'zywell'],
+    default: 'xprinter',
+    description: 'Make of the printer. Zywell numbers its code pages differently from Xprinter',
+  })
+  @IsOptional()
+  @IsIn(['xprinter', 'zywell'])
+  printerModel?: string;
 }

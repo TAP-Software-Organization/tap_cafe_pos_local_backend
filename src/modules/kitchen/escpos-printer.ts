@@ -494,7 +494,8 @@ const PAGES: { id: number; byteFor: (char: string, code: number) => number | nul
 /// rather than one per letter. Anything neither page carries becomes '?'
 /// rather than a multi-byte sequence the printer would read as two pieces of
 /// nonsense.
-export function encodeTicket(ticket: string): Buffer {
+export function encodeTicket(ticket: string, model?: PrinterModel | string | null): Buffer {
+  if (printerModelOf(model) === 'zywell') return encodeForZywell(ticket);
   const chars = Array.from(ticket);
   const bytes: number[] = [];
 
@@ -546,6 +547,200 @@ export function encodeTicket(ticket: string): Buffer {
     }
 
     bytes.push(0x3f);
+  }
+
+  return Buffer.from(bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Printer models
+// ---------------------------------------------------------------------------
+
+/// Who made the printer, as far as the code pages go. Xprinter (and most
+/// printers like it) switch with `ESC t`: 17 is PC866, 18 PC852. Zywell
+/// numbers its pages differently and has no number that brings Cyrillic back:
+/// checked on a Zywell at Lounge Bar, 27 Nov 2026, by printing the same bytes
+/// on every page.
+export type PrinterModel = 'xprinter' | 'zywell';
+export const PRINTER_MODELS: readonly PrinterModel[] = ['xprinter', 'zywell'];
+
+/// Anything that is not a Zywell prints as an Xprinter: an unknown value
+/// written by some newer code should get the ticket every printer used to get.
+export const printerModelOf = (value?: string | null): PrinterModel =>
+  value === 'zywell' ? 'zywell' : 'xprinter';
+
+/// Zywell's Latin page: the PC852 bytes of CP852_BYTE print right on it,
+/// the single box-drawing lines included.
+const ZYWELL_LATIN_PAGE = 2;
+
+/// The Turkmen letters with their marks taken off — what a Turkmen word
+/// becomes on a line that also has Russian in it, where the Zywell has to
+/// stay on its Cyrillic page.
+const TURKMEN_PLAIN: Record<string, string> = {
+  'ä': 'a', 'Ä': 'A', 'ň': 'n', 'Ň': 'N', 'ö': 'o', 'Ö': 'O',
+  'ş': 's', 'Ş': 'S', 'ü': 'u', 'Ü': 'U', 'ý': 'y', 'Ý': 'Y',
+  'ž': 'z', 'Ž': 'Z', 'ç': 'c', 'Ç': 'C',
+};
+
+/// One piece of a built ticket: a printer command (copied as it is, and
+/// read for the state it sets), a character of text, or the end of a line.
+type ZyToken =
+  | { kind: 'cmd'; bytes: number[] }
+  | { kind: 'char'; char: string; code: number }
+  | { kind: 'nl' };
+
+/// Splits a ticket into commands, characters and line ends.
+///
+/// Commands are recognised by their own length, so a byte inside one — the
+/// length of a QR's URL can be 0x0a — is never taken for a line end.
+function zyTokens(ticket: string): ZyToken[] {
+  const chars = Array.from(ticket);
+  const out: ZyToken[] = [];
+  const raw = (from: number, n: number) =>
+    chars.slice(from, from + n).map((c) => c.charCodeAt(0) & 0xff);
+  let i = 0;
+  while (i < chars.length) {
+    const c = chars[i];
+    const next = chars[i + 1];
+    if (c === ESC && next !== undefined) {
+      // ESC @ / ESC 2 / ESC m take nothing; the rest the builder sends take one byte.
+      const n = next === '@' || next === '2' || next === 'm' ? 2 : 3;
+      out.push({ kind: 'cmd', bytes: raw(i, n) });
+      i += n;
+      continue;
+    }
+    if (c === FS && next !== undefined) {
+      out.push({ kind: 'cmd', bytes: raw(i, 2) });
+      i += 2;
+      continue;
+    }
+    if (c === GS && next === '!') {
+      out.push({ kind: 'cmd', bytes: raw(i, 3) });
+      i += 3;
+      continue;
+    }
+    if (c === GS && next === '(' && i + 4 < chars.length) {
+      // GS ( k pL pH and pL + pH·256 bytes of data.
+      const len = (chars[i + 3].charCodeAt(0) & 0xff) + (chars[i + 4].charCodeAt(0) & 0xff) * 256;
+      out.push({ kind: 'cmd', bytes: raw(i, 5 + len) });
+      i += 5 + len;
+      continue;
+    }
+    if (c === '\n') {
+      out.push({ kind: 'nl' });
+      i += 1;
+      continue;
+    }
+    out.push({ kind: 'char', char: c, code: c.codePointAt(0)! });
+    i += 1;
+  }
+  return out;
+}
+
+const isCyrillic = (code: number) => (code >= 0x410 && code <= 0x44f) || code === 0x401 || code === 0x451;
+
+/// A ticket for a Zywell.
+///
+/// After `ESC @` a Zywell stands on PC866: Russian and the table's rules
+/// print right. The Turkmen letters are on its page 2, and no `ESC t` takes
+/// it back to Cyrillic — only another `ESC @`, which also forgets alignment,
+/// bold, size and line spacing and drops whatever is on the line so far. So
+/// the page is chosen per line, at the start of the line:
+///
+/// - a line with Russian in it prints on PC866, its Turkmen letters (if any)
+///   without their marks;
+/// - a line with Turkmen letters and no Russian prints on page 2;
+/// - a line with neither stays where the printer is — the rules have the
+///   same bytes on both pages.
+///
+/// Coming back to PC866 is `ESC @`, then everything the ticket had set so
+/// far set again. The builder's own `ESC t` are dropped: on a Zywell its
+/// numbers mean other pages.
+function encodeForZywell(ticket: string): Buffer {
+  const tokens = zyTokens(ticket);
+  const bytes: number[] = [];
+
+  // What the ticket has set, as of the end of the last line written.
+  let align = 0;
+  let bold = 0;
+  let size = 0;
+  let spacing: number | null = null; // null = the printer's default
+  let latin = false; // on page 2 (true) or on PC866 after a reset (false)
+
+  const track = (cmd: number[]) => {
+    const [a, b, n] = cmd;
+    if (a === 0x1b && b === 0x40) {
+      align = 0; bold = 0; size = 0; spacing = null; latin = false;
+    } else if (a === 0x1b && b === 0x61) align = n;
+    else if (a === 0x1b && b === 0x45) bold = n;
+    else if (a === 0x1b && b === 0x33) spacing = n;
+    else if (a === 0x1b && b === 0x32) spacing = null;
+    else if (a === 0x1d && b === 0x21) size = n;
+  };
+
+  const backToCyrillic = () => {
+    bytes.push(0x1b, 0x40, 0x1c, 0x2e);
+    if (align) bytes.push(0x1b, 0x61, align);
+    if (bold) bytes.push(0x1b, 0x45, bold);
+    if (size) bytes.push(0x1d, 0x21, size);
+    if (spacing !== null) bytes.push(0x1b, 0x33, spacing);
+    latin = false;
+  };
+
+  let start = 0;
+  while (start < tokens.length) {
+    let end = start;
+    while (end < tokens.length && tokens[end].kind !== 'nl') end++;
+    const line = tokens.slice(start, end);
+
+    const chars = line.filter((t): t is Extract<ZyToken, { kind: 'char' }> => t.kind === 'char');
+    const russian = chars.some((t) => isCyrillic(t.code));
+    const turkmen = chars.some((t) => TURKMEN_PLAIN[t.char] !== undefined);
+    // A reset at the head of the line puts the printer on PC866 anyway, so
+    // the line needs no switching of its own before it.
+    const resetFirst = line[0]?.kind === 'cmd' && line[0].bytes[0] === 0x1b && line[0].bytes[1] === 0x40;
+    const wantLatin = !russian && turkmen;
+
+    if (!resetFirst) {
+      if (russian && latin) backToCyrillic();
+      else if (wantLatin && !latin) {
+        bytes.push(0x1b, 0x74, ZYWELL_LATIN_PAGE);
+        latin = true;
+      }
+    }
+
+    let switchedAfterReset = false;
+    for (const t of line) {
+      if (t.kind === 'cmd') {
+        // The builder's code-page choice is for an Xprinter.
+        if (t.bytes[0] === 0x1b && t.bytes[1] === 0x74) continue;
+        bytes.push(...t.bytes);
+        track(t.bytes);
+        continue;
+      }
+      if (t.kind !== 'char') continue;
+      if (wantLatin && !latin && !switchedAfterReset) {
+        // The reset at the head of the line left the printer on PC866.
+        bytes.push(0x1b, 0x74, ZYWELL_LATIN_PAGE);
+        latin = true;
+        switchedAfterReset = true;
+      }
+      if (t.code < 0x80) {
+        bytes.push(t.code);
+        continue;
+      }
+      const shown = latin ? t.char : TURKMEN_PLAIN[t.char] ?? t.char;
+      const code = shown.codePointAt(0)!;
+      if (code < 0x80) {
+        bytes.push(code);
+        continue;
+      }
+      const byte = latin ? CP852_BYTE[shown] : cp866Byte(code);
+      bytes.push(byte ?? 0x3f);
+    }
+
+    if (end < tokens.length) bytes.push(0x0a);
+    start = end + 1;
   }
 
   return Buffer.from(bytes);
@@ -1141,7 +1336,11 @@ export function buildTestPage(params: {
     tableTop(L),
     framed(L.cols.map((w, i) => cell(i === 0 ? 'ABC' : '0.00', w, i === 0 ? 'left' : 'right'))),
     frameRule(L.cols, '└', '┴', '┘') + LINE_SPACING_DEFAULT,
-    ...wrap('АБВГДЕЁЖЗ абвгдеёжз äňöşüýžç', L.width),
+    // Russian and Turkmen on lines of their own: a Zywell prints a line with
+    // both on its Cyrillic page, Turkmen marks dropped, and the test page is
+    // where a cafe checks that the Turkmen letters come out.
+    ...wrap('АБВГДЕЁЖЗ абвгдеёжз', L.width),
+    ...wrap('äňöşüýžç ÄŇÖŞÜÝŽÇ', L.width),
     rule('=', L),
     ...wrap(word('testFits', lang), L.width),
     FEED_AND_CUT,
@@ -1651,6 +1850,7 @@ export function sendTicket(
   port: number,
   ticket: string | Buffer,
   timeoutMs = 3000,
+  model?: PrinterModel | string | null,
 ): Promise<{ success: boolean; error?: string }> {
   return new Promise((resolve) => {
     const socket = new Socket();
@@ -1669,7 +1869,7 @@ export function sendTicket(
       finish({ success: false, error: err.message });
     });
     socket.connect(port, ip, () => {
-      const payload = Buffer.isBuffer(ticket) ? ticket : encodeTicket(ticket);
+      const payload = Buffer.isBuffer(ticket) ? ticket : encodeTicket(ticket, model);
       socket.write(payload, (err) => {
         if (err) finish({ success: false, error: err.message });
         else finish({ success: true });
