@@ -934,6 +934,10 @@ model Order {
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
   deliveryFee      Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  /// Цена поездки, которую кассир поставил руками для этого заказа. Пусто —
+  /// цену назначает филиал, и пересчёт читает её заново (порог бесплатной
+  /// доставки). `deliveryFee` держит ту цену, которую платят, в обоих случаях.
+  deliveryFeeOverride Decimal?   @map("delivery_fee_override") @db.Decimal(10, 2)
   /// What this order was charged for holding the table, snapshotted the way
   /// the delivery fee is: the branch's price can change tomorrow and a bill
   /// printed today must not change with it.

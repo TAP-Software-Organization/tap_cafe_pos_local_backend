@@ -8,6 +8,7 @@ import {
   IsNumber,
   IsOptional,
   IsUUID,
+  Max,
   Min,
   ValidateNested,
 } from 'class-validator';
@@ -40,6 +41,15 @@ export class QuoteOrderDto {
   @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])
   orderType?: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
 
+  /// Цена поездки, поставленная руками. Та же, что уйдёт с заказом: счёт на
+  /// экране кассы должен называть ту цифру, которую заплатят, иначе квота
+  /// хуже, чем её отсутствие.
+  @ApiProperty({ required: false, description: 'Set by hand for this order; the branch price otherwise' })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(10000)
+  deliveryFee?: number;
 
   /// Which table this would be opened on. Only needed to price a booking:
   /// a table held for a guest carries the branch's table fee, and a basket

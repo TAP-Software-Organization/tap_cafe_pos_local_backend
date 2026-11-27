@@ -180,15 +180,17 @@ describe('delivery orders', () => {
     await create({ orderType: 'TELEPORT' }).expect(400);
   });
 
-  it('rejects a delivery fee the order tries to name for itself', async () => {
-    // The price belongs to the branch. A request carrying its own figure is
-    // refused rather than quietly ignored — a cashier whose number vanishes
-    // without a word would keep typing it.
-    await create({
+  it('takes the price the cashier set for this one trip', async () => {
+    // Цену назначает филиал — пока кассир не сказал другого про эту
+    // поездку. Сказанное живёт в своей колонке и переживает пересчёт;
+    // подробности в delivery-price-by-hand.e2e-spec.ts.
+    const res = await create({
       orderType: 'DELIVERY',
       deliveryAddress: 'A street',
       deliveryFee: 5,
-    }).expect(400);
+    }).expect(201);
+
+    expect(Number(res.body.deliveryFee)).toBe(5);
   });
 
   it('rejects a negative price in the branch’s own settings', async () => {

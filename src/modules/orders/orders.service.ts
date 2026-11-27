@@ -569,6 +569,9 @@ export class OrdersService {
         where: { id: ctx.branchId },
         select: { deliveryFee: true },
       });
+    // Что кассир сказал про эту поездку, если сказал. Ноль — тоже ответ
+    // («везу бесплатно»), поэтому проверяем наличие поля, а не истинность.
+    const manualDeliveryFee = dto.deliveryFee != null ? money(dto.deliveryFee) : null;
 
     let hold: BookingHold | null = null;
     if (dto.orderType === 'DINE_IN') {
@@ -646,12 +649,15 @@ export class OrdersService {
         // Only carried on a delivery; a dine-in order with an address
         // would just be confusing on the ticket.
         deliveryAddress: dto.orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
-        // The branch's own price, not a figure typed into this request.
-        // It used to be whatever the console sent, so the same trip cost
-        // whatever the person taking the call happened to remember. The
-        // repricing below settles the free-delivery line once the basket
-        // has a subtotal.
-        deliveryFee: dto.orderType === 'DELIVERY' ? branchDeliveryFee : 0,
+        // Цена филиала — пока кассир не сказал другого. Своей цифры у
+        // запроса когда-то не отнимали, и одна и та же поездка стоила
+        // столько, сколько вспомнил принявший звонок; теперь поставленная
+        // руками цена видна как таковая и живёт в своей колонке. Пересчёт
+        // ниже доводит дело до конца: он читает ту же пару и решает порог
+        // бесплатной доставки, когда цену никто не ставил.
+        deliveryFee:
+          dto.orderType === 'DELIVERY' ? (manualDeliveryFee ?? branchDeliveryFee) : 0,
+        deliveryFeeOverride: dto.orderType === 'DELIVERY' ? manualDeliveryFee : null,
         // What the table cost, if it was held for this guest. Snapshotted
         // here and not read from the branch again: the price can change
         // tomorrow and this bill must not change with it.
@@ -1187,6 +1193,10 @@ export class OrdersService {
         // Адрес остаётся при заказе, даже когда его забирают сами: это то,
         // что гость продиктовал, и обратный перевод не должен спрашивать его
         // заново. На тикете и в чеке адрес печатается по типу заказа.
+        //
+        // Цена поездки, поставленная руками, остаётся тем же порядком: на
+        // «с собой» пересчёт её просто не считает, а вернувшаяся доставка
+        // едет по тому же адресу за ту же цену, которую кассир уже назвал.
         deliveryAddress: address.length > 0 ? address : null,
       },
     });
@@ -2415,10 +2425,11 @@ export class OrdersService {
       taxPercent,
       // The same figure the order will be charged, worked out the same way:
       // a quote that names a different delivery price than the bill is worse
-      // than no quote at all.
+      // than no quote at all. Цену, поставленную руками, порог бесплатной
+      // доставки не трогает — ни здесь, ни в пересчёте.
       deliveryFee:
         dto.orderType === 'DELIVERY'
-          ? deliveryFeeFor(branch, Number(subtotal))
+          ? (dto.deliveryFee ?? deliveryFeeFor(branch, Number(subtotal)))
           : 0,
       bookingFee: booking?.bookingFee ?? 0,
     });
@@ -2939,9 +2950,14 @@ export class OrdersService {
         // every repricing rather than frozen at the first dish: a basket that
         // grows past the free-delivery line has to stop being charged for the
         // trip, and one that shrinks back under it has to start again.
+        // Цена, поставленная кассиром руками, пересчёт переживает: он
+        // затирал бы её ценой филиала при первом же изменении корзины, и
+        // сказанное кассиром не доживало бы до счёта.
         const deliveryFee =
           order.orderType === 'DELIVERY'
-            ? money(deliveryFeeFor(branch, Number(subtotal)))
+            ? order.deliveryFeeOverride != null
+              ? money(order.deliveryFeeOverride)
+              : money(deliveryFeeFor(branch, Number(subtotal)))
             : ZERO;
         const { discountTotal, taxTotal, total } = priceOrder({
           subtotal,
