@@ -1633,12 +1633,14 @@ export class OrdersService {
         ? await this.receiptLogo.command(branch.receiptPaperWidth)
         : null;
       const paper = logo
-        ? Buffer.concat([logo, encodeTicket(receipt)])
+        ? Buffer.concat([logo, encodeTicket(receipt, branch.receiptPrinterModel)])
         : receipt;
       const result = await sendTicket(
         branch.receiptPrinterIp,
         branch.receiptPrinterPort,
         paper,
+        undefined,
+        branch.receiptPrinterModel,
       );
       if (!result.success) {
         this.logger.warn(

@@ -185,6 +185,15 @@ export class UpdateBranchSettingsDto {
   @IsIn([80, 58])
   receiptPaperWidth?: number;
 
+  @ApiPropertyOptional({
+    enum: ['xprinter', 'zywell'],
+    default: 'xprinter',
+    description: 'Make of the printer. Zywell numbers its code pages differently from Xprinter',
+  })
+  @IsOptional()
+  @IsIn(['xprinter', 'zywell'])
+  receiptPrinterModel?: string;
+
   // --- How the bill is dressed ------------------------------------------
   //
   // Free text goes on a thermal roll 48 characters wide. The lengths below
