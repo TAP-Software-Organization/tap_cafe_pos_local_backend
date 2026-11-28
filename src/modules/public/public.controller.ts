@@ -69,6 +69,32 @@ export class PublicController {
     return this.tablesService.getFloorPlan(await this.localBranch.context());
   }
 
+  /// Как выглядит кафе — отдельно от меню.
+  ///
+  /// Цвет и тема ехали только с каталогом, а каталог тянет планшет уже
+  /// после выбора стола. Экран выбора — первое, что видит персонал, ставя
+  /// планшет на стол, и рисовался он в цвете сборки: кафе с золотой темой
+  /// встречало красной кнопкой, которая через экран становилась золотой.
+  ///
+  /// Та же пара, что и внутри каталога, слово в слово: планшету всё равно,
+  /// откуда она пришла, а на этом экране нужна только она.
+  @Get('appearance')
+  @ApiOperation({ summary: 'The cafe colour and the look it chose' })
+  async getAppearance() {
+    const ctx = await this.localBranch.context();
+    const [branch, page] = await Promise.all([
+      this.prisma.branch.findUnique({
+        where: { id: ctx.branchId },
+        select: { themeColor: true },
+      }),
+      this.prisma.branchPageSettings.findUnique({
+        where: { branchId: ctx.branchId },
+        select: { settings: true },
+      }),
+    ]);
+    return { accent: branch?.themeColor ?? null, page: page?.settings ?? null };
+  }
+
   /// The gate in front of the controls a guest must not reach — changing the
   /// tablet's table, above all. One password for every menu in the branch,
   /// set in the console.
