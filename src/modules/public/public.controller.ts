@@ -16,6 +16,7 @@ import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
 import { PublicQuoteDto } from '../orders/dto/public-quote.dto';
 import { MenuPasswordDto } from './dto/menu-password.dto';
+import { withGuestPrep } from './guest-delay';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
 /// table tablet talks to. A local install serves exactly one branch, so
@@ -37,7 +38,17 @@ export class PublicController {
   @Get('menu/catalog')
   @ApiOperation({ summary: 'Active catalog — categories, dishes, extras, combos' })
   async getCatalog() {
-    return this.menuService.getCatalog(await this.localBranch.context());
+    const ctx = await this.localBranch.context();
+    // #170: планшет — гость; время блюд с запасом «не успеваем на N%».
+    // Касса читает каталог через /menu/catalog, без запаса.
+    const [catalog, delay] = await Promise.all([this.menuService.getCatalog(ctx), this.delayPercent(ctx.branchId)]);
+    return withGuestPrep(catalog, delay);
+  }
+
+  /** «Не успеваем на N%» филиала (#170); 0, если не задан. */
+  private async delayPercent(branchId: string): Promise<number> {
+    const b = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { delayPercent: true } });
+    return b?.delayPercent ?? 0;
   }
 
   @Get('menu/items/:id')
@@ -48,7 +59,9 @@ export class PublicController {
       'does not need separate endpoints. Inactive/deleted items return 404.',
   })
   async getMenuItem(@Param('id') id: string) {
-    return this.menuService.getPublicMenuItem(await this.localBranch.context(), id);
+    const ctx = await this.localBranch.context();
+    const [item, delay] = await Promise.all([this.menuService.getPublicMenuItem(ctx, id), this.delayPercent(ctx.branchId)]);
+    return withGuestPrep(item, delay);
   }
 
   @Get('halls')

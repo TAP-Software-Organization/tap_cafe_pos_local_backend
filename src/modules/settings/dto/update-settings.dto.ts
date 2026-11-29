@@ -302,6 +302,15 @@ export class UpdateBranchSettingsDto {
   @Max(600)
   deliveryEtaMax?: number | null;
 
+  /// «Не успеваем на N%» (#170): гость видит время блюд ×(1+N/100), вверх до
+  /// 5 минут. 0 — выключено. Тот же предел, что у DTO сервера.
+  @ApiPropertyOptional({ description: 'Extra time shown to guests, percent (0–300)' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(300)
+  delayPercent?: number;
+
   /// Checked in SQL as "null or above zero": a radius of nothing would refuse
   /// every address, including the one the cafe stands on.
   @ApiPropertyOptional({ nullable: true, description: 'How far the branch delivers, in km' })
