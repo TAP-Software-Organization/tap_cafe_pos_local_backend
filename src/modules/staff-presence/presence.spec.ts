@@ -113,6 +113,19 @@ describe('PresenceTracker (card #171)', () => {
     expect(rows()[0].lastSeenAt).toEqual(at(0));
     await tracker.sweep(at(11));
     expect(rows()[0]).toMatchObject({ source: 'auto', startedAt: at(0), lastSeenAt: at(10), endedAt: null });
+    // Less than five minutes moved: not written yet, every write is an outbox entry.
+    await tracker.seen(U, B, at(12));
+    await tracker.sweep(at(13));
+    expect(rows()[0].lastSeenAt).toEqual(at(10));
+  });
+
+  it('a stretch whose row went away (box re-bound) is forgotten, not fatal', async () => {
+    await tracker.seen(U, B, at(0));
+    rows().length = 0;
+    await tracker.seen(U, B, at(6));
+    await expect(tracker.sweep(at(7))).resolves.toBeUndefined();
+    await tracker.seen(U, B, at(8));
+    expect(rows()).toHaveLength(1);
   });
 
   it('closes a silent stretch at the last sign of life', async () => {

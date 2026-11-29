@@ -19,8 +19,14 @@
 /** Silence longer than this ends a stretch. */
 export const PRESENCE_GAP_MS = 15 * 60_000;
 
-/** How often the box writes what it saw (and checks for silence). */
+/** How often the box checks for silence and for sockets still connected. */
 export const PRESENCE_SWEEP_MS = 60_000;
+
+/**
+ * How stale `last_seen_at` of an open stretch may get before it is written.
+ * Every write is a sync outbox entry; the close is always written exactly.
+ */
+export const PRESENCE_FLUSH_MS = 5 * 60_000;
 
 /**
  * A «Пришёл» with no «Ушёл» is closed this long after it started. Someone

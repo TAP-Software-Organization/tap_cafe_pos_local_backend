@@ -4,6 +4,7 @@ import { detached } from '../../common/detached';
 import {
   isOver,
   MANUAL_MAX_MS,
+  PRESENCE_FLUSH_MS,
   PRESENCE_GAP_MS,
   PRESENCE_SWEEP_MS,
   stepFor,
@@ -28,10 +29,11 @@ interface Tracked {
  *     connected the person counts as present, request or not — the sweep
  *     below sees it once a minute.
  *
- * Writes are cheap on purpose. A request only touches memory; the row is
- * created when a stretch opens and its `last_seen_at` is written by the
- * sweep, once a minute, only if it moved. A busy waiter's hundred requests an
- * hour are one row and sixty small updates, not a hundred.
+ * Writes are cheap on purpose: every write is a sync outbox entry. A request
+ * only touches memory; the row is created when a stretch opens, and its
+ * `last_seen_at` is written by the sweep at most every 5 minutes, and exactly
+ * when the stretch closes. A busy waiter's hundred requests an hour are one
+ * row and about twelve small updates.
  *
  * The box owns `auto` and `manual` rows; it never writes an `edited` one, and
  * never changes a row the cafe admin corrected (the correction is its own row
@@ -191,9 +193,15 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
         }
         if (isOver(t, now) || replaced.has(t.id)) {
           await this.close(t, t.lastSeenAt);
-        } else if (t.lastSeenAt > t.writtenSeenAt) {
-          await this.prisma.staffPresence.update({ where: { id: t.id }, data: { lastSeenAt: t.lastSeenAt } });
-          t.writtenSeenAt = t.lastSeenAt;
+        } else if (t.lastSeenAt.getTime() - t.writtenSeenAt.getTime() >= PRESENCE_FLUSH_MS) {
+          // updateMany, not update: a box re-bound under us has wiped the row,
+          // and a throw here would stop the sweep for everyone, every minute.
+          const { count } = await this.prisma.staffPresence.updateMany({
+            where: { id: t.id, endedAt: null },
+            data: { lastSeenAt: t.lastSeenAt },
+          });
+          if (count === 0) this.open.delete(userId);
+          else t.writtenSeenAt = t.lastSeenAt;
         }
       });
     }
