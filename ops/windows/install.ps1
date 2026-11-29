@@ -110,6 +110,7 @@ Ok 'desktop shortcuts: "Zakazet - update box", "Zakazet - check box"'
 # 9. Start
 if ($app) {
   Start-ScheduledTask -TaskName $taskName
+  Write-Host '  ...   starting the box and the first backup, about 40 s' -ForegroundColor Cyan
   Start-Sleep 20
   Start-ScheduledTask -TaskName $bName
   Start-Sleep 15
