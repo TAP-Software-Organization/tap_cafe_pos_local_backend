@@ -64,8 +64,10 @@ export class OrdersController {
   @ApiOperation({
     summary: "Service charge earned on the caller's own orders",
     description:
-      'The branch adds a percentage to every bill and that is what the floor takes home; ' +
-      'there is no separate tip field. Settled orders only, scoped like the order list.',
+      'The branch adds a percentage to every bill; the restaurant decides what share of it goes ' +
+      'to the waiter who served the order (waiterServiceSharePercent, #172). serviceCharge is that ' +
+      'share, or the whole charge while the percent is 0 (not set); serviceCollected and waiterShare ' +
+      'give both. Settled orders only; a waiter sees the orders they served, else opened.',
   })
   earnings(@CurrentContext() ctx: RequestContext) {
     return this.ordersService.earnings(ctx);

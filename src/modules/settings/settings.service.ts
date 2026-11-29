@@ -60,6 +60,7 @@ export class SettingsService {
         name: true,
         serviceTaxPercent: true,
         maxOrderDiscountPercent: true,
+        waiterServiceSharePercent: true,
         bookingFee: true,
         menuPasswordHash: true,
         receiptPrinterIp: true,
@@ -298,6 +299,9 @@ export class SettingsService {
           : {}),
         ...(dto.maxOrderDiscountPercent !== undefined
           ? { maxOrderDiscountPercent: dto.maxOrderDiscountPercent }
+          : {}),
+        ...(dto.waiterServiceSharePercent !== undefined
+          ? { waiterServiceSharePercent: dto.waiterServiceSharePercent }
           : {}),
         ...(dto.bookingFee !== undefined ? { bookingFee: dto.bookingFee } : {}),
         // Stored as a hash and never read back. Null clears it, which leaves

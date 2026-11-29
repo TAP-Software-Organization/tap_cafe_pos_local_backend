@@ -2,6 +2,7 @@ import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/co
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { clampSharePercent, takeHome, waiterShare } from './waiter-share';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
@@ -436,20 +437,35 @@ export class OrdersService {
 
   /// What the waiter has earned in service charge.
   ///
-  /// The branch adds a percentage to every bill, and that is the money the
-  /// floor takes home — there is no separate tip field. Only settled orders
-  /// count: an order still running has not paid anybody yet.
+  /// The branch adds a percentage to every bill (the service charge), and the
+  /// restaurant decides in the cabinet what part of it goes to the waiter who
+  /// served the order — `waiterServiceSharePercent` (#172). Only settled
+  /// orders count: an order still running has not paid anybody yet.
+  ///
+  /// A waiter's orders are the ones they served (`servedBy`, written when the
+  /// order is opened or accepted; a later hand-over overwrites it, so the last
+  /// waiter is the one), else the ones they opened — the cabinet's Reports →
+  /// Staff and Bonuses count the same way, so the figures agree. Before #172
+  /// this read the waiter's whole section (their tables too), which paid two
+  /// waiters on one table for the same bill. Anyone else sees the branch.
+  ///
+  /// `serviceCharge` is what the app shows as earned: the waiter's share, or
+  /// the whole charge while the percent is 0 («not set», as every branch was
+  /// before #172) — so an older app keeps showing what it always did.
+  /// `serviceCollected` and `waiterShare` are there for an app that wants both.
   ///
   /// Summed on the server because the history screen is paged; adding up the
   /// page in hand would report a fraction of a shift and look like the truth.
   async earnings(ctx: RequestContext) {
-    const scope = await this.waiterScope(ctx);
-    const settled = { ...scope, branchId: ctx.branchId, orderStatus: 'CLOSED' as const };
+    const mine: Prisma.OrderWhereInput = (await this.isWaiterRole(ctx.roleId))
+      ? { OR: [{ servedBy: ctx.userId }, { servedBy: null, createdBy: ctx.userId }] }
+      : {};
+    const settled = { ...mine, branchId: ctx.branchId, orderStatus: 'CLOSED' as const };
 
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    const [allTime, today] = await Promise.all([
+    const [allTime, today, branch] = await Promise.all([
       this.prisma.order.aggregate({
         where: settled,
         _sum: { taxTotal: true, total: true },
@@ -460,18 +476,28 @@ export class OrdersService {
         _sum: { taxTotal: true, total: true },
         _count: true,
       }),
+      this.prisma.branch.findUnique({
+        where: { id: ctx.branchId },
+        select: { waiterServiceSharePercent: true },
+      }),
     ]);
+    const sharePercent = clampSharePercent(branch?.waiterServiceSharePercent);
 
     const shape = (agg: {
       _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
       _count: number;
-    }) => ({
-      orders: agg._count,
-      serviceCharge: (agg._sum.taxTotal ?? ZERO).toFixed(2),
-      turnover: (agg._sum.total ?? ZERO).toFixed(2),
-    });
+    }) => {
+      const collected = Number((agg._sum.taxTotal ?? ZERO).toFixed(2));
+      return {
+        orders: agg._count,
+        serviceCharge: takeHome(collected, sharePercent).toFixed(2),
+        serviceCollected: collected.toFixed(2),
+        waiterShare: waiterShare(collected, sharePercent).toFixed(2),
+        turnover: (agg._sum.total ?? ZERO).toFixed(2),
+      };
+    };
 
-    return { today: shape(today), allTime: shape(allTime) };
+    return { sharePercent, today: shape(today), allTime: shape(allTime) };
   }
 
   async listPendingOrders(ctx: RequestContext, query: PendingOrderQueryDto = {}) {
