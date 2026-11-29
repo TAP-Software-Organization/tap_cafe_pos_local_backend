@@ -135,15 +135,6 @@ export class UpdateBranchSettingsDto {
   @Max(100)
   maxOrderDiscountPercent?: number;
 
-  /// «Официанту — N % от сервисного сбора» (#172). 0 — не задано: «Мой
-  /// заработок» показывает весь сбор. Тот же предел, что у DTO сервера.
-  @ApiPropertyOptional({ description: "Waiter's share of the service charge, percent (0–100)", minimum: 0, maximum: 100 })
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(100)
-  waiterServiceSharePercent?: number;
-
   /// Charged once per booking, on top of the food and outside the service
   /// charge. 0 turns it off.
   @ApiPropertyOptional({ description: 'What holding a table costs the guest', minimum: 0 })

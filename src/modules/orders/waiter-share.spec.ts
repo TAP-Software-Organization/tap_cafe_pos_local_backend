@@ -1,4 +1,4 @@
-import { clampSharePercent, takeHome, waiterShare } from './waiter-share';
+import { clampSharePercent, startOfDayIn, takeHome, waiterShare } from './waiter-share';
 
 describe('waiter share of the service charge (#172)', () => {
   it('is the same formula as the server', () => {
@@ -23,5 +23,14 @@ describe('waiter share of the service charge (#172)', () => {
     expect(takeHome(123.45, 30)).toBe(37.04);
     expect(takeHome(123.45, 100)).toBe(123.45);
     expect(takeHome(0, 30)).toBe(0);
+  });
+});
+
+describe('startOfDayIn (#172 «today»)', () => {
+  it('is the branch midnight, not the process one', () => {
+    // 01:30 on the 21st in Ashgabat is still the 20th in UTC.
+    expect(startOfDayIn('Asia/Ashgabat', new Date('2026-11-20T20:30:00Z')).toISOString()).toBe('2026-11-20T19:00:00.000Z');
+    expect(startOfDayIn('Asia/Ashgabat', new Date('2026-11-20T18:59:00Z')).toISOString()).toBe('2026-11-19T19:00:00.000Z');
+    expect(startOfDayIn('UTC', new Date('2026-11-20T20:30:00Z')).toISOString()).toBe('2026-11-20T00:00:00.000Z');
   });
 });
