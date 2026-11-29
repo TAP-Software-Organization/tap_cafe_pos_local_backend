@@ -4,7 +4,7 @@
 # Two steps because of our two networks: GitHub is reachable over Starlink, the prod
 # server over LTE (see the "dual network" note in the team docs).
 #
-#   scripts/box-release/publish.sh fetch [run-id]   # Starlink: download the CI package of main
+#   scripts/box-release/publish.sh fetch [tag]      # Starlink: download the newest box-* release (CI, main)
 #   scripts/box-release/publish.sh upload [version] # LTE: put it on the server, latest.json last
 #   scripts/box-release/publish.sh status           # what the server offers now
 #
@@ -27,20 +27,22 @@ json() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))[sys.argv
 cmd="${1:-}"; shift || true
 case "$cmd" in
   fetch)
-    run="${1:-}"
-    if [[ -z "$run" ]]; then
-      run=$(gh run list -R "$REPO" -w "$WORKFLOW" -b main --status success -L 1 --json databaseId -q '.[0].databaseId')
-      [[ -n "$run" ]] || die "no successful '$WORKFLOW' run on main"
+    # CI keeps each package of main as a GitHub release "box-<version>" (prerelease)
+    tag="${1:-}"
+    if [[ -z "$tag" ]]; then
+      tag=$(gh release list -R "$REPO" -L 30 --json tagName,createdAt \
+            -q '[.[] | select(.tagName | startswith("box-"))] | sort_by(.createdAt) | last | .tagName')
+      [[ -n "$tag" && "$tag" != "null" ]] || die "no box-* release yet (merge into main, wait for '$WORKFLOW')"
     fi
     tmp=$(mktemp -d)
-    gh run download "$run" -R "$REPO" -n box-package -D "$tmp"
+    gh release download "$tag" -R "$REPO" -D "$tmp"
     ver=$(json "$tmp/latest.json" version)
     file=$(json "$tmp/latest.json" file)
     want=$(json "$tmp/latest.json" sha256)
     got=$(shasum -a 256 "$tmp/$file" | cut -d' ' -f1)
     [[ "$got" == "$want" ]] || die "checksum mismatch for $file"
     mkdir -p "$LOCAL/$ver"; mv "$tmp/latest.json" "$tmp/$file" "$LOCAL/$ver/"; rm -rf "$tmp"
-    echo "fetched $ver (run $run) into $LOCAL/$ver"
+    echo "fetched $ver ($tag) into $LOCAL/$ver"
     echo "next, on LTE:  $0 upload $ver"
     ;;
 

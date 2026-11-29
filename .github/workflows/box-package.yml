@@ -11,6 +11,9 @@ on:
     paths: ['ops/windows/**', '.github/workflows/box-package.yml']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: box-package-${{ github.ref }}
   cancel-in-progress: true
@@ -106,10 +109,15 @@ jobs:
           Get-ChildItem C:\tap\logs -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $_"; Get-Content $_.FullName -Tail 80 }
           Get-Content C:\tap\backups\backup.log -ErrorAction SilentlyContinue
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: box-package
-          path: |
-            out/*.zip
-            out/latest.json
-          retention-days: 30
+      # A GitHub release, not a workflow artifact: the org's artifact storage quota is
+      # full, and a release asset stays until we delete it. PRs only test, they publish nothing.
+      - name: Keep the package as a GitHub release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Get-Content out\latest.json -Raw | ConvertFrom-Json).version
+          gh release create "box-$v" (Get-ChildItem out\*.zip).FullName out\latest.json `
+            --target $env:GITHUB_SHA --prerelease --title "Box $v" `
+            --notes "Windows package of the box. Published to cafes with scripts/box-release/publish.sh."
+          if ($LASTEXITCODE -ne 0) { exit 1 }
