@@ -1,6 +1,7 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import {
   OnGatewayConnection,
+  OnGatewayDisconnect,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
@@ -8,6 +9,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Server, Socket } from 'socket.io';
 import { LocalBranchService } from '../../common/local-branch/local-branch.service';
 import { RequestContext } from '../../common/types/request-context';
+import { PresenceTracker } from '../staff-presence/presence-tracker.service';
 
 /// Single-process equivalent of remote's realtime gateway (see
 /// call-waiter.md in the remote repo) — no Redis adapter needed since
@@ -17,7 +19,7 @@ import { RequestContext } from '../../common/types/request-context';
   cors: { origin: '*' },
   transports: ['websocket', 'polling'],
 })
-export class RealtimeGateway implements OnGatewayConnection {
+export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(RealtimeGateway.name);
 
   @WebSocketServer()
@@ -26,6 +28,9 @@ export class RealtimeGateway implements OnGatewayConnection {
   constructor(
     private readonly jwtService: JwtService,
     private readonly localBranch: LocalBranchService,
+    // Рабочее время (card #171): a socket signed in as a person keeps them
+    // present for as long as it stays connected.
+    @Optional() private readonly presence?: PresenceTracker,
   ) {}
 
   async handleConnection(client: Socket): Promise<void> {
@@ -73,11 +78,16 @@ export class RealtimeGateway implements OnGatewayConnection {
       // cashier, and a room per station would break the moment a screen is
       // switched from the grill to the bar mid-shift.
       await client.join(kitchenRoom(payload.branchId));
+      this.presence?.socketConnected(client.id, payload.userId, payload.branchId);
       this.logger.log(`Socket connected user=${payload.userId} id=${client.id}`);
     } catch {
       this.logger.warn('WebSocket connection rejected — invalid token');
       client.disconnect();
     }
+  }
+
+  handleDisconnect(client: Socket): void {
+    this.presence?.socketDisconnected(client.id);
   }
 
   /// Push to connected staff rooms. Clients discriminate on payload.type

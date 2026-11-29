@@ -1,0 +1,284 @@
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { detached } from '../../common/detached';
+import {
+  isOver,
+  MANUAL_MAX_MS,
+  PRESENCE_GAP_MS,
+  PRESENCE_SWEEP_MS,
+  stepFor,
+} from './presence-rules';
+
+/** One person's open `auto` stretch, as this process knows it. */
+interface Tracked {
+  id: string;
+  branchId: string;
+  startedAt: Date;
+  lastSeenAt: Date;
+  /** What `last_seen_at` in the row says; behind `lastSeenAt` until the next sweep. */
+  writtenSeenAt: Date;
+}
+
+/**
+ * Рабочее время (card #171): turns signs of life into `staff_presence` rows.
+ *
+ * Signs of life come from two places the box already has:
+ *   - {@link AuthGuard}: every request that carries a staff token;
+ *   - {@link RealtimeGateway}: a socket signed in as a person. While it stays
+ *     connected the person counts as present, request or not — the sweep
+ *     below sees it once a minute.
+ *
+ * Writes are cheap on purpose. A request only touches memory; the row is
+ * created when a stretch opens and its `last_seen_at` is written by the
+ * sweep, once a minute, only if it moved. A busy waiter's hundred requests an
+ * hour are one row and sixty small updates, not a hundred.
+ *
+ * The box owns `auto` and `manual` rows; it never writes an `edited` one, and
+ * never changes a row the cafe admin corrected (the correction is its own row
+ * naming this one in `replaces_id`). When the sweep sees a correction of the
+ * stretch it is still extending, it closes that stretch and lets the next
+ * sign of life open a fresh one, so the admin's times stand and nothing after
+ * them is lost.
+ */
+@Injectable()
+export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(PresenceTracker.name);
+  private readonly everyMs = Number(process.env.PRESENCE_SWEEP_MS ?? PRESENCE_SWEEP_MS);
+
+  /** userId → open stretch, or null when we looked and there is none. */
+  private readonly open = new Map<string, Tracked | null>();
+  /** One promise chain per person, so two requests at once open one stretch. */
+  private readonly queue = new Map<string, Promise<unknown>>();
+  /** socketId → who it is signed in as. */
+  private readonly sockets = new Map<string, { userId: string; branchId: string }>();
+  /** userId → last sign of life after «Ушёл»; auto tracking waits for a real absence. */
+  private readonly checkedOut = new Map<string, Date>();
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  onModuleInit(): void {
+    this.timer = setInterval(() => detached(this.logger, 'presence sweep', this.sweep()), this.everyMs);
+    this.timer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** A request or a socket said this person is here. Never throws, never waits for the database. */
+  touch(userId: string | undefined, branchId: string | undefined, at = new Date()): void {
+    if (!userId || !branchId) return;
+    detached(this.logger, 'presence', this.seen(userId, branchId, at));
+  }
+
+  socketConnected(socketId: string, userId: string, branchId: string, at = new Date()): void {
+    this.sockets.set(socketId, { userId, branchId });
+    this.touch(userId, branchId, at);
+  }
+
+  socketDisconnected(socketId: string, at = new Date()): void {
+    const who = this.sockets.get(socketId);
+    this.sockets.delete(socketId);
+    // Going away is the last sign of life, and the most exact one we get.
+    if (who) this.touch(who.userId, who.branchId, at);
+  }
+
+  /** Who has a socket open right now. */
+  connectedUsers(): Set<string> {
+    return new Set([...this.sockets.values()].map((s) => s.userId));
+  }
+
+  /** The open auto stretch of this person as of now, from memory. */
+  tracked(userId: string): { startedAt: Date; lastSeenAt: Date } | null {
+    const t = this.open.get(userId);
+    return t ? { startedAt: t.startedAt, lastSeenAt: t.lastSeenAt } : null;
+  }
+
+  /** Apply one sign of life. Exposed for tests; callers use {@link touch}. */
+  seen(userId: string, branchId: string, at: Date): Promise<void> {
+    return this.serial(userId, async () => {
+      const out = this.checkedOut.get(userId);
+      if (out) {
+        // «Ушёл» was pressed and the app is still talking to us. Until it has
+        // been quiet for a whole gap, that is the same person on their way out.
+        if (at.getTime() - out.getTime() <= PRESENCE_GAP_MS) {
+          if (at > out) this.checkedOut.set(userId, at);
+          return;
+        }
+        this.checkedOut.delete(userId);
+      }
+
+      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId);
+      const step = stepFor(cur, at);
+      switch (step.kind) {
+        case 'ignore':
+          return;
+        case 'extend':
+          cur!.lastSeenAt = at;
+          return;
+        case 'restart':
+          await this.close(cur!, step.closeAt);
+          await this.start(userId, branchId, at);
+          return;
+        case 'open':
+          await this.start(userId, branchId, at);
+          return;
+      }
+    });
+  }
+
+  /**
+   * «Пришёл»: a stretch the person opened themselves. Idempotent — a second
+   * press while one is open returns that one.
+   */
+  async checkIn(userId: string, branchId: string, at = new Date()) {
+    return this.serial(userId, async () => {
+      this.checkedOut.delete(userId);
+      const existing = await this.prisma.staffPresence.findFirst({
+        where: { userId, source: 'manual', endedAt: null, deletedAt: null },
+        orderBy: { startedAt: 'desc' },
+      });
+      if (existing) return existing;
+      return this.prisma.staffPresence.create({
+        data: { branchId, userId, startedAt: at, lastSeenAt: at, source: 'manual' },
+      });
+    });
+  }
+
+  /**
+   * «Ушёл»: closes whatever this person has open, now, and keeps the app that
+   * is still running from opening a new stretch until it has been quiet for a
+   * whole gap.
+   */
+  async checkOut(userId: string, at = new Date()): Promise<{ closed: number }> {
+    return this.serial(userId, async () => {
+      let closed = 0;
+      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId);
+      if (cur) {
+        await this.close(cur, at > cur.lastSeenAt ? at : cur.lastSeenAt);
+        closed++;
+      }
+      const manual = await this.prisma.staffPresence.updateMany({
+        where: { userId, source: 'manual', endedAt: null, deletedAt: null, startedAt: { lte: at } },
+        data: { endedAt: at, lastSeenAt: at },
+      });
+      closed += manual.count;
+      this.checkedOut.set(userId, at);
+      return { closed };
+    });
+  }
+
+  /**
+   * Once a minute: sockets still connected count as present, what moved is
+   * written, silent stretches are closed, and stretches the admin corrected
+   * stop being extended.
+   */
+  async sweep(now = new Date()): Promise<void> {
+    for (const s of new Map([...this.sockets.values()].map((v) => [v.userId, v])).values()) {
+      await this.seen(s.userId, s.branchId, now);
+    }
+
+    const replaced = await this.replacedIds([...this.open.values()].flatMap((t) => (t ? [t.id] : [])));
+
+    for (const [userId] of [...this.open]) {
+      await this.serial(userId, async () => {
+        const t = this.open.get(userId);
+        if (!t) {
+          this.open.delete(userId);
+          return;
+        }
+        if (isOver(t, now) || replaced.has(t.id)) {
+          await this.close(t, t.lastSeenAt);
+        } else if (t.lastSeenAt > t.writtenSeenAt) {
+          await this.prisma.staffPresence.update({ where: { id: t.id }, data: { lastSeenAt: t.lastSeenAt } });
+          t.writtenSeenAt = t.lastSeenAt;
+        }
+      });
+    }
+
+    const tracking = [...this.open.values()].flatMap((t) => (t ? [t.id] : []));
+    // Stretches nobody in this process is tracking — the box restarted, or the
+    // power went — end where the last thing we wrote says they did.
+    await this.prisma.$executeRawUnsafe(
+      `UPDATE staff_presence
+          SET ended_at = last_seen_at, updated_at = now()
+        WHERE source = 'auto' AND ended_at IS NULL AND deleted_at IS NULL
+          AND last_seen_at < $1::timestamptz
+          AND NOT (id = ANY($2::uuid[]))`,
+      new Date(now.getTime() - PRESENCE_GAP_MS),
+      tracking,
+    );
+    // A «Пришёл» nobody closed.
+    await this.prisma.$executeRawUnsafe(
+      `UPDATE staff_presence
+          SET ended_at = started_at + make_interval(secs => $1::int / 1000.0),
+              last_seen_at = GREATEST(last_seen_at, started_at + make_interval(secs => $1::int / 1000.0)),
+              updated_at = now()
+        WHERE source = 'manual' AND ended_at IS NULL AND deleted_at IS NULL
+          AND started_at < $2::timestamptz`,
+      MANUAL_MAX_MS,
+      new Date(now.getTime() - MANUAL_MAX_MS),
+    );
+  }
+
+  // ---------------------------------------------------------------- internals
+
+  private async load(userId: string): Promise<Tracked | null> {
+    const row = await this.prisma.staffPresence.findFirst({
+      where: { userId, source: 'auto', endedAt: null, deletedAt: null },
+      orderBy: { startedAt: 'desc' },
+    });
+    const t = row
+      ? {
+          id: row.id,
+          branchId: row.branchId,
+          startedAt: row.startedAt,
+          lastSeenAt: row.lastSeenAt,
+          writtenSeenAt: row.lastSeenAt,
+        }
+      : null;
+    this.open.set(userId, t);
+    return t;
+  }
+
+  private async start(userId: string, branchId: string, at: Date): Promise<void> {
+    const row = await this.prisma.staffPresence.create({
+      data: { branchId, userId, startedAt: at, lastSeenAt: at, source: 'auto' },
+    });
+    this.open.set(userId, { id: row.id, branchId, startedAt: at, lastSeenAt: at, writtenSeenAt: at });
+  }
+
+  private async close(t: Tracked, at: Date): Promise<void> {
+    const end = at < t.startedAt ? t.startedAt : at;
+    await this.prisma.staffPresence.updateMany({
+      where: { id: t.id, endedAt: null },
+      data: { endedAt: end, lastSeenAt: end },
+    });
+    for (const [userId, v] of this.open) if (v?.id === t.id) this.open.set(userId, null);
+  }
+
+  private async replacedIds(ids: string[]): Promise<Set<string>> {
+    if (!ids.length) return new Set();
+    const rows = await this.prisma.staffPresence.findMany({
+      where: { replacesId: { in: ids } },
+      select: { replacesId: true },
+    });
+    return new Set(rows.map((r) => r.replacesId!).filter(Boolean));
+  }
+
+  private serial<T>(userId: string, work: () => Promise<T>): Promise<T> {
+    const prev = this.queue.get(userId) ?? Promise.resolve();
+    const next = prev.then(work, work);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.queue.set(userId, settled);
+    void settled.then(() => {
+      if (this.queue.get(userId) === settled) this.queue.delete(userId);
+    });
+    return next;
+  }
+}

@@ -2,6 +2,7 @@ import {
   CanActivate,
   ExecutionContext,
   Injectable,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
@@ -9,6 +10,7 @@ import { Request } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../types/request-context';
 import { readBoxBinding } from '../box-binding';
+import { PresenceTracker } from '../../modules/staff-presence/presence-tracker.service';
 
 /**
  * Who is making this request — checked against the database, not taken on
@@ -32,6 +34,9 @@ export class AuthGuard implements CanActivate {
   constructor(
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    // Рабочее время (card #171): a request with a staff token is a sign of
+    // life. Optional so the guard can still be built by hand (bound-box).
+    @Optional() private readonly presence?: PresenceTracker,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -52,6 +57,8 @@ export class AuthGuard implements CanActivate {
     this.sameBinding(payload);
     await this.stillHolds(payload);
     (request as unknown as { context: RequestContext }).context = payload;
+    // Memory only, never awaited, never throws: presence must not slow or fail a request.
+    this.presence?.touch(payload.userId, payload.branchId);
     return true;
   }
 
