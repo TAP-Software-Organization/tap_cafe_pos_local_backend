@@ -1,0 +1,115 @@
+# Builds the Windows package a cafe box updates itself from (ops/windows/update-box.ps1),
+# then proves it on a real Windows machine: install.ps1 -> update-box.ps1 -> /health ->
+# update again -> rollback. The package is published to our server by hand with
+# scripts/box-release/publish.sh, together with a prod deploy (Rasul decides).
+name: Box package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ['ops/windows/**', '.github/workflows/box-package.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: box-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Windows package + install/update/rollback test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build package
+        run: ./ops/windows/build-package.ps1 -OutDir out
+
+      - name: Postgres for the test box
+        run: |
+          $svc = Get-Service -Name 'postgresql*' | Select-Object -First 1
+          Set-Service $svc.Name -StartupType Manual
+          Start-Service $svc.Name
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\psql.exe" -U postgres -h localhost -c "CREATE DATABASE pos_local"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: A fresh box with only its .env
+        run: |
+          New-Item -ItemType Directory -Force C:\tap\box\data | Out-Null
+          @(
+            'DATABASE_URL=postgresql://postgres:root@localhost:5432/pos_local'
+            'PORT=3000'
+            'JWT_SECRET=ci-secret-that-is-long-enough-for-the-boot-check-0123456789'
+            'SYNC_ENABLED=false'
+          ) | Set-Content C:\tap\box\data\.env -Encoding ASCII
+
+      - name: install.ps1
+        run: ./ops/windows/install.ps1
+
+      - name: update-box.ps1 (first install from the package)
+        run: |
+          C:\tap\box-setup\update-box.ps1 -Source "$pwd\out"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $v = (Get-Content C:\tap\box\current\VERSION.json -Raw | ConvertFrom-Json).version
+          $m = (Get-Content out\latest.json -Raw | ConvertFrom-Json).version
+          if ($v -ne $m) { throw "running $v, expected $m" }
+          Invoke-RestMethod http://127.0.0.1:3000/health
+          if (-not (Get-ChildItem C:\tap\backups -Filter 'pos_local-*.dump')) { Write-Host 'no backup yet (first install has nothing to back up)' }
+
+      - name: Same version again is a no-op
+        run: |
+          C:\tap\box-setup\update-box.ps1 -Source "$pwd\out"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Forced update (backup + migrate + switch on a running box)
+        run: |
+          $before = (Get-Item C:\tap\box\current -Force).Target
+          C:\tap\box-setup\update-box.ps1 -Source "$pwd\out" -Force
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $after = (Get-Item C:\tap\box\current -Force).Target
+          if ("$before" -eq "$after") { throw 'current did not move to the new release folder' }
+          if (-not (Get-ChildItem C:\tap\backups -Filter 'pos_local-*.dump')) { throw 'no backup was taken before the update' }
+          Invoke-RestMethod http://127.0.0.1:3000/health
+
+      - name: Rollback
+        run: |
+          C:\tap\box-setup\update-box.ps1 -Rollback
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Invoke-RestMethod http://127.0.0.1:3000/health
+
+      - name: Photos survive in data\images, never deleted with an old release
+        run: |
+          $img = 'C:\tap\box\data\images'
+          if (-not (Test-Path $img)) { throw 'no data\images' }
+          $n = (Get-ChildItem $img -Recurse -File).Count
+          Write-Host "$n files in data\images"
+          if ($n -eq 0) { throw 'demo images were not carried into data\images' }
+
+      - name: check-box.ps1 (sync is off in CI, so only print)
+        if: always()
+        run: C:\tap\box-setup\check-box.ps1; exit 0
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          Get-Content C:\tap\box\update.log -ErrorAction SilentlyContinue
+          Get-ChildItem C:\tap\logs -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $_"; Get-Content $_.FullName -Tail 80 }
+          Get-Content C:\tap\backups\backup.log -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: box-package
+          path: |
+            out/*.zip
+            out/latest.json
+          retention-days: 30
