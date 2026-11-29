@@ -21,7 +21,7 @@ $ProgressPreference = 'SilentlyContinue'      # Invoke-WebRequest is 10x slower 
 . (Join-Path $PSScriptRoot 'box-paths.ps1')
 
 # --- run elevated (the desktop shortcut starts it as a normal user) ---------------------
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
   $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$PSCommandPath`"", '-Source', "`"$Source`"")
   if ($Force) { $a += '-Force' }; if ($Rollback) { $a += '-Rollback' }

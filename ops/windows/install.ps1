@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 function Ok($m)   { Write-Host "  OK    $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "  WARN  $m" -ForegroundColor Yellow }
 
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')) {
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this as Administrator'
 }
 $app = Get-BoxAppDir
@@ -43,7 +43,9 @@ if ($pg) {
 
 # 3. The box: scheduled task as SYSTEM at startup (no login needed).
 #    A 5-minute repeat re-launches the runner if it was ever killed; IgnoreNew stops duplicates.
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+# SYSTEM by its SID: the account name is translated on a Russian Windows
+$system = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-18').Translate([Security.Principal.NTAccount]).Value
+$principal = New-ScheduledTaskPrincipal -UserId $system -LogonType ServiceAccount -RunLevel Highest
 $taskName = 'Zakazet Box'
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 $action   = New-ScheduledTaskAction -Execute 'powershell.exe' `
