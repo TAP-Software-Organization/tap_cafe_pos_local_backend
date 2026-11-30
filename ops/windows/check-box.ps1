@@ -27,6 +27,18 @@ try {
   Row ([bool]$s.online) 'Sync with cloud' ("online={0} lastError={1}" -f $s.online, $s.lastError)
 } catch { Row $false 'Sync with cloud' $_.Exception.Message }
 
+# The binding: a box whose branch was later bound to another box (one box per branch)
+# is refused by the server and stays "not connected" with no other hint. /setup/status
+# says so; older boxes don't have it, then this row is skipped.
+try {
+  $b = Invoke-RestMethod 'http://127.0.0.1:3000/setup/status' -TimeoutSec 5
+  if ($b.suspended) {
+    Row $false 'Box binding' "SUSPENDED: $($b.suspended) - the branch is bound to another box; bind this one again (owner login) only if it should be THE box"
+  } else {
+    Row ([bool]$b.provisioned) 'Box binding' $(if ($b.provisioned) { "branch $($b.branchName) $($b.branchId)" } else { 'not bound to a branch' })
+  }
+} catch { }
+
 $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }).IPAddress -join ', '
 Row ([bool]$ips) 'Box addresses' "$ips  (tills use http://<LAN address>:3000)"
 
