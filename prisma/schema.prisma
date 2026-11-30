@@ -347,6 +347,7 @@ model Branch {
   productionActs          ProductionAct[]
   stockMovements          StockMovement[]
   stockCounts             StockCount[]
+  staffPresence           StaffPresence[]
   stockCountLines         StockCountLine[]
 
   warehouses      Warehouse[]
@@ -2387,4 +2388,33 @@ model StockMovement {
   @@unique([sourceKind, sourceId, sourceSeq, productId], map: "stock_movements_source_key")
   @@index([branchId, productId, storagePlaceId], map: "stock_movements_balance_idx")
   @@map("stock_movements")
+}
+
+/// Рабочее время (карточка #171): one stretch of time a person was at work.
+/// The box writes `auto` (presence) and `manual` («Пришёл»/«Ушёл») rows; the
+/// cafe admin writes `edited` rows, which correct a box row by naming it in
+/// `replacesId` instead of changing it. No relation to `users` (synced).
+model StaffPresence {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  startedAt  DateTime  @map("started_at") @db.Timestamptz(6)
+  lastSeenAt DateTime  @map("last_seen_at") @db.Timestamptz(6)
+  endedAt    DateTime? @map("ended_at") @db.Timestamptz(6)
+  /// auto | manual | edited (CHECK in the migration)
+  source     String    @default("auto") @db.VarChar(16)
+  /// At most one correction per box row: partial unique index
+  /// staff_presence_replaces_key, by hand in migration 20261130120000.
+  replacesId String?   @map("replaces_id") @db.Uuid
+  editedBy   String?   @map("edited_by") @db.Uuid
+  note       String?   @db.VarChar(400)
+  deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, startedAt], map: "staff_presence_branch_started_idx")
+  @@index([userId, startedAt], map: "staff_presence_user_idx")
+  @@map("staff_presence")
 }

@@ -24,6 +24,7 @@ import { PublicModule } from './modules/public/public.module';
 import { PromotionsModule } from './modules/promotions/promotions.module';
 import { SyncModule } from './modules/sync/sync.module';
 import { LicenceModule } from './modules/licence/licence.module';
+import { StaffPresenceModule } from './modules/staff-presence/staff-presence.module';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { LicenceModule } from './modules/licence/licence.module';
     LocalBranchModule,
     JwtConfigModule,
     LicenceModule,
+    StaffPresenceModule,
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 100 }]),
     AuthModule,
     IamModule,
