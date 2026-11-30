@@ -1,4 +1,5 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -116,7 +117,26 @@ export class IamService {
     }));
   }
 
-  async updateStaff(ctx: RequestContext, userId: string, params: { isActive?: boolean }) {
+  /// Everything a manager can change about someone already on the staff:
+  /// the name on the floor, the phone they sign in with, the role they work
+  /// under, a forgotten PIN, and whether the account is live at all.
+  ///
+  /// It used to take `isActive` and nothing else, so a misspelt name or a new
+  /// number meant deactivating the person and inviting them again under a
+  /// second account — and the orders, shifts and takings stayed behind on the
+  /// first one. One account per person is worth keeping, so the account is
+  /// edited rather than replaced.
+  async updateStaff(
+    ctx: RequestContext,
+    userId: string,
+    params: {
+      isActive?: boolean;
+      username?: string;
+      phone?: string;
+      roleId?: string;
+      newPin?: string;
+    },
+  ) {
     const assignment = await this.prisma.userRole.findFirst({
       where: { userId, branchId: ctx.branchId },
       include: { user: true, role: true },
@@ -125,23 +145,79 @@ export class IamService {
       throw new NotFoundException('Staff member not found at this branch');
     }
 
-    if (params.isActive === false && userId === ctx.userId) {
+    const isSelf = userId === ctx.userId;
+    if (params.isActive === false && isSelf) {
       httpFail(400, 'Cannot deactivate your own account');
+    }
+    // The same lock-out by another door: moving yourself to a role without
+    // iam.manage_users leaves the branch with nobody who can move you back.
+    if (params.roleId !== undefined && params.roleId !== assignment.roleId && isSelf) {
+      httpFail(400, 'Cannot change your own role');
+    }
+
+    const userData: Prisma.UserUpdateInput = {};
+
+    if (params.username !== undefined) {
+      const name = params.username.trim();
+      userData.username = name.length > 0 ? name : null;
+    }
+
+    if (params.phone !== undefined && params.phone !== assignment.user.phone) {
+      const taken = await this.prisma.user.findUnique({
+        where: { phone: params.phone },
+        select: { id: true },
+      });
+      if (taken && taken.id !== userId) {
+        throw new ConflictException('Phone already belongs to an existing account');
+      }
+      userData.phone = params.phone;
+    }
+
+    if (params.newPin !== undefined) {
+      // A PIN set by somebody else is a way in, not a password: the person is
+      // asked for their own at the next sign-in, the same as a new hire.
+      userData.pinHash = await bcrypt.hash(params.newPin, 10);
+      userData.mustChangePin = true;
+    }
+
+    if (params.roleId !== undefined && params.roleId !== assignment.roleId) {
+      const role = await this.prisma.role.findUnique({ where: { id: params.roleId } });
+      if (!role || !role.isActive) {
+        httpFail(404, 'Role not found');
+      }
+      if (role!.scope !== 'BRANCH') {
+        httpFail(400, 'Only BRANCH-scoped roles can be assigned on a local install');
+      }
+      // Same guard as the invite: nobody hands out more than they hold.
+      await this.assertNotEscalatingToRole(ctx, params.roleId);
     }
 
     if (params.isActive !== undefined) {
+      userData.isActive = params.isActive;
+    }
+
+    const roleChanged = params.roleId !== undefined && params.roleId !== assignment.roleId;
+
+    if (Object.keys(userData).length > 0 || params.isActive !== undefined || roleChanged) {
       await this.prisma.$transaction([
         this.prisma.userRole.update({
           where: { id: assignment.id },
-          data: { isActive: params.isActive },
+          data: {
+            ...(params.isActive !== undefined ? { isActive: params.isActive } : {}),
+            ...(roleChanged ? { roleId: params.roleId! } : {}),
+          },
         }),
-        this.prisma.user.update({
-          where: { id: userId },
-          data: { isActive: params.isActive },
-        }),
+        ...(Object.keys(userData).length > 0
+          ? [this.prisma.user.update({ where: { id: userId }, data: userData })]
+          : []),
         // Deactivating revokes existing sessions: drop all refresh tokens so a
         // fired employee can't keep rotating a still-valid one back into access.
-        ...(params.isActive === false
+        // A new PIN, a new phone or a new role do the same, for the same
+        // reason: whoever is signed in got there under the old ones.
+        ...(params.isActive === false ||
+        params.newPin !== undefined ||
+        userData.phone !== undefined ||
+        roleChanged
           ? [this.prisma.refreshToken.deleteMany({ where: { userId } })]
           : []),
       ]);
@@ -174,6 +250,66 @@ export class IamService {
       roleName: updated.role.name,
       assignedAt: updated.createdAt,
     };
+  }
+
+  /// Take someone off the staff for good.
+  ///
+  /// Only ever for an account that has done nothing: the moment a person has
+  /// closed a bill, worked a shift or taken a payment, their id is the author
+  /// of those rows and the history is read through it. Deleting them then
+  /// would either break the chain or quietly blank out who served the table,
+  /// so it is refused and the account is deactivated instead — the account
+  /// stops working either way, and the books still say who did what.
+  ///
+  /// It is the mistyped invite this is for: the wrong phone, the person who
+  /// never turned up.
+  async removeStaff(ctx: RequestContext, userId: string) {
+    const assignment = await this.prisma.userRole.findFirst({
+      where: { userId, branchId: ctx.branchId },
+      select: { id: true },
+    });
+    if (!assignment) {
+      throw new NotFoundException('Staff member not found at this branch');
+    }
+    if (userId === ctx.userId) {
+      httpFail(400, 'Cannot delete your own account');
+    }
+
+    const [orders, shiftsOpened, shiftsClosed, payments] = await Promise.all([
+      this.prisma.order.count({
+        where: {
+          OR: [{ createdBy: userId }, { servedBy: userId }, { cancelledBy: userId }],
+        },
+      }),
+      this.prisma.shift.count({ where: { openedBy: userId } }),
+      this.prisma.shift.count({ where: { closedBy: userId } }),
+      this.prisma.orderPayment.count({ where: { createdBy: userId } }),
+    ]);
+
+    if (orders + shiftsOpened + shiftsClosed + payments > 0) {
+      throw new ConflictException(
+        'This person already has orders, shifts or payments behind them. Deactivate the account instead of deleting it.',
+      );
+    }
+
+    try {
+      await this.prisma.user.delete({ where: { id: userId } });
+    } catch (error) {
+      // Something else in the database still points at them — a reservation,
+      // a stock document, an audit line. Same answer as above: the history
+      // wins, and the account is deactivated rather than removed.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2003' || error.code === 'P2014')
+      ) {
+        throw new ConflictException(
+          'This account is referenced elsewhere. Deactivate it instead of deleting it.',
+        );
+      }
+      throw error;
+    }
+
+    return { id: userId, deleted: true };
   }
 
   async listPermissionOverrides(ctx: RequestContext, userId: string) {

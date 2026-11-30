@@ -1,10 +1,16 @@
 import { Injectable } from '@nestjs/common';
+import dayjs from 'dayjs';
+import timezonePlugin from 'dayjs/plugin/timezone';
+import utcPlugin from 'dayjs/plugin/utc';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { ZERO } from '../../common/utils/money';
 import { ReportPeriod } from './dto/report-query.dto';
 import { windowFor } from './report-window';
+
+dayjs.extend(utcPlugin);
+dayjs.extend(timezonePlugin);
 
 @Injectable()
 export class ReportsService {
@@ -26,7 +32,10 @@ export class ReportsService {
     });
     const timezone = branch.timezone || 'Asia/Ashgabat';
 
-    const { from, to } = windowFor(period, timezone);
+    const { from, to } =
+      period === 'all'
+        ? await this.allTime(ctx.branchId, timezone)
+        : windowFor(period, timezone);
     const [money, byHour, byWeekday, topDishes, kitchen, refusals] = await Promise.all([
       this.money(ctx.branchId, from, to),
       this.byHour(ctx.branchId, from, to, timezone),
@@ -46,6 +55,26 @@ export class ReportsService {
       topDishes,
       kitchen: { ...kitchen, refusalsByReason: refusals },
     };
+  }
+
+  /// The whole history: from the day the first bill was closed to now.
+  ///
+  /// Not from the epoch, even though the figures would come out the same. The
+  /// screen prints the window it is showing, and "01.01.1970 — 30.11.2026"
+  /// reads as a bug; the day the cafe opened its first bill reads as the
+  /// answer. A branch that has closed nothing yet gets today, which is the
+  /// truthful empty window rather than fifty years of nothing.
+  private async allTime(branchId: string, timezone: string) {
+    const first = await this.prisma.order.findFirst({
+      where: { branchId, closedAt: { not: null } },
+      orderBy: { closedAt: 'asc' },
+      select: { closedAt: true },
+    });
+    if (!first?.closedAt) return windowFor('today', timezone);
+
+    // Midnight of that day in the cafe's own clock, so the first day is whole.
+    const from = dayjs(first.closedAt).tz(timezone).startOf('day').toDate();
+    return { from, to: new Date() };
   }
 
   /// What the branch took, off the orders it actually closed.

@@ -23,6 +23,12 @@ export function windowFor(
   timezone: string,
   now = new Date(),
 ): { from: Date; to: Date } {
+  // Everything there has ever been. How far back that actually reaches is a
+  // question for the orders table, which the caller answers; from here it is
+  // the beginning of time, so a window built without that lookup still holds
+  // every row rather than quietly cutting the early ones off.
+  if (period === 'all') return { from: new Date(0), to: now };
+
   const days = period === 'week' ? 6 : period === 'month' ? 29 : 0;
   // Step back first and find midnight after, not the other way round.
   // Subtracting days moves the instant in fixed 24-hour hops, so a window

@@ -69,7 +69,10 @@ export class IamController {
   @Patch('staff/:userId')
   @RequirePermission('iam.manage_users')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Update a staff member (e.g. deactivate at this branch)' })
+  @ApiOperation({
+    summary: 'Update a staff member: name, phone, role, PIN, or active at this branch',
+  })
+  @ApiResponse({ status: 409, description: 'That phone belongs to another account' })
   @ApiResponse({ status: 400, description: 'Cannot deactivate your own account' })
   @ApiResponse({ status: 404, description: 'Staff member not found at this branch' })
   updateStaff(
@@ -78,6 +81,19 @@ export class IamController {
     @Body() dto: UpdateStaffDto,
   ) {
     return this.iamService.updateStaff(ctx, userId, dto);
+  }
+
+  @Delete('staff/:userId')
+  @RequirePermission('iam.manage_users')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Remove a staff member who has no history — otherwise deactivate them',
+  })
+  @ApiResponse({ status: 400, description: 'Cannot delete your own account' })
+  @ApiResponse({ status: 404, description: 'Staff member not found at this branch' })
+  @ApiResponse({ status: 409, description: 'They have orders, shifts or payments behind them' })
+  removeStaff(@CurrentContext() ctx: RequestContext, @Param('userId') userId: string) {
+    return this.iamService.removeStaff(ctx, userId);
   }
 
   @Get('iam/users/:userId/permission-overrides')
