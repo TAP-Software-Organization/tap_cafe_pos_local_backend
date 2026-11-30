@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { MANUAL_MAX_MS, PRESENCE_GAP_MS, stepFor, stretchesOf, unionMinutes } from './presence-rules';
+import { AUTO_MAX_MS, MANUAL_MAX_MS, PRESENCE_GAP_MS, stepFor, stretchesOf, unionMinutes } from './presence-rules';
 import { PresenceTracker } from './presence-tracker.service';
 
 const T0 = new Date('2026-11-29T09:00:00Z');
@@ -47,6 +47,10 @@ describe('presence rules (card #171)', () => {
   });
 });
 
+const WAITER_ROLE = 'role-waiter';
+const CASHIER_ROLE = 'role-cashier';
+const ROLES: Record<string, { name: string }> = { [WAITER_ROLE]: { name: 'WAITER' }, [CASHIER_ROLE]: { name: 'CASHIER' } };
+
 /** Just enough of Prisma for the tracker, over an array. */
 function fakePrisma() {
   const rows: any[] = [];
@@ -81,10 +85,17 @@ function fakePrisma() {
   };
   return {
     staffPresence: sp,
-    $executeRawUnsafe: async (sql: string, a: any, b: any) => {
+    role: {
+      findUnique: async ({ where }: any) => ROLES[where.id] ?? null,
+    },
+    $executeRawUnsafe: async (sql: string, a: any, b: any, c: any, d: any) => {
       if (sql.includes("source = 'auto'")) {
         for (const r of rows)
-          if (r.source === 'auto' && !r.endedAt && !r.deletedAt && r.lastSeenAt < a && !b.includes(r.id)) r.endedAt = r.lastSeenAt;
+          if (r.source === 'auto' && !r.endedAt && !r.deletedAt && (r.lastSeenAt < a || r.startedAt < d) && !b.includes(r.id)) {
+            const cap = new Date(r.startedAt.getTime() + c);
+            r.endedAt = r.lastSeenAt < cap ? r.lastSeenAt : cap;
+            r.lastSeenAt = r.endedAt;
+          }
       } else {
         for (const r of rows)
           if (r.source === 'manual' && !r.endedAt && !r.deletedAt && r.startedAt < b) {
@@ -140,7 +151,7 @@ describe('PresenceTracker (card #171)', () => {
   });
 
   it('a socket that stays connected keeps the person present with no requests', async () => {
-    tracker.socketConnected('s1', U, B, at(0));
+    await tracker.socketConnected('s1', U, B, WAITER_ROLE, at(0));
     for (let m = 1; m <= 60; m++) await tracker.sweep(at(m));
     expect(rows()).toHaveLength(1);
     expect(rows()[0]).toMatchObject({ endedAt: null, lastSeenAt: at(60) });
@@ -197,6 +208,51 @@ describe('PresenceTracker (card #171)', () => {
     await tracker.checkIn(U, B, at(0));
     await tracker.sweep(new Date(at(0).getTime() + MANUAL_MAX_MS + 60_000));
     expect(rows()[0].endedAt).toEqual(new Date(at(0).getTime() + MANUAL_MAX_MS));
+  });
+
+  // Review 30 Nov 2026: a till signed in for three days was 72 hours of one day.
+  it('only the waiter app counts: a till or a console signed in all day is not presence', async () => {
+    await tracker.socketConnected('till', 'cashier', B, CASHIER_ROLE, at(0));
+    tracker.touch('cashier', B, CASHIER_ROLE, at(1));
+    tracker.touch(U, B, WAITER_ROLE, at(1));
+    await new Promise((r) => setImmediate(r));
+    for (let m = 2; m <= 30; m++) await tracker.sweep(at(m));
+    expect(rows().map((r) => r.userId)).toEqual([U]);
+    expect(await tracker.counts('no-such-role')).toBe(false);
+  });
+
+  it('a socket that disconnects before its role is known is not kept', async () => {
+    const pending = tracker.socketConnected('s1', U, B, WAITER_ROLE, at(0));
+    tracker.socketDisconnected('s1', at(0));
+    await pending;
+    expect(tracker.connectedUsers().size).toBe(0);
+  });
+
+  it('a device left signed in for days is one 16-hour stretch, and nothing reopens while it stays', async () => {
+    const H = 60;
+    await tracker.socketConnected('s1', U, B, WAITER_ROLE, at(0));
+    for (let m = 1; m <= 72 * H; m += 5) await tracker.sweep(at(m));
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ startedAt: at(0), endedAt: at(16 * H) });
+    // The device goes quiet for longer than the gap, then the waiter comes back.
+    tracker.socketDisconnected('s1', at(72 * H));
+    await tracker.sweep(at(72 * H + 1));
+    await tracker.seen(U, B, at(72 * H + 20));
+    expect(rows()).toHaveLength(2);
+    expect(rows()[1]).toMatchObject({ startedAt: at(72 * H + 20), endedAt: null });
+  });
+
+  it('a stretch left open past 16 hours by a restart is closed at 16 hours', async () => {
+    const old = { id: randomUUID(), branchId: B, userId: 'u2', source: 'auto', startedAt: at(0), lastSeenAt: at(40 * 60), endedAt: null, deletedAt: null, replacesId: null };
+    rows().push(old);
+    await tracker.sweep(at(40 * 60 + 1));
+    expect(old.endedAt).toEqual(at(16 * 60));
+  });
+
+  it('the rules apply the cap too', () => {
+    const every5 = Array.from({ length: 24 * 12 }, (_, i) => at(i * 5));
+    expect(stretchesOf(every5)).toEqual([{ startedAt: at(0), endedAt: at(16 * 60) }]);
+    expect(AUTO_MAX_MS).toBe(16 * 60 * 60_000);
   });
 
   it('the gap is the rule from the card', () => {

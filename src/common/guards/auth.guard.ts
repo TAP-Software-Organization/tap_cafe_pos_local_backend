@@ -57,8 +57,9 @@ export class AuthGuard implements CanActivate {
     this.sameBinding(payload);
     await this.stillHolds(payload);
     (request as unknown as { context: RequestContext }).context = payload;
-    // Memory only, never awaited, never throws: presence must not slow or fail a request.
-    this.presence?.touch(payload.userId, payload.branchId);
+    // Never awaited, never throws: presence must not slow or fail a request.
+    // The tracker counts only the waiter app's role (the till stays signed in all day).
+    this.presence?.touch(payload.userId, payload.branchId, payload.roleId);
     return true;
   }
 

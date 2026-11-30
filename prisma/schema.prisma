@@ -2403,6 +2403,8 @@ model StaffPresence {
   endedAt    DateTime? @map("ended_at") @db.Timestamptz(6)
   /// auto | manual | edited (CHECK in the migration)
   source     String    @default("auto") @db.VarChar(16)
+  /// At most one correction per box row: partial unique index
+  /// staff_presence_replaces_key, by hand in migration 20261130120000.
   replacesId String?   @map("replaces_id") @db.Uuid
   editedBy   String?   @map("edited_by") @db.Uuid
   note       String?   @db.VarChar(400)

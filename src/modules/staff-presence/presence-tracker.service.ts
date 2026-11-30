@@ -2,13 +2,19 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { detached } from '../../common/detached';
 import {
+  AUTO_MAX_MS,
+  capOf,
   isOver,
   MANUAL_MAX_MS,
   PRESENCE_FLUSH_MS,
   PRESENCE_GAP_MS,
+  PRESENCE_ROLES,
   PRESENCE_SWEEP_MS,
   stepFor,
 } from './presence-rules';
+
+/** How long the tracker trusts what it read about a role. */
+const ROLE_CACHE_MS = 10 * 60_000;
 
 /** One person's open `auto` stretch, as this process knows it. */
 interface Tracked {
@@ -28,6 +34,10 @@ interface Tracked {
  *   - {@link RealtimeGateway}: a socket signed in as a person. While it stays
  *     connected the person counts as present, request or not — the sweep
  *     below sees it once a minute.
+ * Both only for a token whose role is in {@link PRESENCE_ROLES} (the waiter
+ * app): a till or a console stays signed in all day whoever is at it. And a
+ * stretch stops at 16 hours ({@link AUTO_MAX_MS}); after that nothing opens
+ * again until the device has been quiet for a whole gap.
  *
  * Writes are cheap on purpose: every write is a sync outbox entry. A request
  * only touches memory; the row is created when a stretch opens, and its
@@ -53,8 +63,15 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
   private readonly queue = new Map<string, Promise<unknown>>();
   /** socketId → who it is signed in as. */
   private readonly sockets = new Map<string, { userId: string; branchId: string }>();
-  /** userId → last sign of life after «Ушёл»; auto tracking waits for a real absence. */
+  /**
+   * userId → last sign of life after «Ушёл», or after a stretch hit its 16
+   * hours; auto tracking waits for a real absence before opening another.
+   */
   private readonly checkedOut = new Map<string, Date>();
+  /** socketId → still connected while its role is being looked up. */
+  private readonly pending = new Set<string>();
+  /** roleId → does it count, and until when we believe it. */
+  private readonly roles = new Map<string, { counts: boolean; until: number }>();
   private timer: NodeJS.Timeout | null = null;
 
   constructor(private readonly prisma: PrismaService) {}
@@ -69,22 +86,45 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
     this.timer = null;
   }
 
-  /** A request or a socket said this person is here. Never throws, never waits for the database. */
-  touch(userId: string | undefined, branchId: string | undefined, at = new Date()): void {
-    if (!userId || !branchId) return;
-    detached(this.logger, 'presence', this.seen(userId, branchId, at));
+  /** A request said this person is here. Never throws, never makes the request wait. */
+  touch(userId: string | undefined, branchId: string | undefined, roleId: string | undefined, at = new Date()): void {
+    if (!userId || !branchId || !roleId) return;
+    detached(
+      this.logger,
+      'presence',
+      this.counts(roleId).then((ok) => (ok ? this.seen(userId, branchId, at) : undefined)),
+    );
   }
 
-  socketConnected(socketId: string, userId: string, branchId: string, at = new Date()): void {
-    this.sockets.set(socketId, { userId, branchId });
-    this.touch(userId, branchId, at);
+  /** Resolves once the socket is either tracked or known not to count; callers need not wait. */
+  socketConnected(socketId: string, userId: string, branchId: string, roleId: string, at = new Date()): Promise<void> {
+    this.pending.add(socketId);
+    const work = this.counts(roleId).then(async (ok) => {
+      // Gone already, or not a waiter: nothing to keep.
+      if (!this.pending.delete(socketId) || !ok) return;
+      this.sockets.set(socketId, { userId, branchId });
+      await this.seen(userId, branchId, at);
+    });
+    detached(this.logger, 'presence', work);
+    return work.catch(() => undefined);
   }
 
   socketDisconnected(socketId: string, at = new Date()): void {
+    this.pending.delete(socketId);
     const who = this.sockets.get(socketId);
     this.sockets.delete(socketId);
     // Going away is the last sign of life, and the most exact one we get.
-    if (who) this.touch(who.userId, who.branchId, at);
+    if (who) detached(this.logger, 'presence', this.seen(who.userId, who.branchId, at));
+  }
+
+  /** Is this role's presence counted? Read once, then from memory for ten minutes. */
+  async counts(roleId: string): Promise<boolean> {
+    const hit = this.roles.get(roleId);
+    if (hit && hit.until > Date.now()) return hit.counts;
+    const role = await this.prisma.role.findUnique({ where: { id: roleId }, select: { name: true } });
+    const counts = !!role && PRESENCE_ROLES.has(role.name);
+    this.roles.set(roleId, { counts, until: Date.now() + ROLE_CACHE_MS });
+    return counts;
   }
 
   /** Who has a socket open right now. */
@@ -119,6 +159,12 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
           return;
         case 'extend':
           cur!.lastSeenAt = at;
+          return;
+        case 'cap':
+          // 16 hours without a real absence: a device left signed in. Close
+          // the stretch there and wait for quiet before opening another.
+          await this.close(cur!, step.closeAt);
+          this.checkedOut.set(userId, at);
           return;
         case 'restart':
           await this.close(cur!, step.closeAt);
@@ -192,7 +238,12 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         if (isOver(t, now) || replaced.has(t.id)) {
-          await this.close(t, t.lastSeenAt);
+          await this.close(t, capOf(t, t.lastSeenAt));
+        } else if (now.getTime() - t.startedAt.getTime() > AUTO_MAX_MS) {
+          // Past 16 hours with no new sign of life yet: close it at the cap,
+          // and keep a device that turns up within the gap from reopening.
+          await this.close(t, capOf(t, t.lastSeenAt));
+          this.checkedOut.set(userId, t.lastSeenAt);
         } else if (t.lastSeenAt.getTime() - t.writtenSeenAt.getTime() >= PRESENCE_FLUSH_MS) {
           // updateMany, not update: a box re-bound under us has wiped the row,
           // and a throw here would stop the sweep for everyone, every minute.
@@ -208,15 +259,21 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
 
     const tracking = [...this.open.values()].flatMap((t) => (t ? [t.id] : []));
     // Stretches nobody in this process is tracking — the box restarted, or the
-    // power went — end where the last thing we wrote says they did.
+    // power went — end where the last thing we wrote says they did, and never
+    // past 16 hours after they started.
     await this.prisma.$executeRawUnsafe(
       `UPDATE staff_presence
-          SET ended_at = last_seen_at, updated_at = now()
+          SET ended_at = LEAST(last_seen_at, started_at + make_interval(secs => $3::int / 1000.0)),
+              last_seen_at = LEAST(last_seen_at, started_at + make_interval(secs => $3::int / 1000.0)),
+              updated_at = now()
         WHERE source = 'auto' AND ended_at IS NULL AND deleted_at IS NULL
-          AND last_seen_at < $1::timestamptz
+          AND (last_seen_at < $1::timestamptz
+               OR started_at < $4::timestamptz)
           AND NOT (id = ANY($2::uuid[]))`,
       new Date(now.getTime() - PRESENCE_GAP_MS),
       tracking,
+      AUTO_MAX_MS,
+      new Date(now.getTime() - AUTO_MAX_MS),
     );
     // A «Пришёл» nobody closed.
     await this.prisma.$executeRawUnsafe(
@@ -259,7 +316,8 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
   }
 
   private async close(t: Tracked, at: Date): Promise<void> {
-    const end = at < t.startedAt ? t.startedAt : at;
+    const capped = capOf(t, at);
+    const end = capped < t.startedAt ? t.startedAt : capped;
     await this.prisma.staffPresence.updateMany({
       where: { id: t.id, endedAt: null },
       data: { endedAt: end, lastSeenAt: end },

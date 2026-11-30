@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { PresenceTracker } from './presence-tracker.service';
-import { PRESENCE_GAP_MS, unionMinutes } from './presence-rules';
+import { AUTO_MAX_MS, PRESENCE_GAP_MS, unionMinutes } from './presence-rules';
 
 const ymdIn = (tz: string, at: Date) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
@@ -40,8 +40,11 @@ export class StaffPresenceService {
           AND p.ended_at IS NULL AND p.deleted_at IS NULL
           AND p.source IN ('auto', 'manual')
           AND NOT EXISTS (SELECT 1 FROM staff_presence r WHERE r.replaces_id = p.id)
+          -- Past its 16 hours a stretch no longer counts, so it is not «на смене» either.
+          AND p.started_at > $2::timestamptz
         ORDER BY p.started_at`,
       branchId,
+      new Date(now.getTime() - AUTO_MAX_MS),
     );
     const byUser = new Map<string, OnShift>();
     for (const r of rows) {
@@ -69,7 +72,13 @@ export class StaffPresenceService {
   /** One person's own state: are they on shift, since when, and minutes today. */
   async me(userId: string, now = new Date()) {
     const open = await this.prisma.staffPresence.findMany({
-      where: { userId, endedAt: null, deletedAt: null, source: { in: ['auto', 'manual'] } },
+      where: {
+        userId,
+        endedAt: null,
+        deletedAt: null,
+        source: { in: ['auto', 'manual'] },
+        startedAt: { gte: new Date(now.getTime() - AUTO_MAX_MS) },
+      },
       orderBy: { startedAt: 'asc' },
     });
     const mem = this.tracker.tracked(userId);
@@ -82,18 +91,28 @@ export class StaffPresenceService {
     const branch = await this.prisma.branch.findFirst({ select: { timezone: true } });
     const tz = branch?.timezone || 'Asia/Ashgabat';
     const today = ymdIn(tz, now);
+    // What the cafe admin's table counts: every row nobody replaced and that is
+    // not deleted — the admin's own corrections and additions included, and a
+    // deleted correction still hiding the box row it replaced.
     const recent = await this.prisma.staffPresence.findMany({
-      where: { userId, deletedAt: null, source: { in: ['auto', 'manual'] }, startedAt: { gte: new Date(now.getTime() - 36 * 3_600_000) } },
+      where: { userId, startedAt: { gte: new Date(now.getTime() - 36 * 3_600_000) } },
     });
     const replaced = new Set(
       (await this.prisma.staffPresence.findMany({ where: { replacesId: { in: recent.map((r) => r.id) } }, select: { replacesId: true } })).map(
         (r) => r.replacesId,
       ),
     );
+    const endOf = (r: (typeof recent)[number]) => {
+      const end =
+        r.endedAt ?? (r.source === 'manual' ? now : mem && mem.lastSeenAt > r.lastSeenAt ? mem.lastSeenAt : r.lastSeenAt);
+      if (r.source === 'edited') return end;
+      const cap = new Date(r.startedAt.getTime() + AUTO_MAX_MS);
+      return end < cap ? end : cap;
+    };
     const minutes = unionMinutes(
       recent
-        .filter((r) => !replaced.has(r.id) && ymdIn(tz, r.startedAt) === today)
-        .map((r) => ({ start: r.startedAt, end: r.endedAt ?? (r.source === 'manual' ? now : mem && mem.lastSeenAt > r.lastSeenAt ? mem.lastSeenAt : r.lastSeenAt) })),
+        .filter((r) => !replaced.has(r.id) && !r.deletedAt && ymdIn(tz, r.startedAt) === today)
+        .map((r) => ({ start: r.startedAt, end: endOf(r) })),
     );
     return {
       onShift: live.length > 0,

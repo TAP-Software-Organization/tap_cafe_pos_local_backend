@@ -78,7 +78,7 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       // cashier, and a room per station would break the moment a screen is
       // switched from the grill to the bar mid-shift.
       await client.join(kitchenRoom(payload.branchId));
-      this.presence?.socketConnected(client.id, payload.userId, payload.branchId);
+      void this.presence?.socketConnected(client.id, payload.userId, payload.branchId, payload.roleId);
       this.logger.log(`Socket connected user=${payload.userId} id=${client.id}`);
     } catch {
       this.logger.warn('WebSocket connection rejected — invalid token');

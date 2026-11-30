@@ -1,7 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { PresenceTracker } from './presence-tracker.service';
 import { StaffPresenceService } from './staff-presence.service';
-import { MANUAL_MAX_MS } from './presence-rules';
+import { AUTO_MAX_MS, MANUAL_MAX_MS } from './presence-rules';
 
 /**
  * The tracker against a real database (card #171): its raw SQL, the capture
@@ -69,5 +69,40 @@ withDb('staff presence on Postgres', () => {
     expect(on.map((p) => p.name)).not.toContain('Batyr');
     const me = await svc.me(a, now);
     expect(me.onShift).toBe(true);
+  });
+
+  // Review 30 Nov 2026.
+  it('a stretch nobody tracks ends 16 hours after it started, whatever its last sign of life', async () => {
+    const now = new Date();
+    const start = new Date(now.getTime() - 40 * 3_600_000);
+    const row = await prisma.staffPresence.create({
+      data: { branchId, userId: b, startedAt: start, lastSeenAt: new Date(now.getTime() - 60_000), source: 'auto' },
+    });
+    await new PresenceTracker(prisma as never).sweep(now);
+    const after = await prisma.staffPresence.findUniqueOrThrow({ where: { id: row.id } });
+    expect(after.endedAt).toEqual(new Date(start.getTime() + AUTO_MAX_MS));
+    expect(after.lastSeenAt).toEqual(after.endedAt);
+  });
+
+  it('«мои минуты» are what the admin’s table shows: corrections and additions count', async () => {
+    const tz = 'Asia/Ashgabat';
+    const user = (await prisma.user.create({ data: { tenantId: (await prisma.branch.findUniqueOrThrow({ where: { id: branchId } })).tenantId, phone: `+9936${Date.now().toString().slice(-7)}5`, username: 'Merdan' } })).id;
+    const svc = new StaffPresenceService(prisma as never, new PresenceTracker(prisma as never));
+    // A moment late enough in the cafe's day that the rows below are all today.
+    const ymd = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const local = (hm: string) => new Date(`${ymd}T${hm}:00+05:00`);
+    const now = local('23:00');
+    const box = await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('09:00'), lastSeenAt: local('18:00'), endedAt: local('18:00'), source: 'auto' } });
+    // The admin says it was 10:00–18:00, and adds 19:00–20:00 the box never saw.
+    await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('10:00'), lastSeenAt: local('18:00'), endedAt: local('18:00'), source: 'edited', replacesId: box.id, note: 'опоздал' } });
+    await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('19:00'), lastSeenAt: local('20:00'), endedAt: local('20:00'), source: 'edited', note: 'забыл телефон' } });
+    // A box row the admin deleted counts for nothing.
+    const gone = await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('21:00'), lastSeenAt: local('22:00'), endedAt: local('22:00'), source: 'auto' } });
+    await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: gone.startedAt, lastSeenAt: gone.lastSeenAt, endedAt: gone.endedAt, source: 'edited', replacesId: gone.id, deletedAt: now, note: 'не работал' } });
+    expect((await svc.me(user, now)).todayMinutes).toBe(8 * 60 + 60);
+    // One correction per box row.
+    await expect(
+      prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('09:00'), lastSeenAt: local('09:00'), source: 'edited', replacesId: box.id } }),
+    ).rejects.toMatchObject({ code: 'P2002' });
   });
 });
