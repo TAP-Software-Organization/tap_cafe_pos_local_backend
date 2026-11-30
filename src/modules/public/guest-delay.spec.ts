@@ -1,4 +1,4 @@
-import { delayPercentOf, guestEta, guestMinutes, withGuestPrep } from './guest-delay';
+import { delayPercentOf, guestEta, guestMinutes, isStaffClient, prepFromOldCashier, withGuestPrep } from './guest-delay';
 
 describe('guest delay (#170)', () => {
   it('leaves time alone at 0 %', () => {
@@ -34,6 +34,9 @@ describe('guest delay (#170)', () => {
     expect(guestEta(null, 50, now)).toBeNull();
     const past = new Date('2026-11-29T11:59:00Z');
     expect(guestEta(past, 50, now)).toBe(past);
+    // Последние минуты не округляются до 5: 2 мин × 1.5 = 3 мин.
+    const near = new Date('2026-11-29T12:02:00Z');
+    expect(guestEta(near, 50, now)!.toISOString()).toBe('2026-11-29T12:03:00.000Z');
   });
 
   it('pads every prepMinutes in a tablet response once, without touching the source', () => {
@@ -54,5 +57,26 @@ describe('guest delay (#170)', () => {
     expect(out.dishes[0].price).toBe(dish.price);
     expect(dish.prepMinutes).toBe(20);
     expect(withGuestPrep(catalog, 0)).toBe(catalog);
+  });
+
+  it('knows the cashier by its header', () => {
+    expect(isStaffClient('cashier')).toBe(true);
+    expect(isStaffClient(' Cashier ')).toBe(true);
+    expect(isStaffClient(undefined)).toBe(false);
+    expect(isStaffClient('tablet')).toBe(false);
+  });
+
+  it('an old cashier sending the padded time back leaves the dish as it was', () => {
+    // 50 %: хранится 20, старая касса видела 30 и прислала 30 — остаётся 20,
+    // и сохранять можно сколько угодно раз: 20 так и остаётся 20.
+    expect(prepFromOldCashier(30, 20, 50)).toBe(20);
+    expect(prepFromOldCashier(prepFromOldCashier(30, 20, 50)!, 20, 50)).toBe(20);
+    // Любое другое число — правка, берётся как есть.
+    expect(prepFromOldCashier(25, 20, 50)).toBe(25);
+    expect(prepFromOldCashier(20, 20, 50)).toBe(20);
+    // Без запаса нечего распознавать.
+    expect(prepFromOldCashier(30, 20, 0)).toBe(30);
+    expect(prepFromOldCashier(30, null, 50)).toBe(30);
+    expect(prepFromOldCashier(undefined, 20, 50)).toBeUndefined();
   });
 });

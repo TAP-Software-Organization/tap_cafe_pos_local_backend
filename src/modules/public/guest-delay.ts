@@ -4,8 +4,9 @@
  * (1 + N/100) и округляется вверх до 5 минут. При N = 0 (или неизвестном N)
  * время возвращается как есть, без округления: всё как было до настройки.
  *
- * Только для гостя: таймеры кухни и кассы это не читают. Та же функция
- * (тот же код) на сервере — `apps/gateway/src/modules/public/guest-delay.ts`.
+ * Только для гостя: таймеры кухни и кассы это не читают. Этот
+ * файл один байт в байт на сервере (`apps/gateway/src/modules/public/`) и на
+ * боксе (`src/modules/public/`): правится в обоих сразу.
  */
 
 /** Допустимые N, как у DTO обеих сторон. */
@@ -29,13 +30,18 @@ export function guestMinutes<T extends number | null | undefined>(minutes: T, pe
 
 /**
  * ETA (момент прибытия) для гостя: остаток пути от `now` растягивается так
- * же, как минуты. Прошедший или null ETA — как есть.
+ * же, как минуты, а последние минуты (меньше 5 с запасом) — без округления
+ * до 5. Прошедший или null ETA — как есть.
  */
 export function guestEta(eta: Date | null | undefined, percent: unknown, now = new Date()): Date | null {
   if (!eta) return null;
   const left = Math.ceil((eta.getTime() - now.getTime()) / 60_000);
-  if (delayPercentOf(percent) === 0 || left <= 0) return eta;
-  return new Date(now.getTime() + guestMinutes(left, percent) * 60_000);
+  const p = delayPercentOf(percent);
+  if (p === 0 || left <= 0) return eta;
+  // Последние минуты пути — без округления до 5: иначе «~5 мин» висит,
+  // пока курьер подъезжает, и потом прыгает в ноль.
+  const padded = Math.ceil((left * (100 + p)) / 100 - 1e-9);
+  return new Date(now.getTime() + (padded < 5 ? padded : guestMinutes(left, percent)) * 60_000);
 }
 
 /**
@@ -57,4 +63,26 @@ export function withGuestPrep<T>(value: T, percent: unknown): T {
     return out;
   };
   return walk(value) as T;
+}
+
+/**
+ * Заголовок, которым касса говорит «я не гость» (#170). Касса читает тот же
+ * /public/menu/catalog, что планшет, и правит по нему блюда: с запасом она
+ * сохранила бы раздутое время обратно в блюдо, и оно росло бы с каждым
+ * сохранением. Касса с этим заголовком получает время как есть.
+ */
+export const STAFF_CLIENT_HEADER = 'x-zakazet-client';
+export const isStaffClient = (header: unknown): boolean =>
+  typeof header === 'string' && header.trim().toLowerCase() === 'cashier';
+
+/**
+ * Касса старой сборки заголовка не шлёт и видит время с запасом. Сохраняя
+ * блюдо (ради цены, скажем), она шлёт это раздутое время назад. Если пришло
+ * ровно то, во что превратилось бы хранимое время, это оно и есть: блюдо
+ * остаётся при своём. Новая касса шлёт заголовок, и её число берётся как есть.
+ */
+export function prepFromOldCashier(sent: number | null | undefined, stored: number | null, percent: unknown): number | null | undefined {
+  if (sent == null || stored == null || delayPercentOf(percent) === 0) return sent;
+  const padded = guestMinutes(stored, percent);
+  return padded !== stored && sent === padded ? stored : sent;
 }

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   Param,
   Post,
   Query,
@@ -16,7 +17,7 @@ import { OrdersService } from '../orders/orders.service';
 import { PublicCreateOrderDto } from '../orders/dto/public-create-order.dto';
 import { PublicQuoteDto } from '../orders/dto/public-quote.dto';
 import { MenuPasswordDto } from './dto/menu-password.dto';
-import { withGuestPrep } from './guest-delay';
+import { isStaffClient, STAFF_CLIENT_HEADER, withGuestPrep } from './guest-delay';
 
 /// Everything here has zero guards — this is the surface the unauthenticated
 /// table tablet talks to. A local install serves exactly one branch, so
@@ -37,12 +38,14 @@ export class PublicController {
 
   @Get('menu/catalog')
   @ApiOperation({ summary: 'Active catalog — categories, dishes, extras, combos' })
-  async getCatalog() {
+  async getCatalog(@Headers(STAFF_CLIENT_HEADER) client?: string) {
     const ctx = await this.localBranch.context();
+    const catalog = await this.menuService.getCatalog(ctx);
     // #170: планшет — гость; время блюд с запасом «не успеваем на N%».
-    // Касса читает каталог через /menu/catalog, без запаса.
-    const [catalog, delay] = await Promise.all([this.menuService.getCatalog(ctx), this.delayPercent(ctx.branchId)]);
-    return withGuestPrep(catalog, delay);
+    // Касса читает этот же адрес и правит по нему блюда — ей как есть,
+    // иначе раздутое время уйдёт обратно в блюдо (она шлёт заголовок).
+    if (isStaffClient(client)) return catalog;
+    return withGuestPrep(catalog, await this.delayPercent(ctx.branchId));
   }
 
   /** «Не успеваем на N%» филиала (#170); 0, если не задан. */
@@ -58,10 +61,11 @@ export class PublicController {
       'Looks up a dish first, then a combo. Response includes itemType so the client ' +
       'does not need separate endpoints. Inactive/deleted items return 404.',
   })
-  async getMenuItem(@Param('id') id: string) {
+  async getMenuItem(@Param('id') id: string, @Headers(STAFF_CLIENT_HEADER) client?: string) {
     const ctx = await this.localBranch.context();
-    const [item, delay] = await Promise.all([this.menuService.getPublicMenuItem(ctx, id), this.delayPercent(ctx.branchId)]);
-    return withGuestPrep(item, delay);
+    const item = await this.menuService.getPublicMenuItem(ctx, id);
+    if (isStaffClient(client)) return item;
+    return withGuestPrep(item, await this.delayPercent(ctx.branchId));
   }
 
   @Get('halls')
