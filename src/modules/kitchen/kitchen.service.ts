@@ -47,6 +47,8 @@ type OrderWithItems = {
   items: {
     id: string;
     itemType: string;
+    /// Whose extra stations (card #176) the line also prints at.
+    dishId?: string | null;
     nameSnapshot: string;
     variantName?: string | null;
     variantNameRu?: string | null;
@@ -123,6 +125,24 @@ function withPortion(
 interface StationJob {
   item: TicketItem;
   slots: TicketComboSlot[];
+  /// This station has the line only as one of its dish's extra stations
+  /// (card #176): it gets the paper, and its screen shows the line for
+  /// reading. The main station says when it is ready.
+  shared?: boolean;
+}
+
+/// A line as it stands after a change, for the amendment slip.
+interface AmendedLine {
+  quantity: number;
+  nameSnapshot: string;
+  /// Порция после правки. Её можно поменять на той же строке, и повару
+  /// нужна именно новая: бумага у него на руках, и на ней старая.
+  variantName?: string | null;
+  variantNameRu?: string | null;
+  variantNameTm?: string | null;
+  note: string | null;
+  extras: { nameSnapshot: string }[];
+  comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
 }
 
 /// The longest of several estimates, ignoring the ones nobody made.
@@ -242,7 +262,15 @@ export class KitchenService {
         `${dishCount} dish(es) still print here — move them to another station first`,
       );
     }
-    return this.prisma.kitchenStation.delete({ where: { id } });
+    // Its place as somebody's extra station goes with it (card #176). The
+    // links have no foreign key — they are synced and may arrive before the
+    // station — so nothing would remove them on its own; a link left behind
+    // would only be skipped at print time, but there is no reason to keep it.
+    const [, gone] = await this.prisma.$transaction([
+      this.prisma.dishKitchenStation.deleteMany({ where: { kitchenStationId: id } }),
+      this.prisma.kitchenStation.delete({ where: { id } }),
+    ]);
+    return gone;
   }
 
   /// Two stations sharing a name make the dish-routing picker unusable —
@@ -431,7 +459,7 @@ export class KitchenService {
       // Oldest first: a kitchen queue is a queue.
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
     });
-    return this.buildTickets(ctx.branchId, orders, query.stationId);
+    return this.buildTickets(ctx.branchId, orders, query.stationId, query.includeShared);
   }
 
   /// What this station finished and the floor carried away.
@@ -460,13 +488,15 @@ export class KitchenService {
       orderBy: [{ servedAt: 'desc' }],
       take: query.limit ?? 20,
     });
-    return this.buildTickets(ctx.branchId, orders, query.stationId);
+    return this.buildTickets(ctx.branchId, orders, query.stationId, query.includeShared);
   }
 
   private async buildTickets(
     branchId: string,
     orders: KitchenTicketOrder[],
     stationId?: string,
+    /// Also lines this station has only as a dish's extra station (#176).
+    includeShared = false,
   ) {
     const severalHalls = await this.hasSeveralHalls(branchId);
     const tickets: {
@@ -489,13 +519,13 @@ export class KitchenService {
       /// cooks a ticket in parallel: the guest waits for the slowest dish,
       /// not for all of them end to end.
       prepMinutes: number | null;
-      items: ReturnType<KitchenService['queueLine']>[];
+      items: (ReturnType<KitchenService['queueLine']> & { viewOnly: boolean })[];
     }[] = [];
     for (const order of orders) {
       if (order.items.length === 0) continue;
       const routed = await this.routeToStations(branchId, order.items);
 
-      const items: ReturnType<KitchenService['queueLine']>[] = [];
+      const items: (ReturnType<KitchenService['queueLine']> & { viewOnly: boolean })[] = [];
       for (const item of order.items) {
         const destinations = routed.get(item.id);
         // Routes to no station at all — a bottle of water the kitchen never
@@ -503,9 +533,13 @@ export class KitchenService {
         if (!destinations) continue;
         for (const [lineStationId, job] of destinations) {
           if (stationId && lineStationId !== stationId) continue;
-          items.push(
-            this.queueLine(item, lineStationId, job.slots, linePrepMinutes(item)),
-          );
+          // A screen from before #176 would let a cook mark ready a line
+          // another station is cooking, so it is never shown one.
+          if (job.shared && !includeShared) continue;
+          items.push({
+            ...this.queueLine(item, lineStationId, job.slots, linePrepMinutes(item)),
+            viewOnly: job.shared === true,
+          });
         }
       }
 
@@ -976,6 +1010,8 @@ export class KitchenService {
     order: { orderNumber: number; tableId: string | null },
     item: {
       kitchenStationId: string | null;
+      /// The dish whose extra stations (card #176) are told as well.
+      dishId?: string | null;
       nameSnapshot: string;
       quantity: number;
     },
@@ -983,16 +1019,27 @@ export class KitchenService {
     note?: string | null,
   ): Promise<void> {
     if (!item.kitchenStationId) return;
+    for (const stationId of await this.lineStations(item.kitchenStationId, item.dishId)) {
+      await this.printCancelAt(stationId, order, item, reason, note);
+    }
+  }
 
+  private async printCancelAt(
+    stationId: string,
+    order: { orderNumber: number; tableId: string | null },
+    item: { nameSnapshot: string; quantity: number },
+    reason: string,
+    note?: string | null,
+  ): Promise<void> {
     const station = await this.prisma.kitchenStation.findUnique({
-      where: { id: item.kitchenStationId },
+      where: { id: stationId },
     });
     // A screen station is told by its queue going quiet — the line simply
     // leaves it. Nothing to print, and nothing wrong.
     if (station?.ticketMode === 'SCREEN') return;
     if (!station?.printerIp) {
       this.logger.warn(
-        `Station "${station?.name ?? item.kitchenStationId}" has no printerIp — ` +
+        `Station "${station?.name ?? stationId}" has no printerIp — ` +
           `cancellation of "${item.nameSnapshot}" not printed`,
       );
       return;
@@ -1035,31 +1082,35 @@ export class KitchenService {
   /// ticket went out. Best effort, like every other print.
   async printAmendTicket(
     order: { orderNumber: number; tableId: string | null },
-    before: { kitchenStationId: string | null; quantity: number },
-    after: {
+    before: {
+      kitchenStationId: string | null;
+      /// The dish whose extra stations (card #176) get the change as well.
+      dishId?: string | null;
       quantity: number;
-      nameSnapshot: string;
-      /// Порция после правки. Её можно поменять на той же строке, и повару
-      /// нужна именно новая: бумага у него на руках, и на ней старая.
-      variantName?: string | null;
-      variantNameRu?: string | null;
-      variantNameTm?: string | null;
-      note: string | null;
-      extras: { nameSnapshot: string }[];
-      comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
     },
+    after: AmendedLine,
   ): Promise<void> {
     if (!before.kitchenStationId) return;
+    for (const stationId of await this.lineStations(before.kitchenStationId, before.dishId)) {
+      await this.printAmendAt(stationId, order, before, after);
+    }
+  }
 
+  private async printAmendAt(
+    stationId: string,
+    order: { orderNumber: number; tableId: string | null },
+    before: { quantity: number },
+    after: AmendedLine,
+  ): Promise<void> {
     const station = await this.prisma.kitchenStation.findUnique({
-      where: { id: before.kitchenStationId },
+      where: { id: stationId },
     });
     // As with a cancellation: a screen station sees the new quantity the next
     // time it reads its queue.
     if (station?.ticketMode === 'SCREEN') return;
     if (!station?.printerIp) {
       this.logger.warn(
-        `Station "${station?.name ?? before.kitchenStationId}" has no printerIp — ` +
+        `Station "${station?.name ?? stationId}" has no printerIp — ` +
           `change to "${after.nameSnapshot}" not printed`,
       );
       return;
@@ -1109,6 +1160,56 @@ export class KitchenService {
   /// everything there, which is what most cafes have and expect. With none or
   /// several active stations there is nothing to guess, so those items stay
   /// unrouted rather than print somewhere arbitrary.
+  /// The stations one line prints at: the one stamped on it, then the extra
+  /// stations of its dish (card #176), each once.
+  private async lineStations(primaryId: string, dishId?: string | null): Promise<string[]> {
+    if (!dishId) return [primaryId];
+    const primary = await this.prisma.kitchenStation.findUnique({
+      where: { id: primaryId },
+      select: { branchId: true },
+    });
+    if (!primary) return [primaryId];
+    const extras = (await this.extraStationsOf(primary.branchId, [dishId])).get(dishId) ?? [];
+    return [primaryId, ...extras.filter((id) => id !== primaryId)];
+  }
+
+  /// The extra stations of these dishes (card #176), by dish.
+  ///
+  /// Only stations that still exist and are switched on: a link has no
+  /// foreign key (it is synced, and may arrive before the station it names),
+  /// so one pointing at a station that is gone is simply not a destination.
+  private async extraStationsOf(
+    branchId: string,
+    dishIds: string[],
+  ): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>();
+    const ids = [...new Set(dishIds.filter(Boolean))];
+    if (ids.length === 0) return out;
+    const links = await this.prisma.dishKitchenStation.findMany({
+      where: { branchId, dishId: { in: ids } },
+      select: { dishId: true, kitchenStationId: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (links.length === 0) return out;
+    const live = new Set(
+      (
+        await this.prisma.kitchenStation.findMany({
+          where: {
+            branchId,
+            isActive: true,
+            id: { in: [...new Set(links.map((l) => l.kitchenStationId))] },
+          },
+          select: { id: true },
+        })
+      ).map((s) => s.id),
+    );
+    for (const link of links) {
+      if (!live.has(link.kitchenStationId)) continue;
+      out.set(link.dishId, [...(out.get(link.dishId) ?? []), link.kitchenStationId]);
+    }
+    return out;
+  }
+
   private async soleActiveStationId(branchId: string): Promise<string | null> {
     const active = await this.prisma.kitchenStation.findMany({
       where: { branchId, isActive: true },
@@ -1343,6 +1444,9 @@ async printTicketsFor(
       });
       for (const dish of dishes) stationOfDish.set(dish.id, dish.kitchenStationId);
     }
+    // Where else each dish prints (card #176). A line keeps its main station
+    // and is sent whole to each of these as well.
+    const extrasOf = await this.extraStationsOf(branchId, dishIds);
 
     // Anything still without a home falls back to the sole active station.
     // Computed, not written back — the fallback is a routing decision for this
@@ -1372,7 +1476,14 @@ async printTicketsFor(
           item.kitchenStationId ??
           (item.dishId ? stationOfDish.get(item.dishId) : null) ??
           fallback;
-        if (stationId) destinations.set(stationId, { item, slots: [] });
+        if (stationId) {
+          destinations.set(stationId, { item, slots: [] });
+          for (const extra of item.dishId ? (extrasOf.get(item.dishId) ?? []) : []) {
+            if (!destinations.has(extra)) {
+              destinations.set(extra, { item, slots: [], shared: true });
+            }
+          }
+        }
       } else {
         // Slots whose dish is unknown — the dish was deleted since — ride
         // along with the station taking the most of this combo, so a line is
@@ -1404,6 +1515,22 @@ async printTicketsFor(
             }
           }
         }
+
+        // A slot's dish may print at more stations than its main one (card
+        // #176): each of them gets that slot too. A station already making
+        // part of this combo adds the slot to its own sheet.
+        for (const slot of item.comboSlots) {
+          const extras = [
+            ...new Set(
+              slot.options.flatMap((o) => (o.dishId ? (extrasOf.get(o.dishId) ?? []) : [])),
+            ),
+          ];
+          for (const extra of extras) {
+            const job = destinations.get(extra) ?? { item, slots: [], shared: true };
+            if (!job.slots.includes(slot)) job.slots.push(slot);
+            destinations.set(extra, job);
+          }
+        }
       }
 
       if (destinations.size > 0) routed.set(item.id, destinations);
@@ -1417,7 +1544,18 @@ async printTicketsFor(
       : null;
     const stationOf = (i: { kitchenStationId: string | null }) => i.kitchenStationId ?? fallbackStationId;
 
-    const stationIds = [...new Set(order.items.map(stationOf).filter(Boolean))] as string[];
+    // Each line goes to its own station and to its dish's extra ones (#176).
+    const extrasOf = await this.extraStationsOf(
+      order.branchId,
+      order.items.map((i) => i.dishId ?? '').filter(Boolean),
+    );
+    const stationsOf = (i: { kitchenStationId: string | null; dishId?: string | null }) => {
+      const own = stationOf(i);
+      if (!own) return [];
+      return [own, ...(i.dishId ? (extrasOf.get(i.dishId) ?? []) : []).filter((id) => id !== own)];
+    };
+
+    const stationIds = [...new Set(order.items.flatMap(stationsOf))];
     if (stationIds.length === 0) {
       this.logger.warn(`Order #${order.orderNumber} has no station-routed items — nothing to print`);
       return;
@@ -1439,7 +1577,7 @@ async printTicketsFor(
       : undefined;
 
     for (const station of stations) {
-      const items = order.items.filter((i) => stationOf(i) === station.id);
+      const items = order.items.filter((i) => stationsOf(i).includes(station.id));
       const lang = this.langOf(station);
       const ticket = buildTicket({
         paperWidth: station.paperWidth,

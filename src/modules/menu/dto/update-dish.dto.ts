@@ -15,6 +15,7 @@ import {
   Min,
   ValidateIf,
   ValidateNested,
+  ArrayMaxSize,
 } from 'class-validator';
 import { DishVariantDto } from './dish-variant.dto';
 
@@ -97,6 +98,17 @@ export class UpdateDishDto {
   @ValidateIf((o: UpdateDishDto) => o.kitchenStationId !== undefined)
   @IsUUID()
   kitchenStationId?: string;
+
+  /// Stations that get this dish on paper too, besides its main one (card
+  /// #176) — the grill and the cold kitchen off one burger. The main station
+  /// in this list is ignored.
+  @ApiPropertyOptional({ type: [String], description: 'More stations the whole line prints at' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ArrayUnique()
+  @IsUUID('all', { each: true })
+  extraStationIds?: string[];
 
   @ApiPropertyOptional()
   @IsOptional()

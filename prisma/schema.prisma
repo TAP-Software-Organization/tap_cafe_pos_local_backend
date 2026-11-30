@@ -270,6 +270,7 @@ model Branch {
   extras                  Extra[]
   combos                  Combo[]
   kitchenStations         KitchenStation[]
+  dishKitchenStations     DishKitchenStation[]
   shifts                  Shift[]
   orders                  Order[]
   orderPayments           OrderPayment[]
@@ -2497,4 +2498,25 @@ model StaffPresence {
   @@index([branchId, startedAt], map: "staff_presence_branch_started_idx")
   @@index([userId, startedAt], map: "staff_presence_user_idx")
   @@map("staff_presence")
+}
+
+/// One more station a dish prints at, besides its main one (card #176).
+///
+/// The main station stays `dishes.kitchen_station_id`: the line is cooked
+/// there and its screen says when it is ready. A station named here gets the
+/// whole line on paper as well, and shows it on its screen for reading only.
+/// No relation to Dish or KitchenStation on purpose — both are synced, and a
+/// link may arrive before either (sync contract R2). Synced; parity with
+/// the other backend.
+model DishKitchenStation {
+  dishId           String   @map("dish_id") @db.Uuid
+  kitchenStationId String   @map("kitchen_station_id") @db.Uuid
+  branchId         String   @map("branch_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@id([dishId, kitchenStationId])
+  @@index([kitchenStationId], map: "dish_kitchen_stations_station_idx")
+  @@map("dish_kitchen_stations")
 }
