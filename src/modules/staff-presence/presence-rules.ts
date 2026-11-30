@@ -147,3 +147,16 @@ export function unionMinutes(spans: { start: Date; end: Date }[]): number {
   if (curEnd > curStart) total += curEnd - curStart;
   return total / 60_000;
 }
+
+/** Spans merged where they overlap or touch, in order — a shift as the cloud's table counts it. */
+export function mergeSpans(spans: { start: Date; end: Date }[]): { start: Date; end: Date }[] {
+  const sorted = spans.filter((s) => s.end > s.start).sort((a, b) => a.start.getTime() - b.start.getTime());
+  const out: { start: Date; end: Date }[] = [];
+  for (const s of sorted) {
+    const last = out[out.length - 1];
+    if (last && s.start <= last.end) {
+      if (s.end > last.end) last.end = s.end;
+    } else out.push({ start: s.start, end: s.end });
+  }
+  return out;
+}

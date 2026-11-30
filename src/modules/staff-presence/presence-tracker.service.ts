@@ -68,6 +68,13 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
    * hours; auto tracking waits for a real absence before opening another.
    */
   private readonly checkedOut = new Map<string, Date>();
+  /**
+   * userId → the stretch that hit its 16 hours while the device kept talking.
+   * Its `last_seen_at` keeps being written (every 5 minutes, past `ended_at`)
+   * so a restarted box knows the device never went quiet and does not hand
+   * it another 16 hours.
+   */
+  private readonly held = new Map<string, { id: string; written: Date }>();
   /** socketId → still connected while its role is being looked up. */
   private readonly pending = new Set<string>();
   /** roleId → does it count, and until when we believe it. */
@@ -141,6 +148,8 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
   /** Apply one sign of life. Exposed for tests; callers use {@link touch}. */
   seen(userId: string, branchId: string, at: Date): Promise<void> {
     return this.serial(userId, async () => {
+      // First, so a stretch capped before a restart puts its hold back.
+      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId, at);
       const out = this.checkedOut.get(userId);
       if (out) {
         // «Ушёл» was pressed and the app is still talking to us. Until it has
@@ -150,9 +159,9 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
           return;
         }
         this.checkedOut.delete(userId);
+        this.held.delete(userId);
       }
 
-      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId);
       const step = stepFor(cur, at);
       switch (step.kind) {
         case 'ignore':
@@ -165,6 +174,7 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
           // the stretch there and wait for quiet before opening another.
           await this.close(cur!, step.closeAt);
           this.checkedOut.set(userId, at);
+          this.held.set(userId, { id: cur!.id, written: step.closeAt });
           return;
         case 'restart':
           await this.close(cur!, step.closeAt);
@@ -184,6 +194,7 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
   async checkIn(userId: string, branchId: string, at = new Date()) {
     return this.serial(userId, async () => {
       this.checkedOut.delete(userId);
+      this.held.delete(userId);
       const existing = await this.prisma.staffPresence.findFirst({
         where: { userId, source: 'manual', endedAt: null, deletedAt: null },
         orderBy: { startedAt: 'desc' },
@@ -203,7 +214,7 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
   async checkOut(userId: string, at = new Date()): Promise<{ closed: number }> {
     return this.serial(userId, async () => {
       let closed = 0;
-      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId);
+      const cur = this.open.has(userId) ? this.open.get(userId)! : await this.load(userId, at);
       if (cur) {
         await this.close(cur, at > cur.lastSeenAt ? at : cur.lastSeenAt);
         closed++;
@@ -242,8 +253,10 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
         } else if (now.getTime() - t.startedAt.getTime() > AUTO_MAX_MS) {
           // Past 16 hours with no new sign of life yet: close it at the cap,
           // and keep a device that turns up within the gap from reopening.
-          await this.close(t, capOf(t, t.lastSeenAt));
+          const end = capOf(t, t.lastSeenAt);
+          await this.close(t, end);
           this.checkedOut.set(userId, t.lastSeenAt);
+          this.held.set(userId, { id: t.id, written: end });
         } else if (t.lastSeenAt.getTime() - t.writtenSeenAt.getTime() >= PRESENCE_FLUSH_MS) {
           // updateMany, not update: a box re-bound under us has wiped the row,
           // and a throw here would stop the sweep for everyone, every minute.
@@ -254,6 +267,22 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
           if (count === 0) this.open.delete(userId);
           else t.writtenSeenAt = t.lastSeenAt;
         }
+      });
+    }
+
+    // Devices still talking after their 16 hours: keep the capped row's last
+    // sign of life current, so the hold survives a restart; drop it once quiet.
+    for (const [userId, h] of [...this.held]) {
+      await this.serial(userId, async () => {
+        const last = this.checkedOut.get(userId);
+        if (!last || now.getTime() - last.getTime() > PRESENCE_GAP_MS) {
+          this.held.delete(userId);
+          return;
+        }
+        if (last.getTime() - h.written.getTime() < PRESENCE_FLUSH_MS) return;
+        const { count } = await this.prisma.staffPresence.updateMany({ where: { id: h.id }, data: { lastSeenAt: last } });
+        if (count === 0) this.held.delete(userId);
+        else h.written = last;
       });
     }
 
@@ -290,11 +319,29 @@ export class PresenceTracker implements OnModuleInit, OnModuleDestroy {
 
   // ---------------------------------------------------------------- internals
 
-  private async load(userId: string): Promise<Tracked | null> {
+  private async load(userId: string, at: Date): Promise<Tracked | null> {
     const row = await this.prisma.staffPresence.findFirst({
       where: { userId, source: 'auto', endedAt: null, deletedAt: null },
       orderBy: { startedAt: 'desc' },
     });
+    if (!row) {
+      // Nothing open. If the last stretch ended at its 16-hour cap and the
+      // device was still talking within the gap (the hold writes that into
+      // `last_seen_at`), the hold was on when the box went down: keep it.
+      const last = await this.prisma.staffPresence.findFirst({
+        where: { userId, source: 'auto', deletedAt: null },
+        orderBy: { startedAt: 'desc' },
+      });
+      if (
+        last?.endedAt &&
+        last.endedAt.getTime() - last.startedAt.getTime() === AUTO_MAX_MS &&
+        at.getTime() - last.lastSeenAt.getTime() <= PRESENCE_GAP_MS &&
+        !this.checkedOut.has(userId)
+      ) {
+        this.checkedOut.set(userId, last.lastSeenAt);
+        this.held.set(userId, { id: last.id, written: last.lastSeenAt });
+      }
+    }
     const t = row
       ? {
           id: row.id,

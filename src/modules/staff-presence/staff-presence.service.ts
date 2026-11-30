@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { PresenceTracker } from './presence-tracker.service';
-import { AUTO_MAX_MS, PRESENCE_GAP_MS, unionMinutes } from './presence-rules';
+import { AUTO_MAX_MS, mergeSpans, PRESENCE_GAP_MS, unionMinutes } from './presence-rules';
 
 const ymdIn = (tz: string, at: Date) =>
   new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
@@ -109,11 +109,12 @@ export class StaffPresenceService {
       const cap = new Date(r.startedAt.getTime() + AUTO_MAX_MS);
       return end < cap ? end : cap;
     };
-    const minutes = unionMinutes(
-      recent
-        .filter((r) => !replaced.has(r.id) && !r.deletedAt && ymdIn(tz, r.startedAt) === today)
-        .map((r) => ({ start: r.startedAt, end: endOf(r) })),
+    // Merged first, then by the day each shift started — exactly the cloud's
+    // rule: a «Пришёл» at 00:05 inside a shift begun at 23:50 is yesterday's.
+    const shifts = mergeSpans(
+      recent.filter((r) => !replaced.has(r.id) && !r.deletedAt).map((r) => ({ start: r.startedAt, end: endOf(r) })),
     );
+    const minutes = unionMinutes(shifts.filter((sh) => ymdIn(tz, sh.start) === today));
     return {
       onShift: live.length > 0,
       since: live[0]?.startedAt.toISOString() ?? null,

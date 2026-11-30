@@ -242,6 +242,28 @@ describe('PresenceTracker (card #171)', () => {
     expect(rows()[1]).toMatchObject({ startedAt: at(72 * H + 20), endedAt: null });
   });
 
+  // Re-review 30 Nov 2026: after a restart the device left signed in got another 16 hours.
+  it('the hold after 16 hours survives a box restart while the device keeps talking', async () => {
+    const H = 60;
+    await tracker.socketConnected('s1', U, B, WAITER_ROLE, at(0));
+    for (let m = 1; m <= 20 * H; m += 5) await tracker.sweep(at(m));
+    expect(rows()).toHaveLength(1);
+    // The hold keeps the capped row's last sign of life current (ended_at stays at the cap).
+    expect(rows()[0].endedAt).toEqual(at(16 * H));
+    expect(at(20 * H).getTime() - rows()[0].lastSeenAt.getTime()).toBeLessThanOrEqual(PRESENCE_GAP_MS);
+    // The box restarts; the phone reconnects at once and keeps talking.
+    const again = new PresenceTracker(prisma as any);
+    await again.socketConnected('s2', U, B, WAITER_ROLE, at(20 * H + 2));
+    for (let m = 20 * H + 3; m <= 30 * H; m += 5) await again.sweep(at(m));
+    expect(rows()).toHaveLength(1);
+    // Quiet for longer than the gap, then back: a new stretch.
+    again.socketDisconnected('s2', at(30 * H));
+    await again.sweep(at(30 * H + 1));
+    const third = new PresenceTracker(prisma as any);
+    await third.seen(U, B, at(30 * H + 20));
+    expect(rows()).toHaveLength(2);
+  });
+
   it('a stretch left open past 16 hours by a restart is closed at 16 hours', async () => {
     const old = { id: randomUUID(), branchId: B, userId: 'u2', source: 'auto', startedAt: at(0), lastSeenAt: at(40 * 60), endedAt: null, deletedAt: null, replacesId: null };
     rows().push(old);

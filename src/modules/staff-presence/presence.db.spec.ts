@@ -100,6 +100,14 @@ withDb('staff presence on Postgres', () => {
     const gone = await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('21:00'), lastSeenAt: local('22:00'), endedAt: local('22:00'), source: 'auto' } });
     await prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: gone.startedAt, lastSeenAt: gone.lastSeenAt, endedAt: gone.endedAt, source: 'edited', replacesId: gone.id, deletedAt: now, note: 'не работал' } });
     expect((await svc.me(user, now)).todayMinutes).toBe(8 * 60 + 60);
+    // A shift begun yesterday at 23:50 with a «Пришёл» at 00:05 today is yesterday's, as in the cloud.
+    const prev = new Date(local('12:00').getTime() - 24 * 3_600_000);
+    const yday = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(prev);
+    const night = await prisma.user.create({ data: { tenantId: (await prisma.branch.findUniqueOrThrow({ where: { id: branchId } })).tenantId, phone: `+9936${Date.now().toString().slice(-7)}6`, username: 'Gülnar' } });
+    await prisma.staffPresence.create({ data: { branchId, userId: night.id, startedAt: new Date(`${yday}T23:50:00+05:00`), lastSeenAt: local('08:00'), endedAt: local('08:00'), source: 'auto' } });
+    await prisma.staffPresence.create({ data: { branchId, userId: night.id, startedAt: local('00:05'), lastSeenAt: local('08:00'), endedAt: local('08:00'), source: 'manual' } });
+    await prisma.staffPresence.create({ data: { branchId, userId: night.id, startedAt: local('10:00'), lastSeenAt: local('11:00'), endedAt: local('11:00'), source: 'auto' } });
+    expect((await svc.me(night.id, now)).todayMinutes).toBe(60);
     // One correction per box row.
     await expect(
       prisma.staffPresence.create({ data: { branchId, userId: user, startedAt: local('09:00'), lastSeenAt: local('09:00'), source: 'edited', replacesId: box.id } }),
