@@ -455,7 +455,9 @@ export class OrdersService {
   /// the whole charge while the percent is 0 («not set», as every branch was
   /// before #172) — so an older app keeps showing what it always did.
   /// `serviceCollected` and `waiterShare` are there for an app that wants both.
-  /// «Today» is the branch's calendar day, not the box process's.
+  /// «Today» is the branch's calendar day, not the box process's, and an order
+  /// belongs to the day it was opened (created_at), as in the cabinet's
+  /// reports: a bill opened at 23:50 and closed at 00:20 is yesterday's in both.
   ///
   /// Summed on the server because the history screen is paged; adding up the
   /// page in hand would report a fraction of a shift and look like the truth.
@@ -475,11 +477,11 @@ export class OrdersService {
       { orders: number; ordersToday: number; collected: string; collectedToday: string; turnover: string; turnoverToday: string }[]
     >`
       SELECT COUNT(*)::int AS orders,
-             (COUNT(*) FILTER (WHERE o.closed_at >= ${startOfToday}))::int AS "ordersToday",
+             (COUNT(*) FILTER (WHERE o.created_at >= ${startOfToday}))::int AS "ordersToday",
              COALESCE(SUM(${Prisma.raw(EARNED_SERVICE_SQL)}), 0)::numeric(12,2)::text AS collected,
-             COALESCE(SUM(${Prisma.raw(EARNED_SERVICE_SQL)}) FILTER (WHERE o.closed_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "collectedToday",
+             COALESCE(SUM(${Prisma.raw(EARNED_SERVICE_SQL)}) FILTER (WHERE o.created_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "collectedToday",
              COALESCE(SUM(o.total), 0)::numeric(12,2)::text AS turnover,
-             COALESCE(SUM(o.total) FILTER (WHERE o.closed_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "turnoverToday"
+             COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "turnoverToday"
       FROM orders o
       ${Prisma.raw(REFUNDS_JOIN)}
       WHERE o.branch_id = ${ctx.branchId}::uuid AND o.order_status = 'CLOSED' ${mine}`;

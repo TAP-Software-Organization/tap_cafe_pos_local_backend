@@ -24,6 +24,7 @@ withDb('earnings on Postgres', () => {
     const tenant = await prisma.tenant.create({ data: { name: `Earn ${tag}` } });
     const branch = await prisma.branch.create({ data: { tenantId: tenant.id, name: 'B', waiterServiceSharePercent: 30, timezone: 'Asia/Ashgabat' } });
     ids.branch = branch.id;
+    ids.tenant = tenant.id;
     const waiter = await prisma.role.upsert({ where: { name: 'WAITER' }, update: {}, create: { name: 'WAITER', scope: 'BRANCH' } as never });
     ids.role = waiter.id;
     const mk = (i: number) => prisma.user.create({ data: { tenantId: tenant.id, phone: `+9936${tag}${i}`, username: `u${i}${tag}` } as never });
@@ -54,9 +55,20 @@ withDb('earnings on Postgres', () => {
     expect(r.today).toEqual(r.allTime);
   });
 
+  it('puts a late bill on the day it was opened, as the cabinet does', async () => {
+    // Opened yesterday, closed just now: in allTime, not in today.
+    await prisma.order.create({
+      data: { tenantId: ids.tenant, branchId: ids.branch, orderNumber: 99, orderType: 'DINE_IN', orderStatus: 'CLOSED',
+        createdAt: new Date(Date.now() - 36 * 3600_000), closedAt: new Date(), servedBy: ids.a, taxTotal: 1, total: 10 } as never,
+    });
+    const r = await svc.earnings({ branchId: ids.branch, userId: ids.a, roleId: ids.role } as never);
+    expect(r.allTime).toMatchObject({ orders: 3, serviceCollected: '12.50' });
+    expect(r.today).toMatchObject({ orders: 2, serviceCollected: '11.50' });
+  });
+
   it('shows the whole charge while the percent is not set', async () => {
     await prisma.branch.update({ where: { id: ids.branch }, data: { waiterServiceSharePercent: 0 } });
     const r = await svc.earnings({ branchId: ids.branch, userId: ids.a, roleId: ids.role } as never);
-    expect(r.allTime).toMatchObject({ serviceCharge: '11.50', serviceCollected: '11.50', waiterShare: '0.00' });
+    expect(r.today).toMatchObject({ serviceCharge: '11.50', serviceCollected: '11.50', waiterShare: '0.00' });
   });
 });
