@@ -1,13 +1,15 @@
 # Zakazet box backup. Run by the "Zakazet Box Backup" scheduled task every 3 hours
 # and by update-box.ps1 before every update.
 # Dumps the box database (pg_dump custom format), checks the dump is readable,
-# keeps 14 days, copies the machine's own files (.env, sync-config.json, licence)
+# keeps every dump of the last 2 days plus the newest dump of each day for a week,
+# copies the machine's own files (.env, sync-config.json, licence)
 # next to it, and optionally mirrors everything to a second disk / USB ($CopyTo).
 # Exit code 0 = backup written and checked.
 param(
   [string]$BackupDir = 'C:\tap\backups',
   [string]$CopyTo    = '',          # e.g. 'D:\ZakazetBackup' - empty = no second copy
-  [int]$KeepDays     = 14
+  [int]$KeepDays      = 2,       # every dump (8 a day) this many days back
+  [int]$KeepDailyDays = 7        # then one dump per day (the newest) up to this many days
 )
 # Continue, not Stop: PowerShell 5 turns any stderr line of pg_dump/docker into a fatal error.
 # Failures are caught by exit codes and explicit throws below.
@@ -64,8 +66,16 @@ try {
     if (Test-Path $src) { Copy-Item $src (Join-Path $BackupDir "$f.latest") -Force }
   }
 
-  Get-ChildItem $BackupDir -Filter 'pos_local-*.dump' |
-    Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$KeepDays) } | Remove-Item -Force
+  # Retention: ~16 dumps of the last 2 days + 5 daily ones. A mistake noticed on Monday
+  # (a deleted dish, a wrong stock count on Friday) still has a point to go back to.
+  $now = Get-Date; $daily = @{}
+  foreach ($f in (Get-ChildItem $BackupDir -Filter 'pos_local-*.dump' | Sort-Object LastWriteTime -Descending)) {
+    $age = ($now - $f.LastWriteTime).TotalDays
+    if ($age -le $KeepDays) { continue }
+    $day = $f.LastWriteTime.ToString('yyyy-MM-dd')
+    if ($age -le $KeepDailyDays -and -not $daily.ContainsKey($day)) { $daily[$day] = $true; continue }
+    Remove-Item $f.FullName -Force
+  }
 
   if ($CopyTo -and (Test-Path (Split-Path $CopyTo -Qualifier))) {
     New-Item -ItemType Directory -Force -Path $CopyTo | Out-Null

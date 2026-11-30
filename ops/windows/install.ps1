@@ -57,7 +57,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tBoot, $tRepeat -Settings $settings -Principal $principal | Out-Null
 Ok "task '$taskName': starts at boot, keeps the box running"
 
-# 4. Backups every 3 hours, kept 14 days
+# 4. Backups every 3 hours: all of the last 2 days + one a day for a week
 $bName = 'Zakazet Box Backup'
 Unregister-ScheduledTask -TaskName $bName -Confirm:$false -ErrorAction SilentlyContinue
 $bArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SetupDir\backup-box.ps1`" -BackupDir `"$BackupDir`""
@@ -66,7 +66,7 @@ $bAction  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $bArgs
 $bTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddHours(3) -RepetitionInterval (New-TimeSpan -Hours 3) -RepetitionDuration (New-TimeSpan -Days 3650)
 $bSet     = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $bName -Action $bAction -Trigger $bTrigger -Settings $bSet -Principal $principal | Out-Null
-Ok "task '$bName': every 3 hours into $BackupDir$(if ($CopyTo) { " + copy to $CopyTo" })"
+Ok "task '$bName': every 3 hours into $BackupDir (2 days + 1/day for 7 days)$(if ($CopyTo) { " + copy to $CopyTo" })"
 
 # 5. Firewall: tills, phones and KDS on the cafe LAN reach port 3000.
 #    Any profile: a LAN card without a gateway is an "Unidentified network" = Public profile.
