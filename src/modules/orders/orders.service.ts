@@ -2250,9 +2250,23 @@ export class OrdersService {
       httpFail(400, 'This branch has no open shift right now — flag down a staff member');
     }
 
+    // Заказ «с собой» и доставка за стол не садятся: гость у стойки ждёт
+    // пакет, а не занимает место в зале. Стол нужен только чтобы найти
+    // филиал, и дальше о нём речи нет — ни в заказе, ни в его занятости,
+    // ни в правиле «один активный заказ на стол».
+    const orderType = dto.orderType ?? 'DINE_IN';
+    const atTable = orderType === 'DINE_IN';
+    // То же правило, что и на кассе: доставка без адреса — это не заказ, а
+    // загадка для курьера.
+    if (orderType === 'DELIVERY' && !dto.deliveryAddress?.trim()) {
+      httpFail(400, 'deliveryAddress is required for a DELIVERY order');
+    }
+
     // One active order per table: add the guest's items to the table's live
     // order if it already has one, otherwise open a fresh PENDING order.
-    const existing = await this.findActiveOrderForTable(table.id);
+    // Только для заказа в зале: пакет с собой не должен дописываться в чужой
+    // счёт за столом, с которого его заказали.
+    const existing = atTable ? await this.findActiveOrderForTable(table.id) : null;
     let orderId: string;
     const isNew = existing === null;
     if (existing) {
@@ -2262,11 +2276,13 @@ export class OrdersService {
         const order = await this.insertNewOrder(shift!, {
           tenantId: branch.tenantId,
           branchId,
-          tableId: table.id,
-          orderType: 'DINE_IN',
+          tableId: atTable ? table.id : null,
+          orderType,
           orderStatus: 'PENDING',
           customerName: dto.customerName,
           customerPhone: dto.customerPhone,
+          deliveryAddress:
+            orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
           note: dto.note,
           createdBy: null,
         });
@@ -2277,7 +2293,9 @@ export class OrdersService {
         // Race with another submission for this table — fall back to whichever
         // order won the single-active-order slot and add the items to it.
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-          const active = await this.findActiveOrderForTable(table.id);
+          // Гонка за единственный активный заказ стола бывает только у
+          // заказа в зале: у «с собой» этого слота нет.
+          const active = atTable ? await this.findActiveOrderForTable(table.id) : null;
           if (!active) throw err;
           orderId = active.id;
         } else {
@@ -2299,7 +2317,7 @@ export class OrdersService {
 
     await this.recomputeTotals(orderId);
     const created = await this.findOwned(orderId, branchId);
-    await this.tables.markOccupied(table.id);
+    if (atTable) await this.tables.markOccupied(table.id);
 
     // Not for the guest's own items — those wait for a waiter to accept them.
     // This is here for the case where the order already had accepted items
