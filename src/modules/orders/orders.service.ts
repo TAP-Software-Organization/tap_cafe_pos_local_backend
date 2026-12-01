@@ -1,5 +1,5 @@
 import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
@@ -163,7 +163,9 @@ type ListedOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
 /// All three are computed from columns the client already receives, but
 /// working them out is a precedence question with a right answer — leaving it
 /// to three separate apps is how they come to disagree.
-function withItemStatus<T extends { items: OrderItemRow[] } & CourierDueSource>(order: T) {
+function withItemStatus<
+  T extends { items: OrderItemRow[]; orderStatus: OrderStatus } & CourierDueSource,
+>(order: T) {
   return {
     ...withCourierDue(order),
     // An order can be OPEN and still be waiting for someone here to take it.
@@ -172,9 +174,19 @@ function withItemStatus<T extends { items: OrderItemRow[] } & CourierDueSource>(
     // sync is exactly that — on the server that took it the order is finished
     // and paid, and here not one of its dishes has been agreed to. Screens
     // showed the raw status and read "OPEN" as "dealt with".
-    awaitingAcceptance: order.items.some(
-      (item) => item.lockedAt === null && item.cancelledAt === null,
-    ),
+    // A settled order is waiting for nobody. A bill that was closed, or an
+    // order that came off, can still hold lines nothing ever locked — a guest
+    // adding from the app onto an order that was already finished — and this
+    // used to report them as an order awaiting acceptance. The till paints
+    // that badge before it looks at the status, so a paid bill read "waiting
+    // to be accepted" with no way to accept anything, because the accept
+    // action only exists while the order is PENDING.
+    awaitingAcceptance:
+      order.orderStatus !== 'CLOSED' &&
+      order.orderStatus !== 'CANCELLED' &&
+      order.items.some(
+        (item) => item.lockedAt === null && item.cancelledAt === null,
+      ),
     // The image row is joined only to build the URL; the client has no use
     // for the folder and extension it was assembled from.
     items: order.items.map(({ image, ...item }) => ({
