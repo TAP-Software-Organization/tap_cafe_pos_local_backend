@@ -6,7 +6,7 @@ import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
 import { billDiscount } from './bill-discount-share';
-import { priceOrder } from './order-pricing';
+import { priceOrder, serviceTaxPercentFor } from './order-pricing';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { PublicQuoteDto } from './dto/public-quote.dto';
@@ -2431,7 +2431,12 @@ export class OrdersService {
         ? await this.bookingCharge(ctx.branchId, dto.tableId)
         : null;
 
-    const taxPercent = branch.serviceTaxPercent ?? 0;
+    // A quote with no type named is a dine-in basket: that is what the till
+    // sends when the cashier has not said otherwise.
+    const taxPercent = serviceTaxPercentFor(
+      dto.orderType ?? 'DINE_IN',
+      branch.serviceTaxPercent,
+    );
     const pricing = priceOrder({
       subtotal,
       applied,
@@ -2954,7 +2959,13 @@ export class OrdersService {
           });
         }
 
-        const taxPercent = order.taxPercent ?? branch.serviceTaxPercent ?? 0;
+        // Not `order.taxPercent ?? …`: a delivery that carried a service
+        // charge from before this rule has to lose it on the next repricing,
+        // not keep it because it is already written on the order.
+        const taxPercent = serviceTaxPercentFor(
+          order.orderType,
+          branch.serviceTaxPercent,
+        );
         const serviceChargeApplied = taxPercent > 0 ? taxPercent : null;
         // The same arithmetic the till is answered with when it prices a
         // basket that has not been sent (`POST /orders/quote`). One function,

@@ -39,6 +39,25 @@ export interface OrderPricing {
   total: Prisma.Decimal;
 }
 
+/// What the service charge is for this order, given what the branch charges.
+///
+/// Service is paid for being waited on at a table. A courier run and a bag
+/// handed over the counter are not that — nobody laid the table, carried the
+/// plates or cleared them — and a guest charged ten per cent "за
+/// обслуживание" on a delivery is being charged for something that did not
+/// happen. Both now come to the branch's figure only when the guest is
+/// sitting in the room.
+///
+/// Lives here beside the arithmetic it feeds, so the quote the till reads out
+/// and the bill the guest pays cannot answer this differently.
+export function serviceTaxPercentFor(
+  orderType: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY',
+  branchPercent: number | null | undefined,
+): number {
+  if (orderType === 'TAKEAWAY' || orderType === 'DELIVERY') return 0;
+  return branchPercent ?? 0;
+}
+
 export function priceOrder(input: OrderPricingInput): OrderPricing {
   const subtotal = round2(input.subtotal);
 
