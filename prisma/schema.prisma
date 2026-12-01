@@ -264,6 +264,7 @@ model Branch {
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   halls                   Hall[]
+  serviceCharges          ServiceCharge[]
   categories              Category[]
   dishes                  Dish[]
   extras                  Extra[]
@@ -2387,4 +2388,39 @@ model StockMovement {
   @@unique([sourceKind, sourceId, sourceSeq, productId], map: "stock_movements_source_key")
   @@index([branchId, productId, storagePlaceId], map: "stock_movements_balance_idx")
   @@map("stock_movements")
+}
+
+/// Что филиал берёт деньги за, кроме еды: VIP-комната, пробковый сбор,
+/// сервировка.
+///
+/// Цена читается по [chargeType]: FIXED — это [amount] манат, PERCENT — это
+/// [amount] процентов от еды в счёте. Процент филиала за обслуживание живёт
+/// отдельно, на самом филиале; этот список рядом с ним, а не вместо него.
+///
+/// [hallId] делает услугу автоматической: услуга с залом попадает в каждый
+/// заказ за столом этого зала, услуга без зала добавляется только руками.
+/// Это обычный id, а не внешний ключ: `halls` синкается, и ключ парковал бы
+/// услугу, приехавшую раньше своего зала (R4 контракта синка).
+model ServiceCharge {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String    @map("branch_id") @db.Uuid
+  name       String    @db.VarChar(120)
+  nameRu     String?   @map("name_ru") @db.VarChar(120)
+  nameTm     String?   @map("name_tm") @db.VarChar(120)
+  nameTr     String?   @map("name_tr") @db.VarChar(120)
+  /// FIXED | PERCENT (CHECK в миграции)
+  chargeType String    @default("FIXED") @map("charge_type") @db.VarChar(16)
+  amount     Decimal   @default(0) @db.Decimal(10, 2)
+  hallId     String?   @map("hall_id") @db.Uuid
+  isActive   Boolean   @default(true) @map("is_active")
+  sortOrder  Int       @default(0) @map("sort_order")
+  deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, sortOrder], map: "service_charges_branch_sort_idx")
+  @@index([hallId], map: "service_charges_hall_idx")
+  @@map("service_charges")
 }

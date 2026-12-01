@@ -1,0 +1,134 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import {
+  IsBoolean,
+  IsIn,
+  IsInt,
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Length,
+  Max,
+  Min,
+} from 'class-validator';
+
+/// How a charge's price is read. A checked string rather than an enum, for
+/// the reason the column is one: a later kind of price should not be a value
+/// an older box fails on.
+export const SERVICE_CHARGE_TYPES = ['FIXED', 'PERCENT'] as const;
+export type ServiceChargeType = (typeof SERVICE_CHARGE_TYPES)[number];
+
+/// A new thing the branch charges for besides the food.
+export class CreateServiceChargeDto {
+  @ApiProperty({ example: 'VIP room', maxLength: 120 })
+  @IsString()
+  @Length(1, 120)
+  name!: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameTm?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameTr?: string;
+
+  @ApiProperty({ enum: SERVICE_CHARGE_TYPES })
+  @IsIn(SERVICE_CHARGE_TYPES)
+  chargeType!: ServiceChargeType;
+
+  /// Manat for FIXED, per cent of the food for PERCENT. The hundred cap is
+  /// checked against the type in the service, not here: a DTO cannot see one
+  /// field from another's validator.
+  @ApiProperty({ example: 200 })
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  amount!: number;
+
+  /// The hall this is charged for. Set, and every order at a table in that
+  /// hall carries it; left out, and it is only ever added by hand.
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  hallId?: string;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+
+  @ApiPropertyOptional({ default: 0 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  sortOrder?: number;
+}
+
+/// Everything about a charge can be changed, and only what is sent is.
+/// `hallId: null` unhooks it from its hall and makes it a manual one again.
+export class UpdateServiceChargeDto {
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  name?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameRu?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameTm?: string;
+
+  @ApiPropertyOptional({ maxLength: 120 })
+  @IsOptional()
+  @IsString()
+  @Length(1, 120)
+  nameTr?: string;
+
+  @ApiPropertyOptional({ enum: SERVICE_CHARGE_TYPES })
+  @IsOptional()
+  @IsIn(SERVICE_CHARGE_TYPES)
+  chargeType?: ServiceChargeType;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  amount?: number;
+
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID()
+  hallId?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10000)
+  sortOrder?: number;
+}

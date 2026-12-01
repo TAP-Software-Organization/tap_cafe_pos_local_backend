@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import {
@@ -24,6 +24,10 @@ import {
   ReceiptStylesMap,
   UpdateBranchSettingsDto,
 } from './dto/update-settings.dto';
+import {
+  CreateServiceChargeDto,
+  UpdateServiceChargeDto,
+} from './dto/service-charge.dto';
 
 /// The styling column as the receipt builder wants it.
 ///
@@ -428,5 +432,113 @@ export class SettingsService {
     // the new rate up on its next edit and a settled one keeps what it was
     // charged.
     return this.get(ctx);
+  }
+
+  /// Что филиал берёт деньги за, кроме еды.
+  ///
+  /// The branch's own list — a VIP room, a corkage, a table setting. Deleted
+  /// ones are left out rather than removed: an order that already carries
+  /// one keeps its own snapshot of the name and the price, and this only
+  /// decides what the pickers offer.
+  async serviceCharges(ctx: RequestContext) {
+    const rows = await this.prisma.serviceCharge.findMany({
+      where: { branchId: ctx.branchId, deletedAt: null },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      nameRu: row.nameRu,
+      nameTm: row.nameTm,
+      nameTr: row.nameTr,
+      chargeType: row.chargeType,
+      amount: row.amount.toFixed(2),
+      hallId: row.hallId,
+      isActive: row.isActive,
+      sortOrder: row.sortOrder,
+    }));
+  }
+
+  async createServiceCharge(ctx: RequestContext, dto: CreateServiceChargeDto) {
+    this.assertChargeFits(dto.chargeType, dto.amount);
+    await this.assertHallIsOurs(ctx, dto.hallId ?? null);
+    const row = await this.prisma.serviceCharge.create({
+      data: {
+        branchId: ctx.branchId,
+        name: dto.name.trim(),
+        nameRu: dto.nameRu?.trim() || null,
+        nameTm: dto.nameTm?.trim() || null,
+        nameTr: dto.nameTr?.trim() || null,
+        chargeType: dto.chargeType,
+        amount: new Prisma.Decimal(dto.amount),
+        hallId: dto.hallId ?? null,
+        isActive: dto.isActive ?? true,
+        sortOrder: dto.sortOrder ?? 0,
+      },
+    });
+    return { id: row.id };
+  }
+
+  async updateServiceCharge(ctx: RequestContext, id: string, dto: UpdateServiceChargeDto) {
+    const current = await this.ourServiceCharge(ctx, id);
+    // Checked against what the row will be, not what was sent: switching a
+    // 200-manat charge to a percentage without naming a new amount would
+    // otherwise save 200 per cent.
+    this.assertChargeFits(
+      dto.chargeType ?? current.chargeType,
+      dto.amount ?? Number(current.amount),
+    );
+    if ('hallId' in dto) await this.assertHallIsOurs(ctx, dto.hallId ?? null);
+
+    await this.prisma.serviceCharge.update({
+      where: { id },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.nameRu !== undefined ? { nameRu: dto.nameRu.trim() || null } : {}),
+        ...(dto.nameTm !== undefined ? { nameTm: dto.nameTm.trim() || null } : {}),
+        ...(dto.nameTr !== undefined ? { nameTr: dto.nameTr.trim() || null } : {}),
+        ...(dto.chargeType !== undefined ? { chargeType: dto.chargeType } : {}),
+        ...(dto.amount !== undefined ? { amount: new Prisma.Decimal(dto.amount) } : {}),
+        ...('hallId' in dto ? { hallId: dto.hallId ?? null } : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
+      },
+    });
+    return { ok: true };
+  }
+
+  /// Dropped from the list, not from the database: see [serviceCharges].
+  async removeServiceCharge(ctx: RequestContext, id: string) {
+    await this.ourServiceCharge(ctx, id);
+    await this.prisma.serviceCharge.update({
+      where: { id },
+      data: { deletedAt: new Date() },
+    });
+    return { ok: true };
+  }
+
+  private async ourServiceCharge(ctx: RequestContext, id: string) {
+    const row = await this.prisma.serviceCharge.findFirst({
+      where: { id, branchId: ctx.branchId, deletedAt: null },
+    });
+    if (!row) throw new NotFoundException('Service charge not found');
+    return row;
+  }
+
+  private assertChargeFits(chargeType: string, amount: number) {
+    if (chargeType === 'PERCENT' && amount > 100) {
+      throw new BadRequestException('A percentage charge cannot be over 100');
+    }
+  }
+
+  /// A charge may only be hooked to a hall of this branch. Without the check
+  /// a hall id from another cafe would be saved and quietly never match.
+  private async assertHallIsOurs(ctx: RequestContext, hallId: string | null) {
+    if (hallId === null) return;
+    const hall = await this.prisma.hall.findFirst({
+      where: { id: hallId, branchId: ctx.branchId },
+      select: { id: true },
+    });
+    if (!hall) throw new NotFoundException('Hall not found');
   }
 }

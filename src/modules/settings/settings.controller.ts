@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Patch, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -7,6 +7,10 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import { SetBranchHoursDto } from './dto/branch-hours.dto';
 import { UpdateBranchSettingsDto } from './dto/update-settings.dto';
+import {
+  CreateServiceChargeDto,
+  UpdateServiceChargeDto,
+} from './dto/service-charge.dto';
 import { SettingsService } from './settings.service';
 import { PrinterTestDto } from '../kitchen/dto/printer-test.dto';
 
@@ -74,5 +78,44 @@ export class SettingsController {
   })
   update(@CurrentContext() ctx: RequestContext, @Body() dto: UpdateBranchSettingsDto) {
     return this.settingsService.update(ctx, dto);
+  }
+
+  /// Что филиал берёт деньги за, кроме еды: VIP-комната, пробковый сбор,
+  /// сервировка. Reading it takes no more than reading an order — the till
+  /// needs the list wherever a bill is built — while changing it is a
+  /// settings change like any other.
+  @Get('service-charges')
+  @RequirePermission('orders.view')
+  @ApiOperation({ summary: "What this branch charges for besides the food" })
+  serviceCharges(@CurrentContext() ctx: RequestContext) {
+    return this.settingsService.serviceCharges(ctx);
+  }
+
+  @Post('service-charges')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Add a charge' })
+  createServiceCharge(
+    @CurrentContext() ctx: RequestContext,
+    @Body() dto: CreateServiceChargeDto,
+  ) {
+    return this.settingsService.createServiceCharge(ctx, dto);
+  }
+
+  @Patch('service-charges/:id')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Change a charge' })
+  updateServiceCharge(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateServiceChargeDto,
+  ) {
+    return this.settingsService.updateServiceCharge(ctx, id, dto);
+  }
+
+  @Delete('service-charges/:id')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Drop a charge from the list' })
+  removeServiceCharge(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.settingsService.removeServiceCharge(ctx, id);
   }
 }
