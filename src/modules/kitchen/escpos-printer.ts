@@ -1409,6 +1409,13 @@ export interface ReceiptParams {
   promotions?: AppliedPromotion[];
   serviceCharge: string;
   serviceChargePercent: number;
+
+  /// Услуги филиала на этой бумаге: VIP-комната, пробковый сбор, «Персонал —
+  /// минус 20%». Каждая своей строкой, по той же причине, по какой её имеет
+  /// плата за сервис: гость не должен выводить, за что с него взяли, из
+  /// разницы между итогом и едой. Подпись приходит уже готовой — название
+  /// услуги на языке этого принтера и ставка, если она процентная.
+  services?: { label: string; amount: string; isDiscount?: boolean }[];
   total: string;
   currency: string;
   /// The waiter who served the order. A delivery has none — what the order
@@ -1550,6 +1557,15 @@ export function composeReceipt(params: ReceiptParams): {
   }
   if (Number(params.bookingFee ?? 0) > 0) {
     summary.push([word('booking', lang), params.bookingFee!]);
+  }
+  // После платы за сервис и поездки: это тоже «сверх еды», и читается оно
+  // в том же месте. Скидочная — со знаком минус, как строка акции выше.
+  for (const service of params.services ?? []) {
+    if (Number(service.amount) <= 0) continue;
+    summary.push([
+      service.label,
+      service.isDiscount ? `-${service.amount}` : service.amount,
+    ]);
   }
 
   sheet.add(null, tableMergeRule(L));

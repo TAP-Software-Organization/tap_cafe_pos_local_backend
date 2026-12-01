@@ -1539,6 +1539,48 @@ export class OrdersService {
     // one of them.
     const bookingFee = whole ? money(order.bookingFee) : ZERO;
 
+    // Услуги филиала на этой бумаге.
+    //
+    // Процентная следует за едой этого счёта, как и процент за обслуживание:
+    // стол, который платит за половину заказа, получает половину «минус 20%».
+    // Услуга суммой — только на бумаге, которая закрывает заказ целиком, по
+    // той же причине, по какой так считается плата за бронь: половины
+    // VIP-комнаты не бывает.
+    //
+    // Без этого счёт печатался без них вовсе: гостю с VIP-комнатой за 200
+    // выдавали бумагу на стоимость еды, а в кассе заказ числился на 200
+    // больше.
+    const taxable = subtotal.sub(discountTotal);
+    const services = order.serviceCharges
+      .map((sc) => ({
+        row: sc,
+        amount:
+          sc.chargeType === 'PERCENT'
+            ? round2(taxable.mul(money(sc.amount)).div(100))
+            : whole
+              ? money(sc.amount)
+              : ZERO,
+      }))
+      .filter((sc) => sc.amount.gt(0));
+
+    const serviceCharges = round2(
+      sumMoney(services.filter((s) => s.row.direction !== 'DISCOUNT').map((s) => s.amount)),
+    );
+    const serviceDiscounts = round2(
+      sumMoney(services.filter((s) => s.row.direction === 'DISCOUNT').map((s) => s.amount)),
+    );
+
+    let total = round2(
+      subtotal
+        .sub(discountTotal)
+        .add(serviceCharge)
+        .add(deliveryFee)
+        .add(bookingFee)
+        .add(serviceCharges)
+        .sub(serviceDiscounts),
+    );
+    if (total.lt(0)) total = ZERO;
+
     return {
       lines: chosen,
       subtotal,
@@ -1546,13 +1588,8 @@ export class OrdersService {
       serviceCharge,
       deliveryFee,
       bookingFee,
-      total: round2(
-        subtotal
-          .sub(discountTotal)
-          .add(serviceCharge)
-          .add(deliveryFee)
-          .add(bookingFee),
-      ),
+      services,
+      total,
       isWholeOrder: whole,
     };
   }
@@ -1685,6 +1722,17 @@ export class OrdersService {
       })),
       serviceCharge: selection.serviceCharge.toFixed(2),
       serviceChargePercent: order.taxPercent ?? 0,
+      // Каждая услуга своей строкой, со своим названием и знаком: гость,
+      // читающий бумагу, не должен выводить «VIP-комната» из того, что итог
+      // на 200 больше еды.
+      services: selection.services.map(({ row, amount }) => ({
+        label:
+          row.chargeType === 'PERCENT'
+            ? `${named(row, lang)} ${Number(row.amount)}%`
+            : named(row, lang),
+        amount: amount.toFixed(2),
+        isDiscount: row.direction === 'DISCOUNT',
+      })),
       total: selection.total.toFixed(2),
       currency: 'TMT',
       // Scan the receipt QR to add this bill to your app account (cashback).
