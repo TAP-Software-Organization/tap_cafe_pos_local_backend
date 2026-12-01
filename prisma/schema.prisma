@@ -1031,6 +1031,7 @@ model Order {
   items                OrderItem[]
   payments             OrderPayment[]
   orderPromotions      OrderPromotion[]
+  serviceCharges       OrderServiceCharge[]
   appCustomerId        String?               @map("app_customer_id") @db.Uuid
   paymentMethod        PaymentType?          @map("payment_method")
   reservation          Reservation?
@@ -2422,9 +2423,44 @@ model ServiceCharge {
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branch  Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  applied OrderServiceCharge[]
 
   @@index([branchId, sortOrder], map: "service_charges_branch_sort_idx")
   @@index([hallId], map: "service_charges_hall_idx")
   @@map("service_charges")
+}
+
+/// Услуга из справочника, поставленная на конкретный заказ.
+///
+/// Название и цена копируются снимком, как у строк заказа: переименованная
+/// или подорожавшая услуга не должна переписывать вчерашний чек.
+/// [serviceChargeId] остаётся только ссылкой «откуда это взялось».
+///
+/// [amount] — ставка, какой её применили (манаты для FIXED, проценты для
+/// PERCENT); [total] — во что она обошлась счёту, уже в деньгах и всегда
+/// неотрицательная. Знак несёт [direction].
+model OrderServiceCharge {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId         String    @map("order_id") @db.Uuid
+  serviceChargeId String?   @map("service_charge_id") @db.Uuid
+  nameSnapshot    String    @map("name_snapshot") @db.VarChar(120)
+  nameRuSnapshot  String?   @map("name_ru_snapshot") @db.VarChar(120)
+  nameTmSnapshot  String?   @map("name_tm_snapshot") @db.VarChar(120)
+  nameTrSnapshot  String?   @map("name_tr_snapshot") @db.VarChar(120)
+  /// CHARGE | DISCOUNT (CHECK в миграции)
+  direction       String    @default("CHARGE") @db.VarChar(16)
+  /// FIXED | PERCENT (CHECK в миграции)
+  chargeType      String    @default("FIXED") @map("charge_type") @db.VarChar(16)
+  amount          Decimal   @default(0) @db.Decimal(10, 2)
+  total           Decimal   @default(0) @db.Decimal(10, 2)
+  createdBy       String?   @map("created_by") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  order         Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  serviceCharge ServiceCharge? @relation(fields: [serviceChargeId], references: [id], onDelete: SetNull)
+
+  @@index([orderId], map: "order_service_charges_order_idx")
+  @@map("order_service_charges")
 }

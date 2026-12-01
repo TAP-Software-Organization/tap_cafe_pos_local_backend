@@ -23,6 +23,7 @@ import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
+import { AddOrderServiceChargeDto } from './dto/order-service-charge.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
@@ -141,6 +142,31 @@ export class OrdersController {
     @Body() dto: UpdateItemDto,
   ) {
     return this.ordersService.updateItem(ctx, id, itemId, dto);
+  }
+
+  /// Услуги филиала на заказе: VIP-комната, пробковый сбор, «Персонал —
+  /// минус 20%». Право то же, что на правку заказа: кто ведёт заказ, тот и
+  /// ставит услугу — отдельного права на скидку здесь нет намеренно.
+  @Post(':id/service-charges')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: "Put one of the branch's services on an order" })
+  addServiceCharge(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: AddOrderServiceChargeDto,
+  ) {
+    return this.ordersService.addServiceCharge(ctx, id, dto.serviceChargeId);
+  }
+
+  @Delete(':id/service-charges/:rowId')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'Take a service off an order' })
+  removeServiceCharge(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Param('rowId') rowId: string,
+  ) {
+    return this.ordersService.removeServiceCharge(ctx, id, rowId);
   }
 
   @Delete(':id/items/:itemId')

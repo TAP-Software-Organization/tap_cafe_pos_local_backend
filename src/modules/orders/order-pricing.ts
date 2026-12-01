@@ -28,6 +28,19 @@ export interface OrderPricingInput {
   /// the service charge for the same reason: service is charged on the food,
   /// and a guest who booked has not eaten any more because of it.
   bookingFee?: Prisma.Decimal | number | null;
+
+  /// Услуги филиала, поставленные на этот заказ: VIP-комната, пробковый сбор,
+  /// «Персонал — минус 20%». Наценки прибавляются, скидки отнимаются; процент
+  /// в обоих случаях считается от еды после акций — от той же базы, что и
+  /// процент за обслуживание.
+  services?: readonly AppliedService[];
+}
+
+/// Одна услуга, как её применили к заказу.
+export interface AppliedService {
+  direction: string;
+  chargeType: string;
+  amount: Prisma.Decimal | number;
 }
 
 export interface OrderPricing {
@@ -36,6 +49,15 @@ export interface OrderPricing {
   taxTotal: Prisma.Decimal;
   deliveryFee: Prisma.Decimal;
   bookingFee: Prisma.Decimal;
+
+  /// Во что обошлась каждая услуга, в том же порядке, в каком их передали:
+  /// вызывающему надо записать эти деньги на свои строки.
+  serviceTotals: Prisma.Decimal[];
+
+  /// Сумма наценок и сумма скидок по услугам, обе неотрицательные.
+  serviceCharges: Prisma.Decimal;
+  serviceDiscounts: Prisma.Decimal;
+
   total: Prisma.Decimal;
 }
 
@@ -74,9 +96,47 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
 
   const deliveryFee = input.deliveryFee == null ? ZERO : money(input.deliveryFee);
   const bookingFee = input.bookingFee == null ? ZERO : money(input.bookingFee);
-  const total = round2(
-    subtotal.sub(discountTotal).add(taxTotal).add(deliveryFee).add(bookingFee),
-  );
 
-  return { subtotal, discountTotal, taxTotal, deliveryFee, bookingFee, total };
+  // Процент услуги берётся от еды после акций — от `taxable`, той же базы,
+  // что и процент за обслуживание. Так «минус 20% персоналу» снимает со
+  // стоимости еды и не трогает ни поездку курьера, ни бронь: за них кафе
+  // заплатило, сколько бы ни стоил обед.
+  const serviceTotals = (input.services ?? []).map((s) =>
+    s.chargeType === 'PERCENT'
+      ? round2(taxable.mul(money(s.amount)).div(100))
+      : money(s.amount),
+  );
+  let serviceCharges = ZERO;
+  let serviceDiscounts = ZERO;
+  (input.services ?? []).forEach((s, i) => {
+    if (s.direction === 'DISCOUNT') serviceDiscounts = serviceDiscounts.add(serviceTotals[i]);
+    else serviceCharges = serviceCharges.add(serviceTotals[i]);
+  });
+  serviceCharges = round2(serviceCharges);
+  serviceDiscounts = round2(serviceDiscounts);
+
+  let total = round2(
+    subtotal
+      .sub(discountTotal)
+      .add(taxTotal)
+      .add(deliveryFee)
+      .add(bookingFee)
+      .add(serviceCharges)
+      .sub(serviceDiscounts),
+  );
+  // Скидок может набраться больше, чем стоит счёт. Гость тогда не должен
+  // кафе ничего — но и кафе не должно гостю: ниже нуля счёт не опускается.
+  if (total.lt(0)) total = ZERO;
+
+  return {
+    subtotal,
+    discountTotal,
+    taxTotal,
+    deliveryFee,
+    bookingFee,
+    serviceTotals,
+    serviceCharges,
+    serviceDiscounts,
+    total,
+  };
 }

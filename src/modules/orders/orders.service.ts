@@ -151,6 +151,7 @@ const ORDER_INCLUDE = {
   // Clients list orders without the floor plan in hand — an order card that
   // shows only a number cannot say which table it belongs to. Cheaper than
   // making every client load and join the table list itself.
+  serviceCharges: { orderBy: { createdAt: 'asc' } },
   table: { select: { id: true, name: true } },
 } satisfies Prisma.OrderInclude;
 
@@ -996,6 +997,73 @@ export class OrdersService {
     await this.assertMayEditItems(ctx, order);
 
     await this.prisma.orderItem.delete({ where: { id: itemId } });
+    await this.recomputeTotals(order.id);
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// Поставить на заказ услугу из справочника филиала.
+  ///
+  /// Название и цена снимаются копией: справочник живёт своей жизнью, а чек
+  /// должен остаться таким, каким его выдали. Деньги считает [recomputeTotals]
+  /// — здесь ставится только сама строка.
+  ///
+  /// Одну и ту же услугу можно поставить дважды: два часа VIP-комнаты это две
+  /// строки, и запрещать второе нажатие значит решать за зал.
+  async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    // Тот же набор статусов, что и у дописывания блюд, а не узкий
+    // PENDING/OPEN: услугу ставят на живой заказ, в том числе когда кухня
+    // уже готовит. VIP-комнату занимают не до того, как сделан заказ.
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
+    await this.assertCanEditOrder(ctx, order);
+
+    const service = await this.prisma.serviceCharge.findFirst({
+      where: {
+        id: serviceChargeId,
+        branchId: ctx.branchId,
+        deletedAt: null,
+        isActive: true,
+      },
+    });
+    if (!service) throw new NotFoundException('Service charge not found');
+
+    await this.prisma.orderServiceCharge.create({
+      data: {
+        orderId: order.id,
+        serviceChargeId: service.id,
+        nameSnapshot: service.name,
+        nameRuSnapshot: service.nameRu,
+        nameTmSnapshot: service.nameTm,
+        nameTrSnapshot: service.nameTr,
+        direction: service.direction,
+        chargeType: service.chargeType,
+        amount: service.amount,
+        createdBy: ctx.userId ?? null,
+      },
+    });
+
+    await this.recomputeTotals(order.id);
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// Снять услугу с заказа. Удаление настоящее, а не мягкое: услуга, которую
+  /// поставили по ошибке, не должна остаться следом в чеке.
+  async removeServiceCharge(ctx: RequestContext, orderId: string, rowId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
+    await this.assertCanEditOrder(ctx, order);
+
+    const row = await this.prisma.orderServiceCharge.findFirst({
+      where: { id: rowId, orderId: order.id },
+      select: { id: true },
+    });
+    if (!row) throw new NotFoundException('Service charge not on this order');
+
+    await this.prisma.orderServiceCharge.delete({ where: { id: row.id } });
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
@@ -2984,14 +3052,30 @@ export class OrdersService {
               ? money(order.deliveryFeeOverride)
               : money(deliveryFeeFor(branch, Number(subtotal)))
             : ZERO;
-        const { discountTotal, taxTotal, total } = priceOrder({
+        // Услуги читаются внутри той же транзакции: кассир мог поставить
+        // или снять одну, пока корзина считалась.
+        const services = await tx.orderServiceCharge.findMany({
+          where: { orderId },
+          orderBy: { createdAt: 'asc' },
+        });
+        const { discountTotal, taxTotal, total, serviceTotals } = priceOrder({
           subtotal,
           applied,
           maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
           taxPercent,
           deliveryFee,
           bookingFee: order.bookingFee,
+          services,
         });
+        // Процентная услуга стоит столько, сколько стоила еда в этот момент:
+        // дописали блюдо — «минус 20%» выросли вместе со счётом.
+        for (let i = 0; i < services.length; i++) {
+          if (services[i].total.equals(serviceTotals[i])) continue;
+          await tx.orderServiceCharge.update({
+            where: { id: services[i].id },
+            data: { total: serviceTotals[i] },
+          });
+        }
 
         // A bill already printed is void the moment the total moves — a guest
         // who orders a dessert after asking for the bill must not be charged
