@@ -918,6 +918,11 @@ export class KitchenService {
     after: {
       quantity: number;
       nameSnapshot: string;
+      /// Порция после правки. Её можно поменять на той же строке, и повару
+      /// нужна именно новая: бумага у него на руках, и на ней старая.
+      variantName?: string | null;
+      variantNameRu?: string | null;
+      variantNameTm?: string | null;
       note: string | null;
       extras: { nameSnapshot: string }[];
       comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
@@ -959,7 +964,7 @@ export class KitchenService {
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
         tableLabel: where,
-        itemName: named(after, this.langOf(station)),
+        itemName: withPortion(named(after, this.langOf(station)), after, this.langOf(station)),
         wasQuantity: before.quantity,
         nowQuantity: after.quantity,
         details: [

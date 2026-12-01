@@ -29,6 +29,19 @@ export class UpdateItemDto {
   @MaxLength(MAX_NOTE_LENGTH)
   note?: string;
 
+  /// Какую порцию блюда теперь заказывают.
+  ///
+  /// DISH only. Гость, передумавший про размер, до сих пор означал удалить
+  /// строку и добавить заново — с новым номером круга и новым тикетом на
+  /// кухню, хотя блюдо то же самое.
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description: 'DISH only — switch the line to another portion of the same dish',
+  })
+  @IsOptional()
+  @IsUUID()
+  variantId?: string;
+
   @ApiPropertyOptional({
     type: [String],
     description: 'DISH only — replace extras wholesale when provided (empty array clears them)',

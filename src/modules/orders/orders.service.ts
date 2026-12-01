@@ -874,6 +874,9 @@ export class OrdersService {
     if (dto.extraIds !== undefined && item.itemType !== 'DISH') {
       httpFail(400, 'extraIds can only be set on DISH items');
     }
+    if (dto.variantId !== undefined && item.itemType !== 'DISH') {
+      httpFail(400, 'variantId can only be set on DISH items');
+    }
     if (dto.comboSlotSelections !== undefined && item.itemType !== 'COMBO') {
       httpFail(400, 'comboSlotSelections can only be set on COMBO items');
     }
@@ -881,23 +884,63 @@ export class OrdersService {
     const quantity = dto.quantity ?? item.quantity;
     let unitPrice = money(item.unitPrice);
 
-    if (item.itemType === 'DISH' && dto.extraIds !== undefined) {
+    if (
+      item.itemType === 'DISH' &&
+      (dto.extraIds !== undefined || dto.variantId !== undefined)
+    ) {
       if (!item.dishId) httpFail(400, 'DISH item is missing dishId');
-      const extras = await this.resolveDishExtras(item.dishId, dto.extraIds);
-      const extrasTotal = sumMoney(extras.map((e) => e.priceDelta));
-      unitPrice = round2(money(item.priceSnapshot).add(extrasTotal));
+
+      // Порция меняется на той же строке, а не удалением и добавлением
+      // заново: блюдо то же самое, круг тот же, и кухне уходит поправка к
+      // её бумаге, а не новый тикет.
+      // Ровно то, что возвращает resolveDishVariant: id, названия и надбавка.
+      // Не полный DishVariant — на строке заказа больше ничего и не нужно.
+      let variant:
+        | {
+            id: string;
+            nameEn: string;
+            nameRu: string | null;
+            nameTm: string | null;
+            priceDelta: Prisma.Decimal;
+          }
+        | null
+        | undefined;
+      if (dto.variantId !== undefined) {
+        const dish = await this.prisma.dish.findUnique({
+          where: { id: item.dishId },
+          include: { variants: { orderBy: { sortOrder: 'asc' } } },
+        });
+        if (!dish || dish.branchId !== ctx.branchId || dish.deletedAt) {
+          httpFail(400, 'This dish no longer belongs to the branch');
+        }
+        variant = this.resolveDishVariant(dish!, dto.variantId);
+      }
+
+      // Дополнения переписываются целиком только когда их прислали; иначе
+      // на строке остаются прежние, и цену надо складывать из них.
+      const extras =
+        dto.extraIds !== undefined
+          ? await this.resolveDishExtras(item.dishId, dto.extraIds)
+          : item.extras.map((e) => ({ id: e.extraId ?? '', priceDelta: e.priceDelta }));
+      const extrasTotal = sumMoney(extras.map((e) => money(e.priceDelta)));
+      const variantDelta =
+        variant === undefined ? money(item.variantPriceDelta ?? 0) : money(variant?.priceDelta ?? 0);
+      unitPrice = round2(money(item.priceSnapshot).add(extrasTotal).add(variantDelta));
 
       await this.prisma.$transaction(async (tx) => {
-        await tx.orderItemExtra.deleteMany({ where: { orderItemId: itemId } });
-        if (extras.length) {
-          await tx.orderItemExtra.createMany({
-            data: extras.map((e) => ({
-              orderItemId: itemId,
-              extraId: e.id,
-              ...nameSnapshots(e),
-              priceDelta: e.priceDelta,
-            })),
-          });
+        if (dto.extraIds !== undefined) {
+          await tx.orderItemExtra.deleteMany({ where: { orderItemId: itemId } });
+          const fresh = await this.resolveDishExtras(item.dishId!, dto.extraIds!);
+          if (fresh.length) {
+            await tx.orderItemExtra.createMany({
+              data: fresh.map((e) => ({
+                orderItemId: itemId,
+                extraId: e.id,
+                ...nameSnapshots(e),
+                priceDelta: e.priceDelta,
+              })),
+            });
+          }
         }
         await tx.orderItem.update({
           where: { id: itemId },
@@ -906,6 +949,18 @@ export class OrdersService {
             note: dto.note ?? item.note,
             unitPrice,
             totalPrice: round2(unitPrice.mul(quantity)),
+            // Снимок порции переписывается весь сразу, как при добавлении:
+            // id — чтобы техкарта нашлась, названия — чтобы чек и тикет
+            // печатались на своём языке.
+            ...(variant === undefined
+              ? {}
+              : {
+                  variantId: variant?.id ?? null,
+                  variantName: variant?.nameEn ?? null,
+                  variantNameRu: variant?.nameRu ?? null,
+                  variantNameTm: variant?.nameTm ?? null,
+                  variantPriceDelta: variant ? money(variant.priceDelta) : null,
+                }),
           },
         });
       });
@@ -973,6 +1028,11 @@ export class OrdersService {
         await this.kitchen.printAmendTicket(order, item, {
           quantity: after.quantity,
           nameSnapshot: after.nameSnapshot,
+          // Порцию тоже: её можно поменять на той же строке, а у повара на
+          // руках бумага со старой.
+          variantName: after.variantName,
+          variantNameRu: after.variantNameRu,
+          variantNameTm: after.variantNameTm,
           note: after.note,
           extras: after.extras,
           comboSlots: after.comboSlots,
