@@ -2408,6 +2408,10 @@ model ServiceCharge {
   nameRu     String?   @map("name_ru") @db.VarChar(120)
   nameTm     String?   @map("name_tm") @db.VarChar(120)
   nameTr     String?   @map("name_tr") @db.VarChar(120)
+  /// CHARGE | DISCOUNT (CHECK в миграции). Знак: услуга может и отнимать
+  /// от счёта — «Персонал — минус 20%», «Босс — минус 100%». Сумма при этом
+  /// остаётся неотрицательной.
+  direction  String    @default("CHARGE") @db.VarChar(16)
   /// FIXED | PERCENT (CHECK в миграции)
   chargeType String    @default("FIXED") @map("charge_type") @db.VarChar(16)
   amount     Decimal   @default(0) @db.Decimal(10, 2)

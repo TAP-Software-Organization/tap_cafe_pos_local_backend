@@ -18,6 +18,12 @@ import {
 export const SERVICE_CHARGE_TYPES = ['FIXED', 'PERCENT'] as const;
 export type ServiceChargeType = (typeof SERVICE_CHARGE_TYPES)[number];
 
+/// Куда услуга двигает счёт. CHARGE прибавляет — VIP-комната, пробковый
+/// сбор; DISCOUNT отнимает — «Персонал — минус 20%», «Босс — минус 100%».
+/// Сумма в обоих случаях неотрицательная, знак живёт здесь.
+export const SERVICE_CHARGE_DIRECTIONS = ['CHARGE', 'DISCOUNT'] as const;
+export type ServiceChargeDirection = (typeof SERVICE_CHARGE_DIRECTIONS)[number];
+
 /// A new thing the branch charges for besides the food.
 export class CreateServiceChargeDto {
   @ApiProperty({ example: 'VIP room', maxLength: 120 })
@@ -42,6 +48,11 @@ export class CreateServiceChargeDto {
   @IsString()
   @Length(1, 120)
   nameTr?: string;
+
+  @ApiPropertyOptional({ enum: SERVICE_CHARGE_DIRECTIONS, default: 'CHARGE' })
+  @IsOptional()
+  @IsIn(SERVICE_CHARGE_DIRECTIONS)
+  direction?: ServiceChargeDirection;
 
   @ApiProperty({ enum: SERVICE_CHARGE_TYPES })
   @IsIn(SERVICE_CHARGE_TYPES)
@@ -102,6 +113,11 @@ export class UpdateServiceChargeDto {
   @IsString()
   @Length(1, 120)
   nameTr?: string;
+
+  @ApiPropertyOptional({ enum: SERVICE_CHARGE_DIRECTIONS })
+  @IsOptional()
+  @IsIn(SERVICE_CHARGE_DIRECTIONS)
+  direction?: ServiceChargeDirection;
 
   @ApiPropertyOptional({ enum: SERVICE_CHARGE_TYPES })
   @IsOptional()
