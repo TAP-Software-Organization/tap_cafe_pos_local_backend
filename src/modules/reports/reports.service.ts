@@ -210,31 +210,60 @@ export class ReportsService {
     }));
   }
 
+  /// A ticket nobody closed is not a slow kitchen, it is a forgotten screen.
+  /// Past this, the dish stops counting as cooking and starts counting as
+  /// abandoned.
+  private static readonly FORGOTTEN_AFTER_SECONDS = 2 * 60 * 60;
+
   /// How long the kitchen takes, measured the way the pass measures it: from
   /// the order reaching the kitchen to the dish going up. Only dishes that
   /// were actually put up on a screen can answer — a printer hears nothing
   /// back, so a paper-only kitchen reports nothing here rather than a zero.
+  ///
+  /// The figure is a median, and tickets left open for hours are kept out of
+  /// it and counted on their own. It used to be a plain average over every
+  /// dish, which made it useless on any window long enough to contain one
+  /// forgotten ticket: at Mado thirteen dishes took 1 to 17 minutes, three
+  /// were marked ready a day or four days later, and the screen read 787
+  /// minutes. The median of the thirteen is 17. Both numbers are worth
+  /// knowing — one says how fast the kitchen is, the other says how often it
+  /// forgets to close a ticket — so they are two figures now, not one
+  /// average pretending to be both.
   private async kitchen(branchId: string, from: Date, to: Date) {
     const rows = await this.prisma.$queryRaw<
-      { cooked: bigint; avg_seconds: number | null }[]
+      { cooked: bigint; forgotten: bigint; median_seconds: number | null }[]
     >`
-      SELECT COUNT(*)                                                       AS cooked,
-             AVG(EXTRACT(EPOCH FROM (i.kitchen_ready_at - o.sent_at)))::float AS avg_seconds
-      FROM order_items i
-      JOIN orders o ON o.id = i.order_id
-      WHERE o.branch_id = ${branchId}::uuid
-        AND i.kitchen_ready_at IS NOT NULL
-        AND o.sent_at IS NOT NULL
-        AND i.kitchen_ready_at BETWEEN ${from} AND ${to}
+      SELECT COUNT(*)                                     AS cooked,
+             COUNT(*) FILTER (
+               WHERE secs > ${ReportsService.FORGOTTEN_AFTER_SECONDS}
+             )                                            AS forgotten,
+             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY secs) FILTER (
+               WHERE secs >= 0
+                 AND secs <= ${ReportsService.FORGOTTEN_AFTER_SECONDS}
+             )                                            AS median_seconds
+      FROM (
+        SELECT EXTRACT(EPOCH FROM (i.kitchen_ready_at - o.sent_at))::float AS secs
+        FROM order_items i
+        JOIN orders o ON o.id = i.order_id
+        WHERE o.branch_id = ${branchId}::uuid
+          AND i.kitchen_ready_at IS NOT NULL
+          AND o.sent_at IS NOT NULL
+          AND i.kitchen_ready_at BETWEEN ${from} AND ${to}
+      ) t
     `;
     const row = rows[0];
     const cooked = Number(row?.cooked ?? 0);
+    const cookMinutes =
+      row?.median_seconds == null ? null : Math.round(row.median_seconds / 60);
     return {
       cooked,
-      averageMinutes:
-        cooked === 0 || row?.avg_seconds == null
-          ? null
-          : Math.round(row.avg_seconds / 60),
+      forgotten: Number(row?.forgotten ?? 0),
+      cookMinutes,
+      // The name the till used before this became a median. Old builds read
+      // it under the label "average time to ready", which the median answers
+      // better than the average did. Drop it once every box and till on the
+      // floor is past this release.
+      averageMinutes: cookMinutes,
     };
   }
 
