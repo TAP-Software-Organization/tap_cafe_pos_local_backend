@@ -46,7 +46,7 @@ import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
-import { AddItemDto } from './dto/add-item.dto';
+import { AddItemDto, MAX_NOTE_LENGTH } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
@@ -2301,6 +2301,27 @@ export class OrdersService {
         } else {
           throw err;
         }
+      }
+    }
+
+    // Комментарий второй и последующих отправок.
+    //
+    // Он просто пропадал: заметка писалась только при создании заказа, а
+    // гость, дозаказавший блюдо и написавший «без лука», получал её в
+    // никуда. Официант читал карточку и не видел того, что гость написал.
+    //
+    // Дописывается, а не затирает: первая заметка относилась к первым
+    // блюдам и остаётся верной. Повтор того же текста не дублируется —
+    // гость, отправивший ту же мысль дважды, имел в виду её один раз.
+    const freshNote = dto.note?.trim();
+    if (!isNew && freshNote) {
+      const current = (existing?.note ?? '').trim();
+      if (!current.includes(freshNote)) {
+        const joined = current ? `${current}\n${freshNote}` : freshNote;
+        await this.prisma.order.update({
+          where: { id: orderId },
+          data: { note: joined.slice(0, MAX_NOTE_LENGTH) },
+        });
       }
     }
 
