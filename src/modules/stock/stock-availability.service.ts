@@ -34,6 +34,16 @@ const EMPTY: Short = { dishes: new Set(), extras: new Set() };
  */
 const TTL_MS = 5_000;
 
+/**
+ * Off unless the box's .env says `STOCK_AUTO_STOPLIST=on` (Rasul, 2 Dec 2026).
+ *
+ * Cafes keep their stock loosely — a delivery not entered, a tech card that
+ * is a guess — and a dish greyed out on the till because the ledger thinks
+ * the rice is gone stopped real sales. Until the counts are trusted the
+ * ledger only reports; whether a dish is sold stays the cafe's switch.
+ */
+export const autoStoplistOn = (): boolean => (process.env.STOCK_AUTO_STOPLIST ?? '').toLowerCase() === 'on';
+
 @Injectable()
 export class StockAvailabilityService {
   private readonly cache = new Map<string, { at: number; short: Short }>();
@@ -55,6 +65,7 @@ export class StockAvailabilityService {
    * through and showing it as missing in the admin (card #111).
    */
   async shortOfStock(branchId: string): Promise<Short> {
+    if (!autoStoplistOn()) return EMPTY;
     const hit = this.cache.get(branchId);
     if (hit && Date.now() - hit.at < TTL_MS) return hit.short;
 
