@@ -605,6 +605,127 @@ export class KitchenService {
     };
   }
 
+  /// Из чего готовить эту строку — техкарта, как её видит повар.
+  ///
+  /// Считается по той же развязке, по которой склад списывает продукты
+  /// (`StockLedgerService.saleDrafts`): у порции может быть своя карта, и
+  /// тогда стоит она, а не карта блюда — большой плов это другой рецепт, а
+  /// не та же тарелка побольше (карточка #131). Добавки и слоты комбо несут
+  /// свои карты. Повторять правило здесь, а не угадывать своё, важно: карта
+  /// на экране и продукты, которые спишутся со склада, должны сойтись.
+  ///
+  /// Количества — на одну порцию. Сколько порций, видно на самой карточке, и
+  /// умножать за повара цифру, которую он читает из рецепта, было бы хуже:
+  /// рецепт он знает в расчёте на порцию.
+  ///
+  /// Денег здесь нет и не будет: себестоимость — не то, что висит на стене
+  /// кухни. Она осталась в `/stock/recipes`, за правом `stock.view`.
+  async techCard(ctx: RequestContext, itemId: string) {
+    const item = await this.prisma.orderItem.findFirst({
+      where: { id: itemId, order: { branchId: ctx.branchId } },
+      include: {
+        extras: true,
+        comboSlots: { include: { options: { include: { extras: true } } } },
+      },
+    });
+    if (!item) throw new NotFoundException('Line not found');
+
+    // Порции со своей картой. Пустой набор — значит карта у блюда одна на
+    // все порции, и это нормальный случай, а не недоделка.
+    const sized = new Set(
+      (
+        await this.prisma.stockRecipeLine.findMany({
+          where: { branchId: ctx.branchId, ownerKind: 'DISH_SIZE' },
+          select: { ownerId: true },
+          distinct: ['ownerId'],
+        })
+      ).map((r) => r.ownerId),
+    );
+
+    type Part = { kind: Prisma.StockRecipeLineWhereInput['ownerKind']; id: string; label: string | null };
+    const parts: Part[] = [];
+    if (item.dishId) {
+      const size = item.variantId && sized.has(item.variantId) ? item.variantId : null;
+      parts.push(
+        size
+          ? { kind: 'DISH_SIZE', id: size, label: item.variantName ?? null }
+          : { kind: 'DISH', id: item.dishId, label: null },
+      );
+    }
+    for (const e of item.extras) {
+      if (e.extraId) parts.push({ kind: 'EXTRA', id: e.extraId, label: e.nameSnapshot });
+    }
+    for (const slot of item.comboSlots) {
+      for (const option of slot.options) {
+        if (option.dishId) {
+          parts.push({ kind: 'DISH', id: option.dishId, label: option.nameSnapshot });
+        }
+        for (const e of option.extras) {
+          if (e.extraId) parts.push({ kind: 'EXTRA', id: e.extraId, label: e.nameSnapshot });
+        }
+      }
+    }
+
+    const recipe = parts.length
+      ? await this.prisma.stockRecipeLine.findMany({
+          where: {
+            branchId: ctx.branchId,
+            OR: parts.map((p) => ({ ownerKind: p.kind, ownerId: p.id })),
+          },
+          orderBy: { createdAt: 'asc' },
+        })
+      : [];
+
+    const products = await this.prisma.stockProduct.findMany({
+      where: { id: { in: [...new Set(recipe.map((l) => l.productId))] } },
+      select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true },
+    });
+    const byId = new Map(products.map((p) => [p.id, p]));
+
+    const lines = parts.flatMap((part) =>
+      recipe
+        .filter((l) => l.ownerKind === part.kind && l.ownerId === part.id)
+        .map((l) => {
+          const product = byId.get(l.productId);
+          return {
+            productId: l.productId,
+            nameEn: product?.nameEn ?? null,
+            nameRu: product?.nameRu ?? null,
+            nameTm: product?.nameTm ?? null,
+            unit: product?.baseUnit ?? null,
+            qty: l.grossQty,
+            // Что именно это даёт: само блюдо, порция, добавка, место в
+            // комбо. Без подписи карта комбо читается как одна каша.
+            partLabel: part.label,
+          };
+        }),
+    );
+
+    // Текстовый состав из карточки блюда — не рецепт, но пока рецепта нет,
+    // это всё, что у повара есть.
+    const dish = item.dishId
+      ? await this.prisma.dish.findUnique({
+          where: { id: item.dishId },
+          select: { ingredientsEn: true, ingredientsRu: true, ingredientsTm: true },
+        })
+      : null;
+
+    return {
+      itemId: item.id,
+      quantity: item.quantity,
+      nameEn: item.nameSnapshot,
+      nameRu: item.nameRuSnapshot,
+      nameTm: item.nameTmSnapshot,
+      variantName: item.variantName,
+      variantNameRu: item.variantNameRu,
+      variantNameTm: item.variantNameTm,
+      lines,
+      ingredientsEn: dish?.ingredientsEn ?? null,
+      ingredientsRu: dish?.ingredientsRu ?? null,
+      ingredientsTm: dish?.ingredientsTm ?? null,
+    };
+  }
+
   async updateItemStatus(
     ctx: RequestContext,
     itemId: string,
