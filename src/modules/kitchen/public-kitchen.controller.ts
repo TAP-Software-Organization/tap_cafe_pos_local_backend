@@ -50,6 +50,12 @@ export class PublicKitchenController {
     return this.kitchenService.done(await this.localBranch.context(), query);
   }
 
+  @Get('items/:id/tech-card')
+  @ApiOperation({ summary: 'Из чего готовить эту строку — без денег, без входа' })
+  async techCard(@Param('id') id: string) {
+    return this.kitchenService.techCard(await this.localBranch.context(), id);
+  }
+
   @Patch('items/:id/status')
   @ApiOperation({ summary: "Move one line along — started, ready — no auth" })
   async updateItemStatus(@Param('id') id: string, @Body() dto: UpdateItemStatusDto) {
