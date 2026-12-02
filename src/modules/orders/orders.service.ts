@@ -650,8 +650,24 @@ export class OrdersService {
         ? await this.bookingCharge(ctx.branchId, dto.tableId)
         : null;
 
+    // Каждая строка проверяется до того, как заказ появится.
+    //
+    // Заказ вставлялся первым, а строки добавлялись циклом ниже. Любая
+    // проверка, упавшая на второй строке, оставляла за собой половину
+    // заказа: кассе уходил 400, а заказ уже жил — занимал стол, числился
+    // открытым и уезжал на кухню. Так на коробке завелись #45, где из двух
+    // блюд записалось одно, и #46 вовсе без блюд — ровно то, от чего
+    // предостерегает комментарий в CreateOrderDto.
+    //
+    // Проверка читает тот же справочник теми же резолверами, что и запись,
+    // поэтому отказ случается здесь, до первой записи.
+    await this.assertItemsOrderable(ctx.branchId, dto.items);
+
+    // Заказ, который не успел собраться, отменяется в catch — поэтому он
+    // нужен снаружи try.
+    let created: Awaited<ReturnType<OrdersService['insertNewOrder']>> | null = null;
     try {
-      const created = await this.insertNewOrder(shift!, {
+      created = await this.insertNewOrder(shift!, {
         tenantId: ctx.tenantId,
         branchId: ctx.branchId,
         tableId: dto.orderType === 'DINE_IN' ? dto.tableId : undefined,
@@ -699,6 +715,13 @@ export class OrdersService {
       if (hold) await this.announceOverride(ctx, hold, withItems.orderNumber);
       return withItems;
     } catch (err) {
+      // Проверка выше ловит всё, что можно предвидеть, но не обрыв посреди
+      // записи — упавшую базу, блюдо, снятое между проверкой и вставкой.
+      // Если заказ уже появился, а строки нет, он отменяется здесь: заказ,
+      // о котором кассе сказали «не создан», не должен занимать стол и
+      // уезжать на кухню.
+      if (created) await this.abandonHalfMadeOrder(created.id, ctx.userId);
+
       // A duplicate order number should be unreachable now that numbers come
       // from the shift counter — surface it rather than mistaking it for the
       // table race below and handing back somebody else's order.
@@ -738,6 +761,51 @@ export class OrdersService {
         }
       }
       throw err;
+    }
+  }
+
+  /// Прогнать строки заказа через те же резолверы, что и запись, ничего не
+  /// записывая.
+  ///
+  /// Нужно ровно для одного: чтобы отказ — «блюдо продаётся порциями»,
+  /// снятое блюдо, блюдо чужого филиала, несобранное комбо — случился до
+  /// того, как появится заказ. Резолверы только читают справочник, так что
+  /// второй проход по ним ничего не стоит, кроме пары запросов.
+  private async assertItemsOrderable(branchId: string, items: AddItemDto[]) {
+    for (const item of items) {
+      if (item.itemType === 'DISH') {
+        await this.priceDishLine(branchId, item);
+      } else {
+        if (!item.comboId) httpFail(400, 'comboId is required for a COMBO item');
+        await this.buildComboSlots(branchId, item.comboId!, item.comboSlotSelections ?? []);
+      }
+    }
+  }
+
+  /// Убрать заказ, который не успел собраться.
+  ///
+  /// Отмена, а не удаление: строка заказа уже записана, её захватили
+  /// триггеры синка, и удалять её здесь значило бы расходиться с сервером
+  /// (R8 контракта синка). Отменённый заказ не виден ни на кухне, ни на
+  /// плане зала и не мешает завести на столе новый.
+  ///
+  /// Своя ошибка гасится: наверх должна уйти та, из-за которой заказ не
+  /// собрался, а не та, что случилась при уборке.
+  private async abandonHalfMadeOrder(orderId: string, userId?: string | null) {
+    try {
+      const order = await this.prisma.order.update({
+        where: { id: orderId },
+        data: {
+          orderStatus: 'CANCELLED',
+          cancelledReason: 'Заказ не собрался: строку не приняли',
+          cancelledBy: userId ?? null,
+          cancelledAt: new Date(),
+        },
+        select: { tableId: true },
+      });
+      await this.tables.releaseIfNoActiveOrders(order.tableId);
+    } catch (e) {
+      this.logger.error(`не удалось отменить недособранный заказ ${orderId}: ${e}`);
     }
   }
 
