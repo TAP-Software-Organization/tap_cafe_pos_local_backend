@@ -84,6 +84,7 @@ export class SettingsService {
         freeDeliveryFrom: true,
         deliveryEtaMin: true,
         deliveryEtaMax: true,
+        delayPercent: true,
         deliveryRadiusKm: true,
         courierFee: true,
         dineInEnabled: true,
@@ -376,6 +377,7 @@ export class SettingsService {
         ...(dto.deliveryEtaMax !== undefined
           ? { deliveryEtaMax: dto.deliveryEtaMax }
           : {}),
+        ...(dto.delayPercent !== undefined ? { delayPercent: dto.delayPercent } : {}),
         ...(dto.deliveryRadiusKm !== undefined
           ? { deliveryRadiusKm: dto.deliveryRadiusKm }
           : {}),

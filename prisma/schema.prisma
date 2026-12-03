@@ -208,6 +208,9 @@ model Branch {
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
   /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
   maxOrderDiscountPercent Int     @default(100) @map("max_order_discount_percent")
+  /// «Не успеваем на N%» (#170), 0–300: время, что видит гость (планшет),
+  /// ×(1+N/100), вверх до 5 мин. Таймеры кухни и кассы его не читают. Synced.
+  delayPercent            Int     @default(0) @map("delay_percent")
 
   /// What holding a table costs the guest. Charged once per booking, on top
   /// of the food and never discounted. 0 turns it off.
