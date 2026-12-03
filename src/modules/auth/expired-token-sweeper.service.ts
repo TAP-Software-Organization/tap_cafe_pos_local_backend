@@ -4,12 +4,16 @@ import { detached } from '../../common/detached';
 
 /// Throws away refresh tokens that have outlived their day.
 ///
-/// A refresh token is replaced on every use, and the one it replaces is
-/// deleted there and then — so the rows that pile up are the ones nobody came
-/// back for: a tablet reinstalled, a device that sat in a drawer past its
-/// thirty days. They are already refused on sight (`expiresAt < now`), so this
-/// is housekeeping rather than a fix: without it the table only ever grows,
-/// on a box that is never administered by anyone.
+/// A refresh token is replaced on every use, and the one it replaces is kept
+/// for a short grace — a client whose answer went missing presents it again
+/// (see `AuthService.refresh`), so it cannot be deleted on the spot. Its
+/// expiry is shortened to that grace, which is what this sweeper then clears.
+///
+/// Alongside them pile up the rows nobody came back for at all: a tablet
+/// reinstalled, a device that sat in a drawer past its thirty days. All of
+/// them are already refused on sight (`expiresAt < now`), so this is
+/// housekeeping rather than a fix: without it the table only ever grows, on a
+/// box that is never administered by anyone.
 @Injectable()
 export class ExpiredTokenSweeper implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ExpiredTokenSweeper.name);

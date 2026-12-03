@@ -431,6 +431,10 @@ model RefreshToken {
   userId    String   @map("user_id") @db.Uuid
   tokenHash String   @unique @map("token_hash") @db.VarChar(255)
   expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  /// Когда по этой строке уже выдали следующую пару. Строка при этом не
+  /// удаляется: ответ мог не доехать до телефона, и тогда предъявить её
+  /// можно ещё раз — см. AuthService.refresh.
+  replacedAt DateTime? @map("replaced_at") @db.Timestamptz(6)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

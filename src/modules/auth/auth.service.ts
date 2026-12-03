@@ -47,6 +47,23 @@ export class AuthService {
     return this.issueTokensForUser(user.id);
   }
 
+  /// Обменять refresh-токен на новую пару.
+  ///
+  /// Старая строка не удаляется, а помечается `replacedAt`, и до своего
+  /// исходного срока её можно предъявить ещё раз.
+  ///
+  /// Так было не всегда: токен был строго одноразовым и удалялся в тот же
+  /// миг, как находился. Ответ при этом мог не доехать — а он не доезжает
+  /// ровно тогда, когда официант выходит из зоны Wi-Fi посреди запроса. На
+  /// телефоне оставался токен, которого на сервере уже нет; вернувшись, он
+  /// предъявлял его, получал 401, и приложение чистило сессию. Официант
+  /// входил PIN-ом заново, хотя его никто не разлогинивал.
+  ///
+  /// Чем платим: в течение остатка срока по старому токену всё ещё можно
+  /// получить сессию. Это коробка в кафе, за своим роутером, вход по PIN —
+  /// и цена выбора «переподписать того, кто не дослышал ответ» против
+  /// «выкидывать официанта в середине смены» здесь очевидна. Срок не
+  /// растягивается: строка живёт не дольше своего `expiresAt`.
   async refresh(refreshToken: string): Promise<TokenPair> {
     const tokenHash = this.hashToken(refreshToken);
     const stored = await this.prisma.refreshToken.findUnique({
@@ -55,8 +72,25 @@ export class AuthService {
     if (!stored || stored.expiresAt < new Date()) {
       throw new UnauthorizedException('Refresh token invalid or expired');
     }
-    // single-use: the old token is dead the moment this read succeeds
-    await this.prisma.refreshToken.delete({ where: { id: stored.id } });
+
+    // Пометка, а не удаление. Второе предъявление той же строки читается
+    // как «клиент не получил прошлый ответ», и он получает следующую пару.
+    //
+    // Срок заменённой строки ужимается до запаса: иначе каждая выдача
+    // оставляла бы за собой строку на тридцать дней, а телефон обновляется
+    // раз в пятнадцать минут. Ужимаем, а не продлеваем — если до конца
+    // исходного срока осталось меньше запаса, берём меньшее.
+    if (!stored.replacedAt) {
+      const now = new Date();
+      const graceEnds = dayjs(now).add(this.graceHours(), 'hour').toDate();
+      await this.prisma.refreshToken.update({
+        where: { id: stored.id },
+        data: {
+          replacedAt: now,
+          expiresAt: graceEnds < stored.expiresAt ? graceEnds : stored.expiresAt,
+        },
+      });
+    }
 
     const { mustChangePin: _unused, ...tokens } = await this.issueTokensForUser(stored.userId);
     return tokens;
@@ -188,6 +222,12 @@ export class AuthService {
   /// from SYNC_BRANCH_ID. Same resolution the sync client uses.
   private localBranchId(): string | null {
     return readBoxBinding().branchId ?? process.env.SYNC_BRANCH_ID ?? null;
+  }
+
+  /// Сколько заменённый токен ещё принимается. Запас на потерянный ответ,
+  /// не второй срок жизни: двух суток хватает на смену и ночь между ними.
+  private graceHours(): number {
+    return Number(this.config.get('REFRESH_GRACE_HOURS', '48'));
   }
 
   private async issueRefreshToken(userId: string): Promise<string> {
