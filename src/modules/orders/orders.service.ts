@@ -2,6 +2,7 @@ import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/co
 import { OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { EARNED_SERVICE_SQL, REFUNDS_JOIN, clampSharePercent, startOfDayIn, takeHome, waiterShare } from './waiter-share';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
@@ -449,42 +450,71 @@ export class OrdersService {
 
   /// What the waiter has earned in service charge.
   ///
-  /// The branch adds a percentage to every bill, and that is the money the
-  /// floor takes home — there is no separate tip field. Only settled orders
-  /// count: an order still running has not paid anybody yet.
+  /// The branch adds a percentage to every bill (the service charge), and the
+  /// restaurant decides in the cabinet what part of it goes to the waiter who
+  /// served the order — `waiterServiceSharePercent` (#172). The money follows
+  /// the cabinet's Reports → Bonuses rule (EARNED_SERVICE_SQL): settled
+  /// (CLOSED) orders only, and the charge in proportion to what the guest
+  /// actually paid — a bill written off or refunded in part earns that much
+  /// less, one written off whole earns nothing.
+  ///
+  /// A waiter's orders are the ones they served (`servedBy`, written when the
+  /// order is opened or accepted; a later hand-over overwrites it, so the last
+  /// waiter is the one), else the ones they opened. Before #172 this read the
+  /// waiter's whole section (their tables too), which paid two waiters on one
+  /// table for the same bill. Anyone else (cashier, admin) sees the branch.
+  ///
+  /// `serviceCharge` is what the app shows as earned: the waiter's share, or
+  /// the whole charge while the percent is 0 («not set», as every branch was
+  /// before #172) — so an older app keeps showing what it always did.
+  /// `serviceCollected` and `waiterShare` are there for an app that wants both.
+  /// «Today» is the branch's calendar day, not the box process's, and an order
+  /// belongs to the day it was opened (created_at), as in the cabinet's
+  /// reports: a bill opened at 23:50 and closed at 00:20 is yesterday's in both.
   ///
   /// Summed on the server because the history screen is paged; adding up the
   /// page in hand would report a fraction of a shift and look like the truth.
   async earnings(ctx: RequestContext) {
-    const scope = await this.waiterScope(ctx);
-    const settled = { ...scope, branchId: ctx.branchId, orderStatus: 'CLOSED' as const };
-
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-
-    const [allTime, today] = await Promise.all([
-      this.prisma.order.aggregate({
-        where: settled,
-        _sum: { taxTotal: true, total: true },
-        _count: true,
-      }),
-      this.prisma.order.aggregate({
-        where: { ...settled, closedAt: { gte: startOfToday } },
-        _sum: { taxTotal: true, total: true },
-        _count: true,
-      }),
-    ]);
-
-    const shape = (agg: {
-      _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
-      _count: number;
-    }) => ({
-      orders: agg._count,
-      serviceCharge: (agg._sum.taxTotal ?? ZERO).toFixed(2),
-      turnover: (agg._sum.total ?? ZERO).toFixed(2),
+    const isWaiter = await this.isWaiterRole(ctx.roleId);
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: ctx.branchId },
+      select: { waiterServiceSharePercent: true, timezone: true },
     });
+    const sharePercent = clampSharePercent(branch?.waiterServiceSharePercent);
+    const startOfToday = startOfDayIn(branch?.timezone || 'Asia/Ashgabat');
 
-    return { today: shape(today), allTime: shape(allTime) };
+    const mine = isWaiter
+      ? Prisma.sql`AND (o.served_by = ${ctx.userId}::uuid OR (o.served_by IS NULL AND o.created_by = ${ctx.userId}::uuid))`
+      : Prisma.empty;
+    const [row] = await this.prisma.$queryRaw<
+      { orders: number; ordersToday: number; collected: string; collectedToday: string; turnover: string; turnoverToday: string }[]
+    >`
+      SELECT COUNT(*)::int AS orders,
+             (COUNT(*) FILTER (WHERE o.created_at >= ${startOfToday}))::int AS "ordersToday",
+             COALESCE(SUM(${Prisma.raw(EARNED_SERVICE_SQL)}), 0)::numeric(12,2)::text AS collected,
+             COALESCE(SUM(${Prisma.raw(EARNED_SERVICE_SQL)}) FILTER (WHERE o.created_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "collectedToday",
+             COALESCE(SUM(o.total), 0)::numeric(12,2)::text AS turnover,
+             COALESCE(SUM(o.total) FILTER (WHERE o.created_at >= ${startOfToday}), 0)::numeric(12,2)::text AS "turnoverToday"
+      FROM orders o
+      ${Prisma.raw(REFUNDS_JOIN)}
+      WHERE o.branch_id = ${ctx.branchId}::uuid AND o.order_status = 'CLOSED' ${mine}`;
+
+    const shape = (orders: number, collectedText: string, turnover: string) => {
+      const collected = Number(collectedText) || 0;
+      return {
+        orders,
+        serviceCharge: takeHome(collected, sharePercent).toFixed(2),
+        serviceCollected: collected.toFixed(2),
+        waiterShare: waiterShare(collected, sharePercent).toFixed(2),
+        turnover: (Number(turnover) || 0).toFixed(2),
+      };
+    };
+
+    return {
+      sharePercent,
+      today: shape(row?.ordersToday ?? 0, row?.collectedToday ?? '0', row?.turnoverToday ?? '0'),
+      allTime: shape(row?.orders ?? 0, row?.collected ?? '0', row?.turnover ?? '0'),
+    };
   }
 
   async listPendingOrders(ctx: RequestContext, query: PendingOrderQueryDto = {}) {

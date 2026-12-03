@@ -208,6 +208,9 @@ model Branch {
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
   /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
   maxOrderDiscountPercent Int     @default(100) @map("max_order_discount_percent")
+  /// «Официанту — N % от сервисного сбора» (#172), 0–100. 0 = не задано:
+  /// «Мой заработок» показывает весь сбор, как до этой колонки. Synced.
+  waiterServiceSharePercent Int   @default(0) @map("waiter_service_share_percent")
 
   /// What holding a table costs the guest. Charged once per booking, on top
   /// of the food and never discounted. 0 turns it off.

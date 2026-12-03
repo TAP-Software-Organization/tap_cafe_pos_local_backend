@@ -64,6 +64,8 @@ export class SettingsService {
         name: true,
         serviceTaxPercent: true,
         maxOrderDiscountPercent: true,
+        // #172: read-only here — the cabinet sets it, the cloud owns it.
+        waiterServiceSharePercent: true,
         bookingFee: true,
         menuPasswordHash: true,
         receiptPrinterIp: true,
