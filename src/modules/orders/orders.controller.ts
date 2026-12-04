@@ -21,6 +21,7 @@ import { CreateOrderDto } from './dto/create-order.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
+import { UpdateOrderDetailsDto } from './dto/update-order-details.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
@@ -214,6 +215,22 @@ export class OrdersController {
     @Body() dto: ChangeOrderTypeDto,
   ) {
     return this.ordersService.changeOrderType(ctx, id, dto);
+  }
+
+  @Patch(':id/details')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Fix what the guest dictated — name, phone, address, trip price, note',
+    description:
+      'A field left out of the body is left alone; an empty string clears it. ' +
+      'A delivery cannot have its address cleared.',
+  })
+  updateOrderDetails(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderDetailsDto,
+  ) {
+    return this.ordersService.updateOrderDetails(ctx, id, dto);
   }
 
   @Patch(':id/table')

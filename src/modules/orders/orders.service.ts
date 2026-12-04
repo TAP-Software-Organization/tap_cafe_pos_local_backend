@@ -50,6 +50,7 @@ import { LicenceService } from '../licence/licence.service';
 import { BillLineDto, RequestBillDto } from './dto/request-bill.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
+import { UpdateOrderDetailsDto } from './dto/update-order-details.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { AddItemDto, MAX_NOTE_LENGTH } from './dto/add-item.dto';
 import { AddItemsDto } from './dto/add-items.dto';
@@ -68,7 +69,6 @@ import {
   pausedUntil,
 } from '../settings/branch-settings';
 
-const EDITABLE_STATUSES = ['PENDING', 'OPEN'];
 /// Tickets now print by themselves, which moves an order to SENT_TO_KITCHEN
 /// while the guest is still at the table. Adding has to survive that, or the
 /// follow-up order the auto-printer is built for could never be taken.
@@ -1186,14 +1186,33 @@ export class OrdersService {
     return updated;
   }
 
+  /// Снять со счёта строку, которой кухня ещё не видела.
+  ///
+  /// Пока это было «только пока заказ открыт», снять лишнее нельзя было ровно
+  /// тогда, когда это нужно: заказ ушёл на кухню, гость дозаказал ещё одно
+  /// блюдо и передумал — а строка, которую никто не готовит, держалась в
+  /// счёте до самой оплаты. Теперь живой заказ не мешает: смотрят на строку,
+  /// а не на заказ.
+  ///
+  /// Напечатанную строку этот путь не трогает: её готовят, о снятии кухне
+  /// надо сказать бумагой, и кто за неё платит, решает кассир. Это отмена —
+  /// `POST :id/items/:itemId/cancel`.
   async removeItem(ctx: RequestContext, orderId: string, itemId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
-    this.requireStatus(order, EDITABLE_STATUSES, 'Order is not open for editing');
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for changes');
     await this.assertCanEditOrder(ctx, order);
 
     const item = order.items.find((i) => i.id === itemId);
     if (!item) throw new NotFoundException('Order item not found');
     await this.assertMayEditItems(ctx, order);
+    if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
+    if (item.printedAt || item.served) {
+      httpFail(
+        400,
+        'The kitchen already has this line — take it off with ' +
+          'POST /orders/:id/items/:itemId/cancel, which tells them and decides who pays',
+      );
+    }
 
     await this.prisma.orderItem.delete({ where: { id: itemId } });
     await this.recomputeTotals(order.id);
@@ -1721,6 +1740,72 @@ export class OrdersService {
     });
     // Снимает или начисляет доставку и гасит отпечатанный счёт, если сумма
     // поехала.
+    await this.recomputeTotals(order.id);
+
+    const changed = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
+    return changed;
+  }
+
+  /// Поправить то, что гость продиктовал: имя, телефон, адрес, цену
+  /// поездки, заметку.
+  ///
+  /// Касса умела менять в живом заказе всё, кроме этого: блюда дописать,
+  /// строку уменьшить, тип переключить, стол поменять — а адрес доставки
+  /// нет. Гость, передумавший, куда везти, стоил отмены заказа и набора
+  /// его заново, вместе с потерянным номером и уже отпечатанными тикетами.
+  ///
+  /// Поле, которого нет в запросе, не трогают: касса шлёт только то, что
+  /// кассир действительно исправил. Пустая строка — «сотри».
+  async updateOrderDetails(
+    ctx: RequestContext,
+    orderId: string,
+    dto: UpdateOrderDetailsDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for changes');
+    await this.assertCanEditOrder(ctx, order);
+    await this.assertMayEditItems(ctx, order);
+
+    const isDelivery = order.orderType === 'DELIVERY';
+
+    const address = dto.deliveryAddress?.trim();
+    if (isDelivery && address !== undefined && address.length === 0) {
+      httpFail(400, 'A delivery needs an address');
+    }
+
+    // Цена поездки есть только у доставки. Ставить её на «с собой» нечему:
+    // пересчёт её там не читает, а в заказе остался бы след разговора,
+    // которого не было.
+    if (dto.deliveryFee !== undefined && !isDelivery) {
+      httpFail(400, 'Only a delivery has a price for the trip');
+    }
+
+    const data: Prisma.OrderUpdateInput = {};
+    if (dto.customerName !== undefined) {
+      data.customerName = dto.customerName.trim() || null;
+    }
+    if (dto.customerPhone !== undefined) {
+      data.customerPhone = dto.customerPhone.trim() || null;
+    }
+    if (address !== undefined) {
+      data.deliveryAddress = address.length > 0 ? address : null;
+    }
+    if (dto.note !== undefined) {
+      data.note = dto.note.trim() || null;
+    }
+    // Цену держит своя колонка, а `deliveryFee` — то, что платят. Пересчёт
+    // ниже читает пару и сам решает про порог бесплатной доставки, когда
+    // своей цены нет.
+    if (dto.deliveryFee !== undefined) {
+      data.deliveryFeeOverride = dto.deliveryFee == null ? null : money(dto.deliveryFee);
+    }
+
+    if (Object.keys(data).length === 0) return order;
+
+    await this.prisma.order.update({ where: { id: order.id }, data });
+    // Адрес мог увести заказ за порог бесплатной доставки, а своя цена —
+    // переписать её целиком. И то и другое меняет счёт.
     await this.recomputeTotals(order.id);
 
     const changed = await this.findOwned(order.id, ctx.branchId);

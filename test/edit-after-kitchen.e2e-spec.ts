@@ -151,10 +151,39 @@ describe('changing a line after it reached the kitchen', () => {
     it('deleting a sent line is still refused — refusing it is the way', async () => {
       // Hard delete would lose the record of what the guest sent back.
       const { id, itemId } = await sentOrder();
-      await request(server())
+      const res = await request(server())
         .delete(`/orders/${id}/items/${itemId}`)
         .set('Authorization', `Bearer ${cashierToken}`)
         .expect(400);
+      // И говорит, куда идти: отмена скажет кухне и спросит, кто платит.
+      expect(res.body.message).toContain('cancel');
+    });
+
+    /// Блюдо, дописанное в заказ, который уже готовят, кухня ещё не видела:
+    /// снять его — это снять лишнюю строку, а не отменить готовое.
+    ///
+    /// Раньше «живой заказ» запирал и такую строку: удалять позволялось,
+    /// только пока заказ открыт, то есть ровно до того момента, когда это
+    /// нужно. Строка, которую никто не готовит, висела в счёте до оплаты.
+    it('a line the kitchen has not seen comes off a cooking order', async () => {
+      const { id } = await sentOrder();
+      const added = await request(server())
+        .post(`/orders/${id}/items`)
+        .set('Authorization', `Bearer ${cashierToken}`)
+        .send({ itemType: 'DISH', dishId: world.dishId, quantity: 1 })
+        .expect(201);
+      const fresh = (added.body.items as { id: string; printedAt: string | null }[]).find(
+        (i) => i.printedAt === null,
+      );
+      expect(fresh).toBeDefined();
+
+      await request(server())
+        .delete(`/orders/${id}/items/${fresh!.id}`)
+        .set('Authorization', `Bearer ${cashierToken}`)
+        .expect(200);
+
+      const after = await reload(id);
+      expect(after.items.map((i) => i.id)).not.toContain(fresh!.id);
     });
   });
 
