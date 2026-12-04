@@ -147,6 +147,7 @@ const WORDS = {
   cashier: { en: 'Cashier', ru: 'Кассир', tm: 'Kassir' },
   cancel: { en: '** CANCEL **', ru: '** ОТМЕНА **', tm: '** GOÝBOLSUN **' },
   doNotMake: { en: 'DO NOT MAKE', ru: 'НЕ ГОТОВИТЬ', tm: 'TAÝÝARLAMAŇ' },
+  orderCancelled: { en: 'ORDER CANCELLED', ru: 'ЗАКАЗ ОТМЕНЁН', tm: 'SARGYT ÝATYRYLDY' },
   reason: { en: 'Reason', ru: 'Причина', tm: 'Sebäbi' },
   changed: { en: '** CHANGED **', ru: '** ИЗМЕНЕНО **', tm: '** ÜÝTGEDI **' },
   nowMake: { en: 'NOW MAKE:', ru: 'ТЕПЕРЬ ГОТОВИТЬ:', tm: 'INDI TAÝÝARLAŇ:' },
@@ -1225,6 +1226,53 @@ export function buildCancelTicket(params: {
     ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
     FEED_AND_CUT,
   ];
+  return lines.join('\n');
+}
+
+/// Говорит станции, что заказ сняли целиком.
+///
+/// Тот же громкий стоп-тикет, что и для одной строки, только строк здесь
+/// столько, сколько этой станции досталось из заказа: повар держит в руках
+/// бумагу с заказом и должен найти на стоп-тикете те же блюда, а не одно
+/// «заказ №12 отменён» без списка — у него на рельсе может висеть три
+/// двенадцатых из разных смен.
+export function buildOrderCancelTicket(params: {
+  stationName: string;
+  orderNumber: number;
+  tableLabel?: string;
+  orderType?: TicketOrderType;
+  items: KitchenLine[];
+  reason: string;
+  lang: TicketLang;
+  paperWidth?: number | null;
+}): string {
+  const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
+  const lines = [
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
+    SIZE_TALL + BOLD_ON + word('orderCancelled', lang) + BOLD_OFF + SIZE_NORMAL,
+    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
+    orderLine(params.orderNumber, lang, params.tableLabel),
+    ...(params.orderType ? [`** ${orderTypeWord(params.orderType, lang)} **`] : []),
+    stamp(),
+    ALIGN_LEFT + rule('=', L),
+  ];
+  params.items.forEach((item, index) => {
+    if (index > 0) lines.push('');
+    lines.push(...calloutLines(L, item));
+    if (item.context != null) {
+      for (const chunk of wrap(`(${sanitize(item.context)})`, L.width - 3)) {
+        lines.push('   ' + chunk);
+      }
+    }
+  });
+  lines.push(
+    rule('-', L),
+    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
+    rule('=', L),
+    ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
+    FEED_AND_CUT,
+  );
   return lines.join('\n');
 }
 

@@ -260,6 +260,13 @@ model Branch {
   receiptShowLogo  Boolean @default(true) @map("receipt_show_logo")
   receiptShowQr    Boolean @default(true) @map("receipt_show_qr")
 
+  /// Сколько минут после отправки на кухню заказ ещё можно отменить с кассы.
+  /// Дальше — только с правом администратора филиала (`settings.manage`).
+  /// 0 — после кухни отменяет только администратор. Доставки окно не держит:
+  /// «клиент не взял заказ» выясняется через час, а не через пять минут.
+  /// Парная миграция 20261204130000_kitchen_cancel_window в облаке.
+  kitchenCancelMinutes Int @default(5) @map("kitchen_cancel_minutes")
+
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   tenant                  Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
