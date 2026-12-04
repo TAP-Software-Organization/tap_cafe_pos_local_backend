@@ -41,6 +41,14 @@ export interface AppliedService {
   direction: string;
   chargeType: string;
   amount: Prisma.Decimal | number;
+
+  /// Как её зовут. Расчёту имя не нужно, но тот же список показывают гостю —
+  /// в корзине планшета и на кассе, — и «плюс 6.75» без объяснения там не
+  /// годится.
+  name?: string;
+  nameRu?: string | null;
+  nameTm?: string | null;
+  nameTr?: string | null;
 }
 
 export interface OrderPricing {

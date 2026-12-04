@@ -994,6 +994,9 @@ model Order {
   writeOffBy      String?   @map("write_off_by") @db.Uuid
   writeOffAt      DateTime? @map("write_off_at") @db.Timestamptz(6)
   note            String?   @db.Text
+  /// Почему кассир снял с заказа услуги. Строки снятых услуг удаляются, а
+  /// причина должна пережить их.
+  serviceNote String? @map("service_note") @db.VarChar(400)
   cancelledReason String?   @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
   /// customer isn't a User. servedBy is the waiter handling the order: the

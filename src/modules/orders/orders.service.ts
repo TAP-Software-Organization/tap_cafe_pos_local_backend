@@ -7,6 +7,7 @@ import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
 import { billDiscount } from './bill-discount-share';
 import { AppliedService, priceOrder } from './order-pricing';
+import { SetServiceChargesDto } from './dto/order-service-charge.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { PublicQuoteDto } from './dto/public-quote.dto';
@@ -1282,6 +1283,12 @@ export class OrdersService {
       direction: s.direction,
       chargeType: s.chargeType,
       amount: s.amount,
+      // Имена нужны не расчёту, а корзине: гость должен видеть, за что с
+      // него берут, а не «плюс 6.75» без объяснения.
+      name: s.name,
+      nameRu: s.nameRu,
+      nameTm: s.nameTm,
+      nameTr: s.nameTr,
     }));
   }
 
@@ -1342,6 +1349,96 @@ export class OrdersService {
         amount: service.amount,
         createdBy: ctx.userId ?? null,
       },
+    });
+
+    await this.recomputeTotals(order.id);
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
+  /// Весь набор услуг заказа разом: что осталось отмеченным — то и стоит.
+  ///
+  /// Кассир больше не добавляет услуги по одной и не снимает их по одной.
+  /// Он открывает список, видит птички на тех, что уже на заказе, и
+  /// переставляет их: поставил — услуга встала, снял — ушла. Это и есть
+  /// одна операция, а не набор отдельных, и делать её надо целиком, иначе
+  /// между двумя запросами заказ побывал бы в состоянии, которого кассир не
+  /// выбирал.
+  ///
+  /// [note] — почему сняли. Снятая автоуслуга это решение, за которым стоит
+  /// причина; строки снятых услуг удаляются, а причина остаётся на заказе.
+  async setServiceCharges(
+    ctx: RequestContext,
+    orderId: string,
+    dto: SetServiceChargesDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
+    await this.assertCanEditOrder(ctx, order);
+
+    const wanted = new Set<string>(dto.serviceChargeIds ?? []);
+    const current = await this.prisma.orderServiceCharge.findMany({
+      where: { orderId: order.id },
+    });
+
+    // Снимают только то, что было. Право спрашивается до единой записи:
+    // половина переставленных птичек хуже, чем ни одной.
+    for (const row of current) {
+      if (row.serviceChargeId && !wanted.has(row.serviceChargeId)) {
+        await this.assertMayWaive(ctx, row.serviceChargeId);
+      }
+    }
+
+    const services = await this.prisma.serviceCharge.findMany({
+      where: {
+        id: { in: [...wanted] },
+        branchId: ctx.branchId,
+        deletedAt: null,
+        isActive: true,
+      },
+    });
+    if (services.length !== wanted.size) {
+      throw new NotFoundException('Service charge not found');
+    }
+
+    const have = new Map(
+      current.filter((r) => r.serviceChargeId).map((r) => [r.serviceChargeId!, r]),
+    );
+
+    await this.prisma.$transaction(async (tx) => {
+      // Уже стоящие не трогаем: у них свой снимок цены, и переписать его
+      // сегодняшним значило бы задним числом изменить вчерашний счёт.
+      const gone = current.filter(
+        (r) => !r.serviceChargeId || !wanted.has(r.serviceChargeId),
+      );
+      if (gone.length > 0) {
+        await tx.orderServiceCharge.deleteMany({
+          where: { id: { in: gone.map((r) => r.id) } },
+        });
+      }
+      for (const service of services) {
+        if (have.has(service.id)) continue;
+        await tx.orderServiceCharge.create({
+          data: {
+            orderId: order.id,
+            serviceChargeId: service.id,
+            nameSnapshot: service.name,
+            nameRuSnapshot: service.nameRu,
+            nameTmSnapshot: service.nameTm,
+            nameTrSnapshot: service.nameTr,
+            direction: service.direction,
+            chargeType: service.chargeType,
+            amount: service.amount,
+            createdBy: ctx.userId ?? null,
+          },
+        });
+      }
+      const note = dto.note?.trim();
+      await tx.order.update({
+        where: { id: order.id },
+        data: { serviceNote: note ? note.slice(0, 400) : null },
+      });
     });
 
     await this.recomputeTotals(order.id);
@@ -2944,6 +3041,18 @@ export class OrdersService {
       // из справочника.
       serviceCharge: pricing.serviceCharges.toFixed(2),
       serviceChargePercent: taxPercent,
+      // Поимённо: планшет и касса показывают гостю, из чего сложилась
+      // надбавка, а не одну сумму без объяснения.
+      services: autoServices.map((s, i) => ({
+        nameSnapshot: s.name,
+        nameRuSnapshot: s.nameRu,
+        nameTmSnapshot: s.nameTm,
+        nameTrSnapshot: s.nameTr,
+        direction: s.direction,
+        chargeType: s.chargeType,
+        amount: new Prisma.Decimal(s.amount).toFixed(2),
+        total: pricing.serviceTotals[i].toFixed(2),
+      })),
       // Скидки-услуги — отдельно: «минус 20% персоналу» снимает деньги, а не
       // добавляет, и в одну сумму с наценками его складывать нельзя.
       serviceDiscount: pricing.serviceDiscounts.toFixed(2),

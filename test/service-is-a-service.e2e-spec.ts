@@ -206,6 +206,74 @@ describe('обслуживание живёт в справочнике услу
     expect(Number(res.body.money.discounts)).toBeGreaterThan(0);
   });
 
+  it('кассир переставляет птички: снятое уходит, отмеченное встаёт', async () => {
+    const auto = await serviceOf();
+    const vip = await serviceOf({
+      nameRu: 'VIP-комната',
+      chargeType: 'FIXED',
+      amount: '50',
+      isAuto: false,
+    });
+    const order = await dineIn().expect(201);
+    expect(order.body.serviceCharges).toHaveLength(1);
+
+    await grantWaive();
+
+    // Обслуживание сняли, VIP поставили — одной операцией.
+    const after = await request(server())
+      .put(`/orders/${order.body.id}/service-charges`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ serviceChargeIds: [vip.id], note: 'Банкет по договору' })
+      .expect(200);
+
+    expect(after.body.serviceCharges).toHaveLength(1);
+    expect(after.body.serviceCharges[0].serviceChargeId).toBe(vip.id);
+    expect(after.body.serviceNote).toBe('Банкет по договору');
+    // Снятая автоуслуга больше не в сумме.
+    expect(Number(after.body.total)).toBeCloseTo(Number(after.body.subtotal) + 50, 2);
+    expect(auto.id).toBeTruthy();
+  });
+
+  it('без права птичку с автоуслуги не снять, и заказ не тронут', async () => {
+    await serviceOf();
+    const order = await dineIn().expect(201);
+
+    await request(server())
+      .put(`/orders/${order.body.id}/service-charges`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ serviceChargeIds: [], note: 'просто так' })
+      .expect(403);
+
+    // Ни одной записи: половина переставленных птичек хуже, чем ни одной.
+    const after = await request(server())
+      .get(`/orders/${order.body.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(200);
+    expect(after.body.serviceCharges).toHaveLength(1);
+    expect(after.body.serviceNote).toBeNull();
+  });
+
+  it('уже стоящая услуга сохраняет свой снимок цены', async () => {
+    const auto = await serviceOf();
+    const order = await dineIn().expect(201);
+    const before = order.body.serviceCharges[0];
+
+    // Цена в справочнике выросла, а на заказе должна остаться прежней.
+    await fixture.prisma.serviceCharge.update({
+      where: { id: auto.id },
+      data: { amount: '25' },
+    });
+
+    const after = await request(server())
+      .put(`/orders/${order.body.id}/service-charges`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ serviceChargeIds: [auto.id] })
+      .expect(200);
+
+    expect(after.body.serviceCharges[0].id).toBe(before.id);
+    expect(Number(after.body.serviceCharges[0].amount)).toBe(10);
+  });
+
   /// Выдать роли кассира право снимать автоуслуги.
   const grantWaive = () => grant('orders.waive_service');
 

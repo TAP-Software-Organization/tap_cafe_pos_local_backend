@@ -138,7 +138,6 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'orders.create',
     'orders.view',
     'orders.cancel',
-    'orders.waive_service',
     'payments.capture',
     'shifts.open',
     'shifts.close',
