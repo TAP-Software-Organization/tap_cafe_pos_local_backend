@@ -56,9 +56,12 @@ case "$cmd" in
     scp -P "$SSH_PORT" "$LOCAL/$ver/$file" "$SSH_HOST:$REMOTE_DIR/$file.part"
     ssh -p "$SSH_PORT" "$SSH_HOST" "set -e; cd $REMOTE_DIR
       test \"\$(sha256sum $file.part | cut -d' ' -f1)\" = $want || { echo 'checksum mismatch on the server'; exit 1; }
-      mv $file.part $file"
+      # nginx reads the file as another user: a file that arrived as owner-only
+      # (a browser download is saved 0600, scp keeps that) answers 403, and the
+      # box's update says \"access denied\". So the server copy is always 0644.
+      chmod 644 $file.part; mv $file.part $file"
     scp -P "$SSH_PORT" "$LOCAL/$ver/latest.json" "$SSH_HOST:$REMOTE_DIR/latest.json.part"
-    ssh -p "$SSH_PORT" "$SSH_HOST" "set -e; cd $REMOTE_DIR; mv latest.json.part latest.json
+    ssh -p "$SSH_PORT" "$SSH_HOST" "set -e; cd $REMOTE_DIR; chmod 644 latest.json.part; mv latest.json.part latest.json
       ls -t zakazet-box-*.zip | tail -n +$((KEEP + 1)) | xargs -r rm -f
       ls -lh"
     echo "--- public check"

@@ -196,7 +196,13 @@ $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (Test-Path $tar) { & $tar -xf $zip -C $partial; if ($LASTEXITCODE -ne 0) { Fail 'unpack failed' } }
 else { Expand-Archive $zip -DestinationPath $partial -Force }
 if (-not (Test-Path (Join-Path $partial 'dist\main.js'))) { Fail 'package has no dist\main.js' }
-Rename-Item $partial (Split-Path $dir -Leaf)
+# An antivirus scanning the freshly unpacked files holds the folder for a few
+# seconds, and the rename then fails with "access denied". Wait it out.
+$renamed = $false
+for ($i = 1; $i -le 10 -and -not $renamed; $i++) {
+  try { Rename-Item $partial (Split-Path $dir -Leaf) -ErrorAction Stop; $renamed = $true }
+  catch { if ($i -eq 10) { Fail "could not rename the unpacked folder (antivirus?): $($_.Exception.Message)" }; Start-Sleep 3 }
+}
 
 try { Initialize-Data $running; Initialize-Release $dir } catch { Fail $_.Exception.Message }
 
