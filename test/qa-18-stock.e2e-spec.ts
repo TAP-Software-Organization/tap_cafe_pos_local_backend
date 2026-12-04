@@ -16,6 +16,9 @@ describe('qa/18 — stock, end to end', () => {
   let bonesId: string;
   let brothId: string;
 
+  // The shortage check is off on a box unless its .env turns it on.
+  beforeAll(() => { process.env.STOCK_AUTO_STOPLIST = 'on'; });
+  afterAll(() => { delete process.env.STOCK_AUTO_STOPLIST; });
   beforeAll(() => fixture.start());
   afterAll(() => fixture.stop());
 
