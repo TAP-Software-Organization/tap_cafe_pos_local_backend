@@ -232,6 +232,77 @@ export class PaymentsService {
     return updated;
   }
 
+  /// The courier has handed the food over, said at the till (POST
+  /// /orders/:id/delivered).
+  ///
+  /// A delivery the courier paid for at pickup stayed "Оплачено курьером"
+  /// for good when nobody tapped "Delivered" in the courier app: the courier
+  /// works without it, the phone died, the cafe's own driver took the bag.
+  /// That tap was the only thing that finished the order, and the till had
+  /// no button for it — the order hung in the live list and in the delivery
+  /// count, never closed, its ingredients never taken off the shelf.
+  ///
+  /// This is the same "Delivered", pressed by the cafe: the delivery row goes
+  /// DELIVERED (it syncs, so the courier app and the guest see it too), the
+  /// order goes DELIVERED, and a paid one closes on the spot — the rule the
+  /// courier's own tap follows (see syncAmountPaid). An unpaid one stays
+  /// DELIVERED, waiting for the courier's money, which then closes it.
+  ///
+  /// Saying it twice is harmless: an order already closed after delivery is
+  /// returned as it is.
+  async markDelivered(ctx: RequestContext, orderId: string) {
+    const order = await this.findOwnedOrder(orderId, ctx.branchId);
+    if (order.orderType !== 'DELIVERY') httpFail(400, 'Not a delivery order');
+    const delivery = await this.prisma.delivery.findUnique({ where: { orderId } });
+    if (order.orderStatus === 'CLOSED' && (!delivery || delivery.status === 'DELIVERED')) {
+      return order;
+    }
+    if (TERMINAL_STATUSES.includes(order.orderStatus)) {
+      httpFail(400, 'This order is already closed or cancelled');
+    }
+    if (delivery?.status === 'FAILED') {
+      httpFail(400, 'The courier could not deliver this order — take the food back instead');
+    }
+    if (!order.sentAt) {
+      httpFail(400, 'This order has not gone to the kitchen yet — there is nothing to deliver');
+    }
+
+    let settled: { closedNow: boolean } | undefined;
+    await this.prisma.$transaction(
+      async (tx) => {
+        const now = new Date();
+        if (delivery && delivery.status !== 'DELIVERED') {
+          await tx.delivery.update({
+            where: { orderId },
+            data: {
+              status: 'DELIVERED',
+              deliveredAt: now,
+              pickedUpAt: delivery.pickedUpAt ?? now,
+            },
+          });
+        }
+        // Conditional, so a cashier closing or cancelling it in between wins.
+        await tx.order.updateMany({
+          where: { id: orderId, orderStatus: { notIn: [...TERMINAL_STATUSES, 'DELIVERED'] as any } },
+          data: { orderStatus: 'DELIVERED' },
+        });
+        settled = await this.syncAmountPaid(orderId, tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    const updated = await this.findOwnedOrder(orderId, ctx.branchId);
+    await this.orders.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    // The delivery board draws the run from the delivery row; tell it to re-ask.
+    await this.orders.notifyOrderChanged(updated, 'DELIVERY_UPDATED', {
+      orderId,
+      status: delivery ? 'DELIVERED' : null,
+      failReason: null,
+      closed: settled?.closedNow ?? false,
+    });
+    return updated;
+  }
+
   async voidPayment(ctx: RequestContext, paymentId: string) {
     const payment = await this.findOwnedPayment(paymentId, ctx.branchId);
     if (payment.status !== 'CAPTURED') {
@@ -427,6 +498,10 @@ export class PaymentsService {
         data.closedAt = order.closedAt ?? new Date();
       }
       await db.order.update({ where: { id: orderId }, data });
+      // A delivery is a sale like any other: closing it takes the food off
+      // the shelves (card #112). Before, a delivery closed here or by the
+      // courier's "Delivered" never moved stock at all.
+      if (closeNow) await this.stock.deductForOrder(db, orderId);
       return { amountPaid, closedNow: closeNow, tableId: order.tableId };
     }
 

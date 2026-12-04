@@ -13,6 +13,7 @@ import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { OrdersService } from './orders.service';
 import { detached } from '../../common/detached';
+import { StockLedgerService } from '../stock/stock-ledger.service';
 
 /// Announces orders that arrive by replication rather than through the API.
 ///
@@ -46,6 +47,7 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
     private readonly engine: SyncEngineService,
     private readonly orders: OrdersService,
     private readonly prisma: PrismaService,
+    private readonly stock: StockLedgerService,
   ) {}
 
   onModuleInit(): void {
@@ -305,6 +307,10 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
           },
         });
         if (count === 0) return null;
+        // Closing the sale takes the food off the shelves (card #112), in
+        // the same transaction as the close; idempotent, so the reconcile
+        // or a retry writes nothing twice.
+        await this.stock.deductForOrder(tx, orderId);
         return tx.order.findUniqueOrThrow({ where: { id: orderId } });
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },

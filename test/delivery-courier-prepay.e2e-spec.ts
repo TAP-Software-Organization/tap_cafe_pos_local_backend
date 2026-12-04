@@ -147,6 +147,21 @@ describe('a delivery the courier pays for at pickup', () => {
   }
   const settle = () => new Promise((r) => setTimeout(r, 300));
 
+  /// The till's "Доставлен": the cafe says the food reached the guest.
+  const delivered = (orderId: string, t = token) =>
+    auth(request(server()).post(`/orders/${orderId}/delivered`), t).send({});
+
+  /// What selling this order took off the shelves.
+  const soldFromStock = async (orderId: string) => {
+    const items = await fixture.prisma.orderItem.findMany({
+      where: { orderId },
+      select: { id: true },
+    });
+    return fixture.prisma.stockMovement.count({
+      where: { reason: 'SALE', sourceId: { in: items.map((i) => i.id) } },
+    });
+  };
+
   describe('what the order says the courier pays', () => {
     it('is the total without the delivery fee', async () => {
       const { id, due } = await deliveryWithCourier();
@@ -372,6 +387,9 @@ describe('a delivery the courier pays for at pickup', () => {
       expect(order.paidAt).not.toBeNull();
       // The moment it was delivered, as the server stamped it.
       expect(order.closedAt?.getTime()).toBe(deliveredAt.getTime());
+      // A closed delivery is a sale: its food comes off the shelves, as a
+      // table order's does. It never did for a delivery.
+      expect(await soldFromStock(id)).toBeGreaterThan(0);
     });
 
     it('leaves a delivered order nobody paid for open, for the till to see', async () => {
@@ -461,6 +479,133 @@ describe('a delivery the courier pays for at pickup', () => {
       const order = await reload(id);
       expect(order.orderStatus).toBe('CLOSED');
       expect(order.paidAt).not.toBeNull();
+    });
+  });
+
+  describe('when the till says it was delivered', () => {
+    // The bug (Rasul, 4 Dec 2026): "Когда статус заказа оплачен курьером, он
+    // не отмечается как завершенный". The courier paid at pickup, nobody
+    // tapped Delivered in the courier app, and the till had no way to finish
+    // the order — it stayed "Оплачено курьером" for good.
+    it('closes a delivery the courier paid for', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      const paid = await reload(id);
+      expect(paid.orderStatus).not.toBe('CLOSED');
+
+      const res = await delivered(id).expect(201);
+
+      expect(res.body.orderStatus).toBe('CLOSED');
+      const order = await reload(id);
+      expect(order.orderStatus).toBe('CLOSED');
+      expect(order.closedAt).not.toBeNull();
+      // Paid when the courier paid, not now.
+      expect(order.paidAt?.getTime()).toBe(paid.paidAt?.getTime());
+      expect(Number(order.amountPaid)).toBeCloseTo(due, 2);
+      const run = await fixture.prisma.delivery.findUniqueOrThrow({ where: { orderId: id } });
+      expect(run.status).toBe('DELIVERED');
+      expect(run.deliveredAt).not.toBeNull();
+      expect(run.pickedUpAt).not.toBeNull();
+      expect(await soldFromStock(id)).toBeGreaterThan(0);
+    });
+
+    it('sends the delivered run and the closed order to the server', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+
+      await delivered(id).expect(201);
+
+      const run = await fixture.prisma.delivery.findUniqueOrThrow({ where: { orderId: id } });
+      const queued = await fixture.prisma.$queryRawUnsafe<{ table_name: string; status: string }[]>(
+        `SELECT table_name, coalesce(payload->>'status', payload->>'order_status') AS status
+           FROM sync_outbox
+          WHERE (table_name = 'deliveries' AND row_pk::jsonb->>'id' = $1)
+             OR (table_name = 'orders' AND row_pk::jsonb->>'id' = $2)
+          ORDER BY id DESC`,
+        run.id,
+        id,
+      );
+      expect(queued.find((q) => q.table_name === 'deliveries')?.status).toBe('DELIVERED');
+      expect(queued.find((q) => q.table_name === 'orders')?.status).toBe('CLOSED');
+    });
+
+    it('keeps an unpaid one open until the courier pays, then closes it', async () => {
+      const { id, due } = await deliveryWithCourier();
+
+      const res = await delivered(id).expect(201);
+
+      expect(res.body.orderStatus).toBe('DELIVERED');
+      expect(Number(res.body.courierDueLeft)).toBeCloseTo(due, 2);
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      expect((await reload(id)).orderStatus).toBe('CLOSED');
+    });
+
+    it('can be said twice', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await delivered(id).expect(201);
+      const first = await reload(id);
+
+      const res = await delivered(id).expect(201);
+
+      expect(res.body.orderStatus).toBe('CLOSED');
+      expect((await reload(id)).closedAt?.getTime()).toBe(first.closedAt?.getTime());
+    });
+
+    it('agrees with the courier tapping Delivered afterwards', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await delivered(id).expect(201);
+
+      // The server's late copy of the courier's own tap, money and all stale.
+      await engine.apply(await courierDelivered(id));
+      await settle();
+
+      const order = await reload(id);
+      expect(order.orderStatus).toBe('CLOSED');
+      expect(Number(order.amountPaid)).toBeCloseTo(due, 2);
+    });
+
+    it('closes a delivery the cafe carried without a courier in the system', async () => {
+      const res = await auth(request(server()).post('/orders'))
+        .send({
+          orderType: 'DELIVERY',
+          deliveryAddress: 'Ashgabat, Oguzhan 12',
+          items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+        })
+        .expect(201);
+      const id = res.body.id as string;
+      await auth(request(server()).post(`/orders/${id}/send-to-kitchen`)).expect(201);
+      const { courierDueLeft } = (await auth(request(server()).get(`/orders/${id}`)).expect(200)).body;
+      await pay(id, { type: 'CASH', amount: Number(courierDueLeft) }).expect(201);
+
+      await delivered(id).expect(201);
+
+      expect((await reload(id)).orderStatus).toBe('CLOSED');
+    });
+
+    it('is refused once the courier reported a failed delivery', async () => {
+      const { id, due } = await deliveryWithCourier();
+      await pay(id, { type: 'CASH', amount: due }).expect(201);
+      await courierFailed(id);
+
+      await delivered(id).expect(400);
+      expect((await reload(id)).orderStatus).toBe('READY');
+    });
+
+    it('is refused on a cancelled order and on a table order', async () => {
+      const { id } = await deliveryWithCourier();
+      await auth(request(server()).post(`/orders/${id}/cancel`)).send({ reason: 'guest' }).expect(201);
+      await delivered(id).expect(400);
+
+      const table = await auth(request(server()).post('/orders'))
+        .send({
+          orderType: 'DINE_IN',
+          tableId: world.assignedTableId,
+          items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+        })
+        .expect(201);
+      await delivered(table.body.id).expect(400);
     });
   });
 
