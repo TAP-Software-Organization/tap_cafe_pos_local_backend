@@ -18,7 +18,7 @@ import { AutoPrintService } from './auto-print.service';
  */
 describe('auto-print stops when the app closes', () => {
   const service = () =>
-    new AutoPrintService({} as never, {} as never, {} as never);
+    new AutoPrintService({} as never, {} as never, {} as never, {} as never);
 
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
