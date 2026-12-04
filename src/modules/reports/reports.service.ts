@@ -88,7 +88,7 @@ export class ReportsService {
       closedAt: { gte: from, lte: to },
     };
 
-    const [totals, cancelled] = await Promise.all([
+    const [totals, cancelled, services] = await Promise.all([
       this.prisma.order.aggregate({
         where: closed,
         _sum: { total: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
@@ -101,7 +101,19 @@ export class ReportsService {
           updatedAt: { gte: from, lte: to },
         },
       }),
+      // Обслуживание переехало из колонки заказа в строки услуг, и считать
+      // его теперь надо там же. Берутся только наценки: «минус 20%
+      // персоналу» — это скидка, и складывать её с обслуживанием в одну
+      // цифру значит занижать обе.
+      this.prisma.orderServiceCharge.groupBy({
+        by: ['direction'],
+        where: { order: closed },
+        _sum: { total: true },
+      }),
     ]);
+
+    const serviceSum = (direction: string) =>
+      services.find((row) => row.direction === direction)?._sum.total ?? ZERO;
 
     const orders = totals._count._all;
     const turnover = totals._sum.total ?? ZERO;
@@ -112,8 +124,16 @@ export class ReportsService {
       // Nothing sold is not an average of nothing — it is no average at all,
       // and a screen showing "0" would read as "we served free food".
       averageCheck: orders === 0 ? null : turnover.div(orders).toFixed(2),
-      serviceCharge: (totals._sum.taxTotal ?? ZERO).toFixed(2),
-      discounts: (totals._sum.discountTotal ?? ZERO).toFixed(2),
+      // Старая колонка заказа складывается с новыми строками: в периоде,
+      // который застал переезд, часть заказов посчитана по-старому, и
+      // отбросить её значило бы потерять выручку за эти дни.
+      serviceCharge: (totals._sum.taxTotal ?? ZERO)
+        .add(serviceSum('CHARGE'))
+        .toFixed(2),
+      // Скидки-услуги идут к скидкам, а не против обслуживания.
+      discounts: (totals._sum.discountTotal ?? ZERO)
+        .add(serviceSum('DISCOUNT'))
+        .toFixed(2),
       writeOff: (totals._sum.writeOffAmount ?? ZERO).toFixed(2),
       cancelledOrders: cancelled,
     };

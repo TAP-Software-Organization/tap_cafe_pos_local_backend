@@ -164,12 +164,58 @@ describe('обслуживание живёт в справочнике услу
     expect(Number(after.body.total)).toBeCloseTo(Number(after.body.subtotal), 2);
   });
 
+  it('сводка считает обслуживание, а не показывает ноль', async () => {
+    await serviceOf();
+    const order = await dineIn().expect(201);
+
+    // Закрываем заказ: сводка считает только закрытые.
+    await fixture.prisma.order.update({
+      where: { id: order.body.id },
+      data: { orderStatus: 'CLOSED', closedAt: new Date() },
+    });
+
+    await grant('reports.view');
+    const res = await request(server())
+      .get('/reports/summary?period=today')
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(200);
+
+    // Десять процентов от еды — та же сумма, что на заказе.
+    // Деньги сводки лежат в `money`, а не в корне ответа.
+    expect(Number(res.body.money.serviceCharge)).toBeCloseTo(
+      Number(order.body.serviceCharges[0].total),
+      2,
+    );
+  });
+
+  it('услуга-скидка идёт к скидкам, а не против обслуживания', async () => {
+    await serviceOf({ direction: 'DISCOUNT', nameRu: 'Персонал' });
+    const order = await dineIn().expect(201);
+    await fixture.prisma.order.update({
+      where: { id: order.body.id },
+      data: { orderStatus: 'CLOSED', closedAt: new Date() },
+    });
+
+    await grant('reports.view');
+    const res = await request(server())
+      .get('/reports/summary?period=today')
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(200);
+
+    expect(Number(res.body.money.serviceCharge)).toBe(0);
+    expect(Number(res.body.money.discounts)).toBeGreaterThan(0);
+  });
+
   /// Выдать роли кассира право снимать автоуслуги.
-  async function grantWaive() {
+  const grantWaive = () => grant('orders.waive_service');
+
+  /// Фикстура раздаёт кассиру не все права — отчёты, например, ему там не
+  /// нужны. Выдаём точечно тому тесту, которому надо.
+  async function grant(name: string) {
     const permission = await fixture.prisma.permission.upsert({
-      where: { name: 'orders.waive_service' },
+      where: { name },
       update: {},
-      create: { name: 'orders.waive_service', groupName: 'orders' },
+      create: { name, groupName: name.split('.')[0] },
     });
     await fixture.prisma.rolePermission.create({
       data: { roleId: world.cashierCtx.roleId, permissionId: permission.id },

@@ -462,29 +462,49 @@ export class OrdersService {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    const [allTime, today] = await Promise.all([
+    // Обслуживание переехало из колонки заказа в строки услуг. Старую
+    // колонку всё равно складываем: заказы, закрытые до переезда, посчитаны
+    // по-ней, и отбросить их значило бы занизить выручку за те дни.
+    const servicesOf = async (where: Prisma.OrderWhereInput) =>
+      (
+        await this.prisma.orderServiceCharge.aggregate({
+          where: { order: where, direction: 'CHARGE' },
+          _sum: { total: true },
+        })
+      )._sum.total ?? ZERO;
+
+    const todayWhere = { ...settled, closedAt: { gte: startOfToday } };
+    const [allTime, today, allTimeServices, todayServices] = await Promise.all([
       this.prisma.order.aggregate({
         where: settled,
         _sum: { taxTotal: true, total: true },
         _count: true,
       }),
       this.prisma.order.aggregate({
-        where: { ...settled, closedAt: { gte: startOfToday } },
+        where: todayWhere,
         _sum: { taxTotal: true, total: true },
         _count: true,
       }),
+      servicesOf(settled),
+      servicesOf(todayWhere),
     ]);
 
-    const shape = (agg: {
-      _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
-      _count: number;
-    }) => ({
+    const shape = (
+      agg: {
+        _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
+        _count: number;
+      },
+      services: Prisma.Decimal,
+    ) => ({
       orders: agg._count,
-      serviceCharge: (agg._sum.taxTotal ?? ZERO).toFixed(2),
+      serviceCharge: (agg._sum.taxTotal ?? ZERO).add(services).toFixed(2),
       turnover: (agg._sum.total ?? ZERO).toFixed(2),
     });
 
-    return { today: shape(today), allTime: shape(allTime) };
+    return {
+      today: shape(today, todayServices),
+      allTime: shape(allTime, allTimeServices),
+    };
   }
 
   async listPendingOrders(ctx: RequestContext, query: PendingOrderQueryDto = {}) {
