@@ -111,4 +111,63 @@ describe('the order list, live ones first', () => {
 
     expect(res.body.total).toBe(2);
   });
+
+  /// Экран стола и списки по типу — про сегодня, а не про всю историю кафе.
+  ///
+  /// На столе 4 лежали октябрьские отменённые счета, под живым заказом и
+  /// над ничем. За старым счётом ходят в «Все заказы»; на столе он мешает.
+  describe('доделанные — только сегодняшние', () => {
+    /// Сколько минут назад была полночь: всё, что раньше, — вчера.
+    const sinceMidnight = () => {
+      const now = new Date();
+      return now.getHours() * 60 + now.getMinutes() + 1;
+    };
+
+    it('вчерашний закрытый на экран не идёт, сегодняшний идёт', async () => {
+      await order(1, 'CLOSED', sinceMidnight() + 60);
+      await order(2, 'CLOSED', 10);
+
+      expect(await listed('?settledToday=true')).toEqual([2]);
+    });
+
+    it('вчерашний живой остаётся: за столом ещё сидят', async () => {
+      // Счёт, открытый вчера вечером, закрывают сегодня — и закрывают с
+      // этого самого экрана. Пропади он отсюда, закрыть было бы нечем.
+      await order(1, 'OPEN', sinceMidnight() + 180);
+      await order(2, 'CLOSED', sinceMidnight() + 60);
+
+      expect(await listed('?settledToday=true')).toEqual([1]);
+    });
+
+    it('без флага видно всё: это и есть «Все заказы»', async () => {
+      await order(1, 'CLOSED', sinceMidnight() + 60);
+      await order(2, 'CLOSED', 10);
+
+      expect(await listed()).toEqual([2, 1]);
+    });
+
+    it('счёт называет то, что в списке, а не то, что в базе', async () => {
+      // Иначе «найдено 3» под списком из одного — ответ на вопрос, которого
+      // никто не задавал.
+      await order(1, 'CLOSED', sinceMidnight() + 60);
+      await order(2, 'CLOSED', sinceMidnight() + 120);
+      await order(3, 'OPEN', 10);
+
+      const res = await api()
+        .get('/orders?settledToday=true')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+
+      expect(res.body.total).toBe(1);
+      expect(res.body.items).toHaveLength(1);
+    });
+
+    it('порядок внутри сегодняшнего прежний: живые сверху', async () => {
+      await order(1, 'CLOSED', 5);
+      await order(2, 'OPEN', 120);
+      await order(3, 'CLOSED', sinceMidnight() + 30);
+
+      expect(await listed('?settledToday=true')).toEqual([2, 1]);
+    });
+  });
 });

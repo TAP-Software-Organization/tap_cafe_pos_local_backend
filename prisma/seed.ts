@@ -138,6 +138,9 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'orders.create',
     'orders.view',
     'orders.cancel',
+    // За стойкой стоит кассир, и это он разбирается с гостем, которому
+    // обслуживание обещали не брать (решение Расула, 4 декабря 2026).
+    'orders.waive_service',
     'payments.capture',
     'shifts.open',
     'shifts.close',

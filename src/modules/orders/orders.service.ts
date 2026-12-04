@@ -1,4 +1,7 @@
 import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import dayjs from 'dayjs';
+import timezonePlugin from 'dayjs/plugin/timezone';
+import utcPlugin from 'dayjs/plugin/utc';
 import { OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -299,6 +302,9 @@ type BillableLine = {
   quantity: number;
 };
 
+dayjs.extend(utcPlugin);
+dayjs.extend(timezonePlugin);
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -335,6 +341,12 @@ export class OrdersService {
     const asNumber = search && /^\d+$/.test(search) ? Number(search) : null;
 
     const waiterScope = await this.waiterScope(ctx);
+
+    // Начало сегодняшнего дня по часам филиала, а не планшета: тем же
+    // способом, каким его находит сводка.
+    const settledFrom = query.settledToday
+      ? await this.startOfBranchDay(ctx.branchId)
+      : null;
 
     // A table joined into a banquet runs no bill of its own — asking for its
     // orders means asking for the party's.
@@ -375,15 +387,6 @@ export class OrdersService {
         : {}),
     };
 
-    const total = await this.prisma.order.count({ where });
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-
-    // Asking past the end returns the last page rather than nothing. The list
-    // refreshes itself on every realtime event, so a cashier sitting on the
-    // last page can have it vanish under them when an order closes — and an
-    // empty screen reads as "no orders", not "you drifted off the end".
-    const safePage = Math.min(page, totalPages);
-
     // What is still running comes first, then what is finished with, each
     // newest first. A cashier is answering the room: an order from an hour
     // ago that is still open matters more than one settled a minute ago.
@@ -397,10 +400,30 @@ export class OrdersService {
       AND: [where, { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] as const } }],
     };
     const settled: Prisma.OrderWhereInput = {
-      AND: [where, { orderStatus: { in: ['CLOSED', 'CANCELLED'] as const } }],
+      AND: [
+        where,
+        { orderStatus: { in: ['CLOSED', 'CANCELLED'] as const } },
+        // Граница, которая режет только доделанные: экран стола показывает
+        // сегодняшний день, но счёт, открытый вчера и живой до сих пор,
+        // остаётся на нём — за столом сидят, и закрывать его будут отсюда.
+        ...(settledFrom ? [{ createdAt: { gte: settledFrom } }] : []),
+      ],
     };
 
-    const liveTotal = await this.prisma.order.count({ where: live });
+    const [liveTotal, settledTotal] = await Promise.all([
+      this.prisma.order.count({ where: live }),
+      this.prisma.order.count({ where: settled }),
+    ]);
+    // Сумма корзин, а не счёт по общему условию: граница по дате лежит на
+    // одной из них, и общий счёт назвал бы заказы, которых в списке нет.
+    const total = liveTotal + settledTotal;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    // Asking past the end returns the last page rather than nothing. The list
+    // refreshes itself on every realtime event, so a cashier sitting on the
+    // last page can have it vanish under them when an order closes — and an
+    // empty screen reads as "no orders", not "you drifted off the end".
+    const safePage = Math.min(page, totalPages);
     const skip = (safePage - 1) * limit;
 
     const items: ListedOrder[] = [];
@@ -435,6 +458,22 @@ export class OrdersService {
       limit,
       totalPages,
     };
+  }
+
+  /// Полночь сегодняшнего дня по часам филиала.
+  ///
+  /// Не по часам планшета: они врут — об этом заведён отдельный разбор
+  /// (`/box-clock-check`), — и кафе, где смена кончается в два ночи, живёт
+  /// по своему поясу, а не по тому, что настроили на планшете.
+  private async startOfBranchDay(branchId: string): Promise<Date> {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { timezone: true },
+    });
+    return dayjs()
+      .tz(branch?.timezone || 'Asia/Ashgabat')
+      .startOf('day')
+      .toDate();
   }
 
   /// A waiter sees their own section, not the whole branch: the tables they

@@ -94,6 +94,29 @@ export class OrderQueryDto {
   @IsISO8601()
   dateTo?: string;
 
+  /// Доделанные — только сегодняшние.
+  ///
+  /// Экран стола и списки «Доставка» и «С собой» показывают сегодняшний
+  /// день, а не всю историю кафе: вчерашние закрытые счета там никому не
+  /// нужны. Но счёт, открытый вчера и до сих пор живой, с экрана пропасть
+  /// не должен — за столом сидят, и закрывать его будут отсюда. Поэтому
+  /// граница кладётся на доделанные, а не на все подряд; `dateFrom`,
+  /// которым пользуется экран «Все заказы», по-прежнему режет всё.
+  ///
+  /// Флаг, а не время: начало дня считает коробка, по часовому поясу
+  /// филиала. Планшет считал бы по своим часам, а они врут — ровно про это
+  /// заведён `/box-clock-check`.
+  @ApiPropertyOptional({
+    description:
+      'List closed and cancelled orders from the start of today in the ' +
+      "branch's timezone only. Live orders are listed however old they " +
+      'are: a bill opened yesterday is still being paid today.',
+  })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true')
+  @IsBoolean()
+  settledToday?: boolean;
+
   @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()
   @Type(() => Number)
