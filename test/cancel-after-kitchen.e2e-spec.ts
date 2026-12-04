@@ -262,7 +262,12 @@ describe('cancelling an order the kitchen already has', () => {
         id: string;
         cancelled: boolean;
         cancelReason: string | null;
-        items: { id: string; cancelled: boolean }[];
+        items: {
+          id: string;
+          cancelled: boolean;
+          cancelReason: string | null;
+          cancelNote: string | null;
+        }[];
       }[];
     };
 
@@ -323,6 +328,33 @@ describe('cancelling an order the kitchen already has', () => {
       expect(ticket.cancelled).toBe(false);
       const line = ticket.items.find((i) => i.id === first.id);
       expect(line?.cancelled).toBe(true);
+    });
+
+    /// Станции с экраном бумага об отмене не приходит — её и не печатают,
+    /// — поэтому причина должна дойти до повара очередью. Иначе блюдо
+    /// просто зачёркивается, и тот, кто его уже готовит, не знает, почему.
+    it('says why the line came off, in the cashier\'s words', async () => {
+      const id = await sentOrder();
+      const order = await fixture.prisma.order.findUniqueOrThrow({
+        where: { id },
+        include: { items: { orderBy: { sortOrder: 'asc' } } },
+      });
+      const [first, second] = order.items;
+      await request(server())
+        .post(`/orders/${id}/items/${first.id}/cancel`)
+        .set('Authorization', `Bearer ${cashierToken}`)
+        .send({ chargeGuest: false, reason: 'TOO_SLOW', note: 'гость ушёл не дождавшись' })
+        .expect(201);
+
+      const ticket = (await queue(true)).find((t) => t.id === id)!;
+      const line = ticket.items.find((i) => i.id === first.id)!;
+      expect(line.cancelReason).toBe('TOO_SLOW');
+      expect(line.cancelNote).toBe('гость ушёл не дождавшись');
+
+      // У живой строки причины нет: пустое поле честнее старой записи.
+      const alive = ticket.items.find((i) => i.id === second.id)!;
+      expect(alive.cancelReason).toBeNull();
+      expect(alive.cancelNote).toBeNull();
     });
   });
 });

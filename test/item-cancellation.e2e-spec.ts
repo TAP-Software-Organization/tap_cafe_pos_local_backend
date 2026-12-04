@@ -176,6 +176,23 @@ describe('a guest refusing a dish', () => {
       expect((await reload(id)).items[0].cancelledAt).not.toBeNull();
     });
 
+    /// Кассир снимает блюдо со своего экрана и называет причину сам: до
+    /// сих пор она записывалась как OTHER, и единственный след того, что
+    /// произошло, терялся.
+    it("records the cashier's own reason and note", async () => {
+      const { id, items } = await orderWithKitchen();
+      await request(server())
+        .post(`/orders/${id}/items/${items[0]}/cancel`)
+        .set('Authorization', `Bearer ${cashierToken}`)
+        .send({ chargeGuest: false, reason: 'QUALITY', note: 'пересолено' })
+        .expect(201);
+
+      const item = (await reload(id)).items[0];
+      expect(item.cancelReason).toBe('QUALITY');
+      expect(item.cancelNote).toBe('пересолено');
+      expect(item.cancelledBy).toBe(world.cashierCtx.userId);
+    });
+
     it('cannot settle the same line twice', async () => {
       const { id, items } = await orderWithKitchen();
       await settle(id, items[0], false).expect(201);

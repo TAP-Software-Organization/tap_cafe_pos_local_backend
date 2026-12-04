@@ -634,6 +634,16 @@ export class KitchenService {
   /// share of it. A combo split across two stations produces one of these per
   /// station, both carrying the same line id — which is what the screen sends
   /// back, because status belongs to the line, not to the half of it.
+  /// Строке есть что сказать о своей отмене: её снял кассир или о ней
+  /// попросил официант. У живой строки причина пуста, и слать её как null
+  /// честнее, чем старую запись, оставшуюся от отменённой и возвращённой.
+  private cancelTold(item: {
+    cancelRequestedAt: Date | null;
+    cancelledAt: Date | null;
+  }): boolean {
+    return item.cancelledAt !== null || item.cancelRequestedAt !== null;
+  }
+
   private queueLine(
     item: {
       id: string;
@@ -659,6 +669,8 @@ export class KitchenService {
       kitchenReadyAt: Date | null;
       cancelRequestedAt: Date | null;
       cancelledAt: Date | null;
+      cancelReason: string | null;
+      cancelNote: string | null;
       extras: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }[];
     },
     stationId: string,
@@ -701,6 +713,12 @@ export class KitchenService {
       // cancellations — everywhere else such a line is filtered out before
       // it gets here, as it always was.
       cancelled: item.cancelledAt !== null || item.kitchenStatus === 'CANCELLED',
+      // Почему эту строку сняли — то же, что печатает бумага об отмене.
+      // Станции с экраном бумага не приходит вовсе, и до сих пор повар,
+      // уже поставивший блюдо на огонь, видел только, что оно зачёркнуто.
+      // Пояснение кассира идёт рядом: «Другое» без слов ничего не говорит.
+      cancelReason: this.cancelTold(item) ? item.cancelReason : null,
+      cancelNote: this.cancelTold(item) ? item.cancelNote : null,
       extras: item.extras.map(name),
       comboSlots: slots.map((slot) => ({
         ...name(slot),
