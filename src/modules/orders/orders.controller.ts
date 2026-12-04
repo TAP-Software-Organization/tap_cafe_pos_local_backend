@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -23,7 +24,7 @@ import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
-import { AddOrderServiceChargeDto } from './dto/order-service-charge.dto';
+import { AddOrderServiceChargeDto, SetServiceChargesDto } from './dto/order-service-charge.dto';
 import { AddItemsDto } from './dto/add-items.dto';
 import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
@@ -156,6 +157,17 @@ export class OrdersController {
     @Body() dto: AddOrderServiceChargeDto,
   ) {
     return this.ordersService.addServiceCharge(ctx, id, dto.serviceChargeId);
+  }
+
+  @Put(':id/service-charges')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'Весь набор услуг заказа разом, с причиной снятия' })
+  setServiceCharges(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SetServiceChargesDto,
+  ) {
+    return this.ordersService.setServiceCharges(ctx, id, dto);
   }
 
   @Delete(':id/service-charges/:rowId')

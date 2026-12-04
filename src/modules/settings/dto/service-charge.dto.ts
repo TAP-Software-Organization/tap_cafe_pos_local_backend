@@ -10,6 +10,7 @@ import {
   Length,
   Max,
   Min,
+  ValidateIf,
 } from 'class-validator';
 
 /// How a charge's price is read. A checked string rather than an enum, for
@@ -74,6 +75,20 @@ export class CreateServiceChargeDto {
   @IsUUID()
   hallId?: string;
 
+  /// Один стол вместо целого зала: «вот эта кабинка стоит денег».
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  tableId?: string;
+
+  /// Ставится на заказ сама, без кассира. Так в справочник переехало
+  /// обслуживание: с залом — на заказы этого зала, без зала — на все заказы
+  /// за столом.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  isAuto?: boolean;
+
   @ApiPropertyOptional({ default: true })
   @IsOptional()
   @IsBoolean()
@@ -135,6 +150,21 @@ export class UpdateServiceChargeDto {
   @IsOptional()
   @IsUUID()
   hallId?: string | null;
+
+  /// Один стол вместо целого зала. `null` отвязывает.
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsUUID()
+  tableId?: string | null;
+
+  /// Ставится на заказ сама, без кассира. Так в справочник переехало
+  /// обслуживание: с залом — на заказы этого зала, без зала — на все заказы
+  /// за столом.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  isAuto?: boolean;
 
   @ApiPropertyOptional()
   @IsOptional()

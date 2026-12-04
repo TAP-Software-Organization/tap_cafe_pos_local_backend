@@ -7,7 +7,8 @@ import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
 import { billDiscount } from './bill-discount-share';
-import { priceOrder, serviceTaxPercentFor } from './order-pricing';
+import { AppliedService, priceOrder } from './order-pricing';
+import { SetServiceChargesDto } from './dto/order-service-charge.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { PublicQuoteDto } from './dto/public-quote.dto';
@@ -466,29 +467,49 @@ export class OrdersService {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    const [allTime, today] = await Promise.all([
+    // Обслуживание переехало из колонки заказа в строки услуг. Старую
+    // колонку всё равно складываем: заказы, закрытые до переезда, посчитаны
+    // по-ней, и отбросить их значило бы занизить выручку за те дни.
+    const servicesOf = async (where: Prisma.OrderWhereInput) =>
+      (
+        await this.prisma.orderServiceCharge.aggregate({
+          where: { order: where, direction: 'CHARGE' },
+          _sum: { total: true },
+        })
+      )._sum.total ?? ZERO;
+
+    const todayWhere = { ...settled, closedAt: { gte: startOfToday } };
+    const [allTime, today, allTimeServices, todayServices] = await Promise.all([
       this.prisma.order.aggregate({
         where: settled,
         _sum: { taxTotal: true, total: true },
         _count: true,
       }),
       this.prisma.order.aggregate({
-        where: { ...settled, closedAt: { gte: startOfToday } },
+        where: todayWhere,
         _sum: { taxTotal: true, total: true },
         _count: true,
       }),
+      servicesOf(settled),
+      servicesOf(todayWhere),
     ]);
 
-    const shape = (agg: {
-      _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
-      _count: number;
-    }) => ({
+    const shape = (
+      agg: {
+        _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
+        _count: number;
+      },
+      services: Prisma.Decimal,
+    ) => ({
       orders: agg._count,
-      serviceCharge: (agg._sum.taxTotal ?? ZERO).toFixed(2),
+      serviceCharge: (agg._sum.taxTotal ?? ZERO).add(services).toFixed(2),
       turnover: (agg._sum.total ?? ZERO).toFixed(2),
     });
 
-    return { today: shape(today), allTime: shape(allTime) };
+    return {
+      today: shape(today, todayServices),
+      allTime: shape(allTime, allTimeServices),
+    };
   }
 
   async listPendingOrders(ctx: RequestContext, query: PendingOrderQueryDto = {}) {
@@ -710,6 +731,13 @@ export class OrdersService {
           await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index);
         }
       }
+      // До пересчёта: автоуслуги — часть суммы, а не приписка к ней.
+      await this.attachAutoServices({
+        id: created.id,
+        branchId: ctx.branchId,
+        orderType: dto.orderType,
+        tableId: dto.orderType === 'DINE_IN' ? (dto.tableId ?? null) : null,
+      });
       await this.recomputeTotals(created.id);
 
       const withItems = await this.findOwned(created.id, ctx.branchId);
@@ -1143,6 +1171,157 @@ export class OrdersService {
   ///
   /// Одну и ту же услугу можно поставить дважды: два часа VIP-комнаты это две
   /// строки, и запрещать второе нажатие значит решать за зал.
+  /// Поставить на заказ услуги, которые встают сами.
+  ///
+  /// Так процент за обслуживание переехал в справочник услуг. Он и был
+  /// услугой — «за то, что вас обслужили», — просто заведённой мимо
+  /// справочника: число на филиале, своя колонка в заказе, свой расчёт
+  /// рядом с расчётом услуг и своя строка в чеке. Теперь это обычная
+  /// услуга с флагом, и кафе заводит её себе само, как VIP-комнату.
+  ///
+  /// Только за столом: навынос и на доставку никто не ухаживал, и
+  /// пятнадцать процентов «за обслуживание» там брать не за что. Услуга с
+  /// залом встаёт лишь на заказы этого зала; без зала — на все.
+  ///
+  /// Снимок берётся тот же, что у услуги, поставленной руками: подорожавшая
+  /// завтра услуга не должна переписать сегодняшний счёт.
+  private async attachAutoServices(order: {
+    id: string;
+    branchId: string;
+    orderType: string;
+    tableId: string | null;
+  }): Promise<void> {
+    if (order.orderType !== 'DINE_IN') return;
+
+    const hallId = order.tableId
+      ? (
+          await this.prisma.diningTable.findUnique({
+            where: { id: order.tableId },
+            select: { hallId: true },
+          })
+        )?.hallId ?? null
+      : null;
+
+    const services = await this.prisma.serviceCharge.findMany({
+      where: {
+        branchId: order.branchId,
+        isAuto: true,
+        isActive: true,
+        deletedAt: null,
+        // Ничейная — на все столы; залу — на столы этого зала; столу — на
+        // него одного.
+        OR: [
+          { hallId: null, tableId: null },
+          ...(hallId ? [{ hallId, tableId: null }] : []),
+          ...(order.tableId ? [{ tableId: order.tableId }] : []),
+        ],
+      },
+      orderBy: { sortOrder: 'asc' },
+    });
+    if (services.length === 0) return;
+
+    // Повторно не ставим: заказ за столом дозаказывают, и второй заход не
+    // должен приносить вторые пятнадцать процентов.
+    const already = new Set(
+      (
+        await this.prisma.orderServiceCharge.findMany({
+          where: { orderId: order.id },
+          select: { serviceChargeId: true },
+        })
+      ).map((r) => r.serviceChargeId),
+    );
+
+    for (const service of services) {
+      if (already.has(service.id)) continue;
+      await this.prisma.orderServiceCharge.create({
+        data: {
+          orderId: order.id,
+          serviceChargeId: service.id,
+          nameSnapshot: service.name,
+          nameRuSnapshot: service.nameRu,
+          nameTmSnapshot: service.nameTm,
+          nameTrSnapshot: service.nameTr,
+          direction: service.direction,
+          chargeType: service.chargeType,
+          amount: service.amount,
+        },
+      });
+    }
+  }
+
+  /// Те же автоуслуги, но для корзины, которую ещё не отправили.
+  ///
+  /// Касса спрашивает цену до создания заказа, и на кнопке должна стоять та
+  /// сумма, которую гость заплатит. Раньше это обеспечивал процент филиала,
+  /// который считался отдельно и там, и тут; теперь обе стороны читают один
+  /// справочник.
+  private async autoServicesFor(
+    branchId: string,
+    orderType: string,
+    tableId: string | null | undefined,
+  ): Promise<AppliedService[]> {
+    if (orderType !== 'DINE_IN') return [];
+    const hallId = tableId
+      ? (
+          await this.prisma.diningTable.findUnique({
+            where: { id: tableId },
+            select: { hallId: true },
+          })
+        )?.hallId ?? null
+      : null;
+    const services = await this.prisma.serviceCharge.findMany({
+      where: {
+        branchId,
+        isAuto: true,
+        isActive: true,
+        deletedAt: null,
+        OR: [
+          { hallId: null, tableId: null },
+          ...(hallId ? [{ hallId, tableId: null }] : []),
+          ...(tableId ? [{ tableId }] : []),
+        ],
+      },
+      orderBy: { sortOrder: 'asc' },
+    });
+    return services.map((s) => ({
+      direction: s.direction,
+      chargeType: s.chargeType,
+      amount: s.amount,
+      // Имена нужны не расчёту, а корзине: гость должен видеть, за что с
+      // него берут, а не «плюс 6.75» без объяснения.
+      name: s.name,
+      nameRu: s.nameRu,
+      nameTm: s.nameTm,
+      nameTr: s.nameTr,
+    }));
+  }
+
+  /// Снять автоуслугу может не всякий.
+  ///
+  /// Услугу, которую кассир поставил руками, он руками и снимает. А та, что
+  /// встаёт сама, — это цена заведения: пятнадцать процентов за
+  /// обслуживание отменяет тот, кому это позволено, иначе они перестают
+  /// быть обязательными.
+  private async assertMayWaive(ctx: RequestContext, serviceChargeId: string | null) {
+    if (!serviceChargeId) return;
+    const service = await this.prisma.serviceCharge.findUnique({
+      where: { id: serviceChargeId },
+      select: { isAuto: true },
+    });
+    if (!service?.isAuto) return;
+    if (!(await this.roleHasPermission(ctx.roleId, 'orders.waive_service'))) {
+      httpFail(403, 'Эту услугу снимает только тот, кому позволено');
+    }
+  }
+
+  private async roleHasPermission(roleId: string, permission: string): Promise<boolean> {
+    const found = await this.prisma.rolePermission.findFirst({
+      where: { roleId, permission: { name: permission } },
+      select: { roleId: true },
+    });
+    return found != null;
+  }
+
   async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     // Тот же набор статусов, что и у дописывания блюд, а не узкий
@@ -1182,6 +1361,96 @@ export class OrdersService {
     return updated;
   }
 
+  /// Весь набор услуг заказа разом: что осталось отмеченным — то и стоит.
+  ///
+  /// Кассир больше не добавляет услуги по одной и не снимает их по одной.
+  /// Он открывает список, видит птички на тех, что уже на заказе, и
+  /// переставляет их: поставил — услуга встала, снял — ушла. Это и есть
+  /// одна операция, а не набор отдельных, и делать её надо целиком, иначе
+  /// между двумя запросами заказ побывал бы в состоянии, которого кассир не
+  /// выбирал.
+  ///
+  /// [note] — почему сняли. Снятая автоуслуга это решение, за которым стоит
+  /// причина; строки снятых услуг удаляются, а причина остаётся на заказе.
+  async setServiceCharges(
+    ctx: RequestContext,
+    orderId: string,
+    dto: SetServiceChargesDto,
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
+    await this.assertCanEditOrder(ctx, order);
+
+    const wanted = new Set<string>(dto.serviceChargeIds ?? []);
+    const current = await this.prisma.orderServiceCharge.findMany({
+      where: { orderId: order.id },
+    });
+
+    // Снимают только то, что было. Право спрашивается до единой записи:
+    // половина переставленных птичек хуже, чем ни одной.
+    for (const row of current) {
+      if (row.serviceChargeId && !wanted.has(row.serviceChargeId)) {
+        await this.assertMayWaive(ctx, row.serviceChargeId);
+      }
+    }
+
+    const services = await this.prisma.serviceCharge.findMany({
+      where: {
+        id: { in: [...wanted] },
+        branchId: ctx.branchId,
+        deletedAt: null,
+        isActive: true,
+      },
+    });
+    if (services.length !== wanted.size) {
+      throw new NotFoundException('Service charge not found');
+    }
+
+    const have = new Map(
+      current.filter((r) => r.serviceChargeId).map((r) => [r.serviceChargeId!, r]),
+    );
+
+    await this.prisma.$transaction(async (tx) => {
+      // Уже стоящие не трогаем: у них свой снимок цены, и переписать его
+      // сегодняшним значило бы задним числом изменить вчерашний счёт.
+      const gone = current.filter(
+        (r) => !r.serviceChargeId || !wanted.has(r.serviceChargeId),
+      );
+      if (gone.length > 0) {
+        await tx.orderServiceCharge.deleteMany({
+          where: { id: { in: gone.map((r) => r.id) } },
+        });
+      }
+      for (const service of services) {
+        if (have.has(service.id)) continue;
+        await tx.orderServiceCharge.create({
+          data: {
+            orderId: order.id,
+            serviceChargeId: service.id,
+            nameSnapshot: service.name,
+            nameRuSnapshot: service.nameRu,
+            nameTmSnapshot: service.nameTm,
+            nameTrSnapshot: service.nameTr,
+            direction: service.direction,
+            chargeType: service.chargeType,
+            amount: service.amount,
+            createdBy: ctx.userId ?? null,
+          },
+        });
+      }
+      const note = dto.note?.trim();
+      await tx.order.update({
+        where: { id: order.id },
+        data: { serviceNote: note ? note.slice(0, 400) : null },
+      });
+    });
+
+    await this.recomputeTotals(order.id);
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
   /// Снять услугу с заказа. Удаление настоящее, а не мягкое: услуга, которую
   /// поставили по ошибке, не должна остаться следом в чеке.
   async removeServiceCharge(ctx: RequestContext, orderId: string, rowId: string) {
@@ -1191,9 +1460,10 @@ export class OrdersService {
 
     const row = await this.prisma.orderServiceCharge.findFirst({
       where: { id: rowId, orderId: order.id },
-      select: { id: true },
+      select: { id: true, serviceChargeId: true },
     });
     if (!row) throw new NotFoundException('Service charge not on this order');
+    await this.assertMayWaive(ctx, row.serviceChargeId);
 
     await this.prisma.orderServiceCharge.delete({ where: { id: row.id } });
     await this.recomputeTotals(order.id);
@@ -2485,6 +2755,12 @@ export class OrdersService {
       }
     }
 
+    await this.attachAutoServices({
+      id: orderId,
+      branchId,
+      orderType,
+      tableId: atTable ? table.id : null,
+    });
     await this.recomputeTotals(orderId);
     const created = await this.findOwned(orderId, branchId);
     if (atTable) await this.tables.markOccupied(table.id);
@@ -2774,7 +3050,6 @@ export class OrdersService {
       where: { id: ctx.branchId },
       select: {
         maxOrderDiscountPercent: true,
-        serviceTaxPercent: true,
         deliveryFee: true,
         freeDeliveryFrom: true,
       },
@@ -2797,15 +3072,22 @@ export class OrdersService {
 
     // A quote with no type named is a dine-in basket: that is what the till
     // sends when the cashier has not said otherwise.
-    const taxPercent = serviceTaxPercentFor(
+    //
+    // Обслуживание больше не отдельное число филиала, а автоуслуга из
+    // справочника, поэтому и в котировке оно приходит теми же строками,
+    // что и VIP-комната.
+    const taxPercent = 0;
+    const autoServices = await this.autoServicesFor(
+      ctx.branchId,
       dto.orderType ?? 'DINE_IN',
-      branch.serviceTaxPercent,
+      dto.tableId,
     );
     const pricing = priceOrder({
       subtotal,
       applied,
       maxOrderDiscountPercent: branch.maxOrderDiscountPercent,
       taxPercent,
+      services: autoServices,
       // The same figure the order will be charged, worked out the same way:
       // a quote that names a different delivery price than the bill is worse
       // than no quote at all. Цену, поставленную руками, порог бесплатной
@@ -2834,8 +3116,27 @@ export class OrdersService {
         // figure, so a screen showing both must stop striking them through.
         capped: a.capped,
       })),
-      serviceCharge: pricing.taxTotal.toFixed(2),
+      // Обслуживание теперь приходит автоуслугами, а не процентом филиала.
+      // Поле осталось прежним, чтобы касса, собранная до этой правки, не
+      // потеряла строку «Обслуживание»: в ней та же сумма, просто считанная
+      // из справочника.
+      serviceCharge: pricing.serviceCharges.toFixed(2),
       serviceChargePercent: taxPercent,
+      // Поимённо: планшет и касса показывают гостю, из чего сложилась
+      // надбавка, а не одну сумму без объяснения.
+      services: autoServices.map((s, i) => ({
+        nameSnapshot: s.name,
+        nameRuSnapshot: s.nameRu,
+        nameTmSnapshot: s.nameTm,
+        nameTrSnapshot: s.nameTr,
+        direction: s.direction,
+        chargeType: s.chargeType,
+        amount: new Prisma.Decimal(s.amount).toFixed(2),
+        total: pricing.serviceTotals[i].toFixed(2),
+      })),
+      // Скидки-услуги — отдельно: «минус 20% персоналу» снимает деньги, а не
+      // добавляет, и в одну сумму с наценками его складывать нельзя.
+      serviceDiscount: pricing.serviceDiscounts.toFixed(2),
       deliveryFee: pricing.deliveryFee.toFixed(2),
       bookingFee: pricing.bookingFee.toFixed(2),
       total: pricing.total.toFixed(2),
@@ -3323,14 +3624,12 @@ export class OrdersService {
           });
         }
 
-        // Not `order.taxPercent ?? …`: a delivery that carried a service
-        // charge from before this rule has to lose it on the next repricing,
-        // not keep it because it is already written on the order.
-        const taxPercent = serviceTaxPercentFor(
-          order.orderType,
-          branch.serviceTaxPercent,
-        );
-        const serviceChargeApplied = taxPercent > 0 ? taxPercent : null;
+        // Обслуживание переехало в услуги: оно стоит на заказе отдельной
+        // строкой `order_service_charges` и считается вместе с остальными.
+        // Колонки `tax_percent`/`tax_total` остаются ради старых заказов и
+        // старых боксов, но новым заказам писать в них нечего.
+        const taxPercent = 0;
+        const serviceChargeApplied = null;
         // The same arithmetic the till is answered with when it prices a
         // basket that has not been sent (`POST /orders/quote`). One function,
         // so the figure a cashier reads out cannot drift from the one the

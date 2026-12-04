@@ -1002,6 +1002,9 @@ model Order {
   writeOffBy      String?   @map("write_off_by") @db.Uuid
   writeOffAt      DateTime? @map("write_off_at") @db.Timestamptz(6)
   note            String?   @db.Text
+  /// Почему кассир снял с заказа услуги. Строки снятых услуг удаляются, а
+  /// причина должна пережить их.
+  serviceNote String? @map("service_note") @db.VarChar(400)
   cancelledReason String?   @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
   /// customer isn't a User. servedBy is the waiter handling the order: the
@@ -2430,6 +2433,14 @@ model ServiceCharge {
   chargeType String    @default("FIXED") @map("charge_type") @db.VarChar(16)
   amount     Decimal   @default(0) @db.Decimal(10, 2)
   hallId     String?   @map("hall_id") @db.Uuid
+  /// Один стол вместо целого зала: «вот эта кабинка стоит денег». Как и у
+  /// зала, это обычный id, а не внешний ключ — столы синкуются, и ключ
+  /// парковал бы услугу, приехавшую раньше своего стола (R4 контракта).
+  tableId    String?   @map("table_id") @db.Uuid
+  /// Встаёт на заказ сама, без кассира: с залом — на заказы этого зала, без
+  /// зала — на все заказы за столом. Так в справочник переехал процент за
+  /// обслуживание, который раньше был отдельным числом на филиале.
+  isAuto     Boolean   @default(false) @map("is_auto")
   isActive   Boolean   @default(true) @map("is_active")
   sortOrder  Int       @default(0) @map("sort_order")
   deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
@@ -2441,6 +2452,7 @@ model ServiceCharge {
 
   @@index([branchId, sortOrder], map: "service_charges_branch_sort_idx")
   @@index([hallId], map: "service_charges_hall_idx")
+  @@index([tableId], map: "service_charges_table_idx")
   @@map("service_charges")
 }
 

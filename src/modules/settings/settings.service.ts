@@ -460,6 +460,8 @@ export class SettingsService {
       chargeType: row.chargeType,
       amount: row.amount.toFixed(2),
       hallId: row.hallId,
+      tableId: row.tableId,
+      isAuto: row.isAuto,
       isActive: row.isActive,
       sortOrder: row.sortOrder,
     }));
@@ -468,6 +470,7 @@ export class SettingsService {
   async createServiceCharge(ctx: RequestContext, dto: CreateServiceChargeDto) {
     this.assertChargeFits(dto.chargeType, dto.amount);
     await this.assertHallIsOurs(ctx, dto.hallId ?? null);
+    await this.assertTableIsOurs(ctx, dto.tableId ?? null);
     const row = await this.prisma.serviceCharge.create({
       data: {
         branchId: ctx.branchId,
@@ -479,6 +482,8 @@ export class SettingsService {
         chargeType: dto.chargeType,
         amount: new Prisma.Decimal(dto.amount),
         hallId: dto.hallId ?? null,
+        tableId: dto.tableId ?? null,
+        isAuto: dto.isAuto ?? false,
         isActive: dto.isActive ?? true,
         sortOrder: dto.sortOrder ?? 0,
       },
@@ -496,6 +501,7 @@ export class SettingsService {
       dto.amount ?? Number(current.amount),
     );
     if ('hallId' in dto) await this.assertHallIsOurs(ctx, dto.hallId ?? null);
+    if ('tableId' in dto) await this.assertTableIsOurs(ctx, dto.tableId ?? null);
 
     await this.prisma.serviceCharge.update({
       where: { id },
@@ -508,6 +514,8 @@ export class SettingsService {
         ...(dto.chargeType !== undefined ? { chargeType: dto.chargeType } : {}),
         ...(dto.amount !== undefined ? { amount: new Prisma.Decimal(dto.amount) } : {}),
         ...('hallId' in dto ? { hallId: dto.hallId ?? null } : {}),
+        ...('tableId' in dto ? { tableId: dto.tableId ?? null } : {}),
+        ...(dto.isAuto !== undefined ? { isAuto: dto.isAuto } : {}),
         ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
         ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
       },
@@ -541,6 +549,16 @@ export class SettingsService {
 
   /// A charge may only be hooked to a hall of this branch. Without the check
   /// a hall id from another cafe would be saved and quietly never match.
+  /// Стол чужого филиала услугой не обвесишь.
+  private async assertTableIsOurs(ctx: RequestContext, tableId: string | null) {
+    if (tableId === null) return;
+    const table = await this.prisma.diningTable.findFirst({
+      where: { id: tableId, hall: { branchId: ctx.branchId } },
+      select: { id: true },
+    });
+    if (!table) throw new NotFoundException('Table not found');
+  }
+
   private async assertHallIsOurs(ctx: RequestContext, hallId: string | null) {
     if (hallId === null) return;
     const hall = await this.prisma.hall.findFirst({

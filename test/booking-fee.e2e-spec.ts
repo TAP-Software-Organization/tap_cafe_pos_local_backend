@@ -145,11 +145,19 @@ describe('the table booking fee', () => {
 
   it('is outside the discount and outside the service charge', async () => {
     await setFee(20);
-    await request(server())
-      .patch('/settings')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ serviceTaxPercent: 10 })
-      .expect(200);
+    // Обслуживание теперь автоуслуга из справочника, а не число филиала.
+    // Правило от этого не меняется: бронь вне скидки и вне обслуживания.
+    await fixture.prisma.serviceCharge.create({
+      data: {
+        branchId: world.branchId,
+        name: 'Service',
+        nameRu: 'Обслуживание',
+        direction: 'CHARGE',
+        chargeType: 'PERCENT',
+        amount: '10',
+        isAuto: true,
+      },
+    });
     await fixture.prisma.promotion.create({
       data: {
         branchId: world.branchId,
@@ -167,8 +175,13 @@ describe('the table booking fee', () => {
 
     // Food 10, 2 off it, service 10% of the remaining 8 = 0.80, and the 20
     // for the table on top of all of it.
+    // Строки услуг лежат своей таблицей — reload читает сам заказ.
+    const services = await fixture.prisma.orderServiceCharge.findMany({
+      where: { orderId: order.id },
+    });
     expect(Number(order.discountTotal)).toBe(2);
-    expect(Number(order.taxTotal)).toBe(0.8);
+    expect(services).toHaveLength(1);
+    expect(Number(services[0].total)).toBe(0.8);
     expect(Number(order.bookingFee)).toBe(20);
     expect(Number(order.total)).toBe(28.8);
   });
