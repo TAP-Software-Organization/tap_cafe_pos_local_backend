@@ -389,6 +389,21 @@ export class UpdateBranchSettingsDto {
   @Max(240)
   lastSeatingMinutes?: number;
 
+  /// Сколько минут после отправки на кухню касса ещё отменяет заказ сама.
+  /// Дальше — только администратор филиала. 0: после кухни только он.
+  @ApiPropertyOptional({
+    minimum: 0,
+    maximum: 1440,
+    default: 5,
+    description:
+      'Minutes after the kitchen got an order during which a cashier may still cancel it',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(1440)
+  kitchenCancelMinutes?: number;
+
   /// Holidays and short days. Sanitised rather than validated field by field:
   /// the shared evaluator drops what it cannot read, and the same function
   /// decides here and on the server what a usable row looks like.

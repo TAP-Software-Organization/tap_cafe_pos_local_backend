@@ -29,6 +29,7 @@ import {
   buildAmendTicket,
   buildMoveTicket,
   buildCancelTicket,
+  buildOrderCancelTicket,
   buildTestPage,
   buildTicket,
   probeStatus,
@@ -161,11 +162,14 @@ function linePrepMinutes(item: {
 /// to yet.
 const KITCHEN_TICKET_INCLUDE = {
   items: {
+    // Typed wide on purpose: the screen that asks for cancellations swaps
+    // this filter for one that also lets recently cancelled lines through
+    // ([withCancelledSince]), and the rows it gets back are the same shape.
     where: {
       lockedAt: { not: null },
       cancelledAt: null,
-      kitchenStatus: { not: 'CANCELLED' as const },
-    },
+      kitchenStatus: { not: 'CANCELLED' },
+    } as Prisma.OrderItemWhereInput,
     include: {
       extras: true,
       comboSlots: {
@@ -189,6 +193,25 @@ const KITCHEN_TICKET_INCLUDE = {
 type KitchenTicketOrder = Prisma.OrderGetPayload<{
   include: typeof KITCHEN_TICKET_INCLUDE;
 }>;
+
+/// The ticket include for a screen that wants to see cancellations: the
+/// accepted lines as before, plus the ones cancelled since `since`, so a
+/// cook sees the dish struck out instead of watching it vanish.
+function withCancelledSince(since: Date): typeof KITCHEN_TICKET_INCLUDE {
+  return {
+    ...KITCHEN_TICKET_INCLUDE,
+    items: {
+      ...KITCHEN_TICKET_INCLUDE.items,
+      where: {
+        lockedAt: { not: null },
+        OR: [
+          { cancelledAt: null, kitchenStatus: { not: 'CANCELLED' } },
+          { cancelledAt: { gte: since } },
+        ],
+      },
+    },
+  };
+}
 
 @Injectable()
 export class KitchenService {
@@ -362,6 +385,24 @@ export class KitchenService {
   /// never will.
   private static readonly PASS_WINDOW_MS = 12 * 60 * 60 * 1000;
 
+  /// How long a cancellation stays on a kitchen screen that asked to see
+  /// them. Long enough for a cook at the far end of the line to look up and
+  /// notice; short enough that the pass does not fill with dead tickets. The
+  /// screen can also dismiss one sooner.
+  static readonly CANCELLED_SHOWN_MS = 10 * 60 * 1000;
+
+  /// Orders the kitchen had and that were cancelled before anyone carried
+  /// them out — the ones a cook may still be cooking.
+  private cancelledOffThePass(branchId: string, since: Date) {
+    return {
+      branchId,
+      sentAt: { not: null },
+      servedAt: null,
+      orderStatus: 'CANCELLED' as const,
+      cancelledAt: { gte: since },
+    };
+  }
+
   /// Whether this branch has more than one room to tell apart.
   ///
   /// A cook reading "Table 1" cannot tell the terrace from the main hall, and
@@ -424,10 +465,26 @@ export class KitchenService {
   /// Routing is worked out here rather than read off the line, so a combo —
   /// which has no station of its own — lands on the screens that make its
   /// parts, exactly as it lands on the printers that print them.
+  ///
+  /// With `includeCancelled` the screen also gets what was called off in the
+  /// last [CANCELLED_SHOWN_MS]: an order cancelled after the kitchen had it,
+  /// marked `cancelled`, and single lines taken off a live order, marked the
+  /// same way on the line. Without the flag nothing changes — a screen from
+  /// before this knows no "cancelled" and would put the ticket up as work.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
+    const since = new Date(Date.now() - KitchenService.CANCELLED_SHOWN_MS);
     const orders = await this.prisma.order.findMany({
-      where: this.onThePass(ctx.branchId),
-      include: KITCHEN_TICKET_INCLUDE,
+      where: query.includeCancelled
+        ? {
+            OR: [
+              this.onThePass(ctx.branchId),
+              this.cancelledOffThePass(ctx.branchId, since),
+            ],
+          }
+        : this.onThePass(ctx.branchId),
+      include: query.includeCancelled
+        ? withCancelledSince(since)
+        : KITCHEN_TICKET_INCLUDE,
       // Oldest first: a kitchen queue is a queue.
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
     });
@@ -489,6 +546,13 @@ export class KitchenService {
       /// cooks a ticket in parallel: the guest waits for the slowest dish,
       /// not for all of them end to end.
       prepMinutes: number | null;
+      /// The whole order was called off after the kitchen had it. Only ever
+      /// true on a screen that asked for cancellations (`includeCancelled`).
+      cancelled: boolean;
+      cancelledAt: Date | null;
+      /// Why, in the words of whoever cancelled it — the same text the stop
+      /// ticket prints.
+      cancelReason: string | null;
       items: ReturnType<KitchenService['queueLine']>[];
     }[] = [];
     for (const order of orders) {
@@ -522,6 +586,10 @@ export class KitchenService {
         servedAt: order.servedAt,
         createdAt: order.createdAt,
         prepMinutes: longestOf(items.map((i) => i.prepMinutes)),
+        cancelled: order.orderStatus === 'CANCELLED',
+        cancelledAt: order.orderStatus === 'CANCELLED' ? order.cancelledAt : null,
+        cancelReason:
+          order.orderStatus === 'CANCELLED' ? order.cancelledReason : null,
         items,
       });
     }
@@ -556,6 +624,7 @@ export class KitchenService {
       kitchenStartedAt: Date | null;
       kitchenReadyAt: Date | null;
       cancelRequestedAt: Date | null;
+      cancelledAt: Date | null;
       extras: { nameSnapshot: string; nameRuSnapshot: string | null; nameTmSnapshot: string | null }[];
     },
     stationId: string,
@@ -594,6 +663,10 @@ export class KitchenService {
       // settles it. Shown struck through rather than hidden, so nobody cooks
       // it twice over.
       cancelRequested: item.cancelRequestedAt !== null,
+      // Taken off the order for good. Only reaches a screen that asked for
+      // cancellations — everywhere else such a line is filtered out before
+      // it gets here, as it always was.
+      cancelled: item.cancelledAt !== null || item.kitchenStatus === 'CANCELLED',
       extras: item.extras.map(name),
       comboSlots: slots.map((slot) => ({
         ...name(slot),
@@ -1029,6 +1102,92 @@ export class KitchenService {
         `Cancellation for "${item.nameSnapshot}" did not reach ${station.name}: ${result.error}`,
       );
     }
+  }
+
+  /// Стоп-тикет на заказ, снятый целиком.
+  ///
+  /// До сих пор отмена заказа кухне не печаталась вовсе: стоп-тикет выходил
+  /// только на одну строку (официант снял блюдо), а заказ, отменённый с кассы,
+  /// просто исчезал с экрана — повар с бумагой в руках продолжал готовить.
+  ///
+  /// Каждой станции — её доля заказа, разведённая тем же правилом, что и
+  /// исходный тикет ([routeToStations]: комбо по слотам, строка без станции —
+  /// на единственную станцию). Станция-экран бумаги не получает: она видит
+  /// отмену на планшете. Печать, как и всякая другая, без гарантии: выключенный
+  /// принтер не должен мешать отменить заказ.
+  ///
+  /// Возвращает, сколько стоп-тикетов вышло — для лога и для тестов.
+  async printOrderCancelTickets(
+    order: {
+      orderNumber: number;
+      tableId: string | null;
+      branchId: string;
+      orderType?: TicketOrderType;
+    },
+    items: TicketItem[],
+    reason: string,
+  ): Promise<number> {
+    if (items.length === 0) return 0;
+    const jobs = await this.routeToStations(order.branchId, items);
+    if (jobs.size === 0) return 0;
+
+    const byStation = new Map<string, StationJob[]>();
+    for (const [, destinations] of jobs) {
+      for (const [stationId, job] of destinations) {
+        byStation.set(stationId, [...(byStation.get(stationId) ?? []), job]);
+      }
+    }
+
+    const stations = await this.prisma.kitchenStation.findMany({
+      where: { id: { in: [...byStation.keys()] } },
+    });
+    const table = order.tableId
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true, hall: { select: { name: true } } },
+        })
+      : null;
+    const where = table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${table.hall.name} · ${table.name}`
+        : table.name
+      : undefined;
+
+    let printed = 0;
+    for (const station of stations) {
+      if (station.ticketMode === 'SCREEN') continue;
+      if (!station.printerIp) {
+        this.logger.warn(
+          `Station "${station.name}" has no printerIp — ` +
+            `cancellation of order #${order.orderNumber} not printed`,
+        );
+        continue;
+      }
+      const lang = this.langOf(station);
+      const result = await this.printTo(
+        station,
+        buildOrderCancelTicket({
+          paperWidth: station.paperWidth,
+          stationName: station.name,
+          orderNumber: order.orderNumber,
+          lang,
+          tableLabel: where,
+          orderType: order.orderType,
+          items: (byStation.get(station.id) ?? []).flatMap((job) =>
+            this.kitchenLinesFor(job, lang),
+          ),
+          reason,
+        }),
+      );
+      if (result.success) {
+        printed += 1;
+      } else {
+        this.logger.error(
+          `Cancellation of order #${order.orderNumber} did not reach ${station.name}: ${result.error}`,
+        );
+      }
+    }
+    return printed;
   }
 
   /// Reprints one line at a station because it changed after the original

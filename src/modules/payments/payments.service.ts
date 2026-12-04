@@ -38,6 +38,16 @@ const COURIER_RETURN_STATUSES = [
 /// back. The till shows it on the order and on the refund rows.
 const COURIER_RETURN_REASON = 'Доставка не удалась — еда вернулась';
 
+/// «Клиент не взял заказ» — the till's ready answer for a delivery the guest
+/// did not take, the same words as the preset in the till's cancel dialog.
+const NOT_TAKEN_REASON = 'Клиент не взял заказ';
+
+/// What the run is marked with when the cashier says so. The courier app's
+/// own reasons are NO_ANSWER / WRONG_ADDRESS / REFUSED / OTHER; the cashier's
+/// one button covers both "no answer" and "refused at the door", and NO_ANSWER
+/// is the commoner of the two.
+const NOT_TAKEN_FAIL_REASON = 'NO_ANSWER';
+
 @Injectable()
 export class PaymentsService {
   constructor(
@@ -151,7 +161,14 @@ export class PaymentsService {
     const order = await this.findOwnedOrder(orderId, ctx.branchId);
     if (order.orderType !== 'DELIVERY') httpFail(400, 'Not a delivery order');
     const delivery = await this.prisma.delivery.findUnique({ where: { orderId } });
-    if (delivery?.status !== 'FAILED') {
+    const notTaken = dto.notTaken === true;
+    if (notTaken) {
+      // The cashier says it for a courier without the app. A run the courier
+      // reported handed over is not the cashier's to undo.
+      if (delivery?.status === 'DELIVERED') {
+        httpFail(400, 'This delivery was handed over — it cannot come back as not taken');
+      }
+    } else if (delivery?.status !== 'FAILED') {
       httpFail(400, 'Only a delivery the courier could not complete can come back');
     }
     if (!COURIER_RETURN_STATUSES.includes(order.orderStatus)) {
@@ -168,6 +185,18 @@ export class PaymentsService {
 
     await this.prisma.$transaction(
       async (tx) => {
+        // The run the app would have marked failed, marked here instead, so
+        // the delivery board and the reports read it the same way.
+        if (notTaken && delivery && delivery.status !== 'FAILED') {
+          await tx.delivery.update({
+            where: { orderId },
+            data: {
+              status: 'FAILED',
+              failedAt: new Date(),
+              failReason: NOT_TAKEN_FAIL_REASON,
+            },
+          });
+        }
         if (!courierPaidNothing) {
           const captured = await tx.orderPayment.findMany({
             where: { orderId, status: 'CAPTURED' },
@@ -210,9 +239,11 @@ export class PaymentsService {
         // Same as an ordinary cancel: the promotions this order held are
         // released, and the reason is kept on the order.
         await tx.orderPromotion.deleteMany({ where: { orderId } });
-        const reason = delivery!.failReason
-          ? `${COURIER_RETURN_REASON} (${delivery!.failReason})`
-          : COURIER_RETURN_REASON;
+        const reason = notTaken
+          ? NOT_TAKEN_REASON
+          : delivery!.failReason
+            ? `${COURIER_RETURN_REASON} (${delivery!.failReason})`
+            : COURIER_RETURN_REASON;
         await tx.order.update({
           where: { id: orderId },
           data: {
