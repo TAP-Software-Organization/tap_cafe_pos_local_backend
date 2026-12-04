@@ -281,15 +281,23 @@ export class MenuService {
       ctx.branchId,
       dishes.map((d) => d.id),
     );
-    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
+    const extras = await this.extraStationsByDish(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id), extras.get(d.id)));
   }
 
   async createDish(ctx: RequestContext, dto: CreateDishDto) {
-    const { extraIds, categoryIds, variants, recipe, ...fields } = dto;
+    const { extraIds, categoryIds, variants, recipe, extraStationIds, ...fields } = dto;
     await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
     await this.refuseFolders(categoryIds);
     if (fields.kitchenStationId) {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
+    }
+    const extraStations = (extraStationIds ?? []).filter((id) => id !== fields.kitchenStationId);
+    if (extraStations.length) {
+      await this.requireAllSameBranch('kitchenStation', extraStations, ctx.branchId);
     }
     if (extraIds?.length) await this.requireAllSameBranch('extra', extraIds, ctx.branchId);
 
@@ -331,6 +339,15 @@ export class MenuService {
         },
         include: DISH_RESPONSE_INCLUDE,
       });
+      if (extraStations.length) {
+        await tx.dishKitchenStation.createMany({
+          data: extraStations.map((kitchenStationId) => ({
+            dishId: created.id,
+            kitchenStationId,
+            branchId: ctx.branchId,
+          })),
+        });
+      }
       for (const line of recipe ?? []) {
         await tx.stockRecipeLine.create({
           data: {
@@ -348,12 +365,12 @@ export class MenuService {
     // A new dish changes what the branch can still make.
     this.availability.invalidate(ctx.branchId);
     // Written in the same transaction a line above: there is no need to ask.
-    return this.toDishResponse(dish, true);
+    return this.toDishResponse(dish, true, extraStations);
   }
 
   async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto) {
     await this.findOwned('dish', id, ctx.branchId);
-    const { extraIds, categoryIds, variants, ...fields } = dto;
+    const { extraIds, categoryIds, variants, extraStationIds, ...fields } = dto;
     if (categoryIds) {
       await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
       await this.refuseFolders(categoryIds);
@@ -363,6 +380,9 @@ export class MenuService {
       await this.requireSameBranch('kitchenStation', fields.kitchenStationId, ctx.branchId);
     }
     if (extraIds) await this.requireAllSameBranch('extra', extraIds, ctx.branchId);
+    if (extraStationIds?.length) {
+      await this.requireAllSameBranch('kitchenStation', extraStationIds, ctx.branchId);
+    }
 
     if (extraIds) {
       await this.prisma.dishExtra.deleteMany({ where: { dishId: id } });
@@ -387,7 +407,59 @@ export class MenuService {
       },
       include: DISH_RESPONSE_INCLUDE,
     });
+    await this.settleExtraStations(ctx.branchId, dish, extraStationIds);
     return this.oneDishResponse(ctx.branchId, dish);
+  }
+
+  /// Where else a dish prints, besides its main station (card #176).
+  ///
+  /// `undefined` — the request said nothing about it, which is what a till
+  /// from before #176 sends — leaves the list alone, except that the main
+  /// station is never also an extra one: moving a dish onto one of its
+  /// extra stations takes that station off the list. Otherwise the list is
+  /// replaced, link by link, so a link that stays is not rewritten and the
+  /// other side is sent only what changed.
+  private async settleExtraStations(
+    branchId: string,
+    dish: { id: string; kitchenStationId: string },
+    wanted: string[] | undefined,
+  ) {
+    const now = await this.prisma.dishKitchenStation.findMany({
+      where: { dishId: dish.id },
+      select: { kitchenStationId: true },
+    });
+    const have = new Set(now.map((l) => l.kitchenStationId));
+    const want = new Set(
+      (wanted ?? [...have]).filter((id) => id !== dish.kitchenStationId),
+    );
+    const drop = [...have].filter((id) => !want.has(id));
+    const add = [...want].filter((id) => !have.has(id));
+    if (drop.length === 0 && add.length === 0) return;
+    await this.prisma.$transaction([
+      this.prisma.dishKitchenStation.deleteMany({
+        where: { dishId: dish.id, kitchenStationId: { in: drop } },
+      }),
+      this.prisma.dishKitchenStation.createMany({
+        data: add.map((kitchenStationId) => ({ dishId: dish.id, kitchenStationId, branchId })),
+        skipDuplicates: true,
+      }),
+    ]);
+  }
+
+  /// The extra stations of these dishes (card #176), by dish, oldest first.
+  private async extraStationsByDish(
+    branchId: string,
+    dishIds: string[],
+  ): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>();
+    if (dishIds.length === 0) return out;
+    const links = await this.prisma.dishKitchenStation.findMany({
+      where: { branchId, dishId: { in: dishIds } },
+      select: { dishId: true, kitchenStationId: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    for (const l of links) out.set(l.dishId, [...(out.get(l.dishId) ?? []), l.kitchenStationId]);
+    return out;
   }
 
   async addDishCategories(ctx: RequestContext, dishId: string, categoryIds: string[]) {
@@ -439,7 +511,11 @@ export class MenuService {
       ctx.branchId,
       dishes.map((d) => d.id),
     );
-    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id)));
+    const extras = await this.extraStationsByDish(
+      ctx.branchId,
+      dishes.map((d) => d.id),
+    );
+    return dishes.map((d) => this.toDishResponse(d, carded.has(d.id), extras.get(d.id)));
   }
 
   async deleteDish(ctx: RequestContext, id: string) {
@@ -1064,7 +1140,8 @@ export class MenuService {
     dish: Parameters<MenuService['toDishResponse']>[0] & { id: string },
   ) {
     const carded = await this.dishesWithACard(branchId, [dish.id]);
-    return this.toDishResponse(dish, carded.has(dish.id));
+    const extras = await this.extraStationsByDish(branchId, [dish.id]);
+    return this.toDishResponse(dish, carded.has(dish.id), extras.get(dish.id));
   }
 
   private toDishResponse(
@@ -1087,12 +1164,16 @@ export class MenuService {
     /// the rule deliberately stays silent rather than dropping somebody's
     /// menu. Until a card is written the dish sells and deducts nothing.
     hasTechCard: boolean,
+    /// Where else it prints, besides `kitchenStationId` (card #176). A
+    /// client that finds this key knows the box takes `extraStationIds`.
+    extraStationIds: string[] = [],
   ) {
     const { dishesExtras, dishCategories, variants, ...rest } = dish;
     return {
       ...this.withImageUrl(rest),
       categoryIds: dishCategoryIds({ ...rest, dishCategories }),
       extraIds: dishesExtras.map((de) => de.extraId),
+      extraStationIds,
       variants: toVariantResponses(variants ?? []),
       hasTechCard,
     };
@@ -1182,7 +1263,7 @@ export class MenuService {
   }
 
   private async requireAllSameBranch(
-    model: 'extra' | 'dish' | 'category',
+    model: 'extra' | 'dish' | 'category' | 'kitchenStation',
     ids: string[],
     branchId: string,
   ) {

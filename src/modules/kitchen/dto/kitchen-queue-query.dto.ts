@@ -21,4 +21,14 @@ export class KitchenQueueQueryDto {
   @Transform(({ value }) => value === true || value === 'true' || value === '1')
   @IsBoolean()
   includeCancelled?: boolean;
+
+  /// Also the lines this station gets on paper as a dish's extra station
+  /// (card #176), marked `viewOnly`: their main station says when they are
+  /// ready. Off by default, so a kitchen screen from before #176 never sees a
+  /// line it could mark ready for somebody else.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  includeShared?: boolean;
 }
