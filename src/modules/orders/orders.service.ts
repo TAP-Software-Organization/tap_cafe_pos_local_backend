@@ -1302,11 +1302,14 @@ export class OrdersService {
     if (!serviceChargeId) return;
     const service = await this.prisma.serviceCharge.findUnique({
       where: { id: serviceChargeId },
-      select: { isAuto: true },
+      select: { isAuto: true, name: true, nameRu: true },
     });
     if (!service?.isAuto) return;
     if (!(await this.roleHasPermission(ctx.roleId, 'orders.waive_service'))) {
-      httpFail(403, 'Эту услугу снимает только тот, кому позволено');
+      // С именем услуги: кассир снимает птички с нескольких сразу, и
+      // «эту услугу» не говорит ему, какую птичку вернуть на место.
+      const name = service.nameRu?.trim() || service.name;
+      httpFail(403, `«${name}» снимает только тот, кому позволено`);
     }
   }
 

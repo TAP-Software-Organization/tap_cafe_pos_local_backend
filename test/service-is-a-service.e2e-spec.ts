@@ -238,11 +238,15 @@ describe('обслуживание живёт в справочнике услу
     await serviceOf();
     const order = await dineIn().expect(201);
 
-    await request(server())
+    const refusal = await request(server())
       .put(`/orders/${order.body.id}/service-charges`)
       .set('Authorization', `Bearer ${cashier}`)
       .send({ serviceChargeIds: [], note: 'просто так' })
       .expect(403);
+
+    // Отказ называет услугу: кассир снимает птички с нескольких сразу, и
+    // «эту услугу» не говорит ему, какую птичку вернуть на место.
+    expect(refusal.body.message).toContain('Обслуживание');
 
     // Ни одной записи: половина переставленных птичек хуже, чем ни одной.
     const after = await request(server())
