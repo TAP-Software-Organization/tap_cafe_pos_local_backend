@@ -1,0 +1,178 @@
+import request from 'supertest';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// Обслуживание — такая же услуга, как VIP-комната.
+///
+/// Процент за обслуживание был отдельным понятием: число на филиале, своя
+/// колонка в заказе, свой расчёт рядом с расчётом услуг и своя строка в
+/// чеке. При этом он и есть услуга — «за то, что вас обслужили», — просто
+/// заведённая мимо справочника, где уже живут пробковый сбор и «минус 20%
+/// персоналу». Здесь проверяется, что справочника теперь достаточно.
+describe('обслуживание живёт в справочнике услуг', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let cashier: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    cashier = fixture.tokenFor(world.cashierCtx);
+  });
+
+  const server = () => fixture.app.getHttpServer();
+
+  /// Автоуслуга филиала: без зала — значит на все столы.
+  const serviceOf = (over: Record<string, unknown> = {}) =>
+    fixture.prisma.serviceCharge.create({
+      data: {
+        branchId: world.branchId,
+        name: 'Service',
+        nameRu: 'Обслуживание',
+        direction: 'CHARGE',
+        chargeType: 'PERCENT',
+        amount: '10',
+        isAuto: true,
+        ...over,
+      },
+    });
+
+  const dineIn = (over: Record<string, unknown> = {}) =>
+    request(server())
+      .post('/orders')
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+        ...over,
+      });
+
+  it('встаёт на заказ за столом сама, без кассира', async () => {
+    await serviceOf();
+
+    const res = await dineIn().expect(201);
+
+    expect(res.body.serviceCharges).toHaveLength(1);
+    expect(res.body.serviceCharges[0].nameRuSnapshot).toBe('Обслуживание');
+    // Десять процентов от еды, деньгами — и они в сумме заказа.
+    const food = Number(res.body.subtotal);
+    expect(Number(res.body.serviceCharges[0].total)).toBeCloseTo(food * 0.1, 2);
+    expect(Number(res.body.total)).toBeCloseTo(food * 1.1, 2);
+  });
+
+  it('навынос ею не облагается: там никто не ухаживал', async () => {
+    await serviceOf();
+
+    const res = await request(server())
+      .post('/orders')
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({
+        orderType: 'TAKEAWAY',
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      })
+      .expect(201);
+
+    expect(res.body.serviceCharges).toEqual([]);
+    expect(Number(res.body.total)).toBeCloseTo(Number(res.body.subtotal), 2);
+  });
+
+  it('услуга чужого зала на этот стол не встаёт', async () => {
+    const otherHall = await fixture.prisma.hall.create({
+      data: { branchId: world.branchId, name: 'Веранда' },
+    });
+    await serviceOf({ hallId: otherHall.id });
+
+    const res = await dineIn().expect(201);
+
+    expect(res.body.serviceCharges).toEqual([]);
+  });
+
+  it('дозаказ не приносит вторые проценты', async () => {
+    await serviceOf();
+    const first = await dineIn().expect(201);
+
+    // Тот же стол ещё раз — это второй заход, а не второй заказ.
+    await dineIn().expect(201);
+
+    const after = await request(server())
+      .get(`/orders/${first.body.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(200);
+    expect(after.body.serviceCharges).toHaveLength(1);
+  });
+
+  it('услуга своего стола встаёт, услуга чужого — нет', async () => {
+    // Зал — это «вся веранда с обслуживанием», стол — «вот эта кабинка
+    // стоит денег». Раньше второе изображали залом из одного стола.
+    await serviceOf({ tableId: world.assignedTableId, nameRu: 'Кабинка' });
+    await serviceOf({ tableId: world.otherTableId, nameRu: 'Чужая кабинка' });
+
+    const res = await dineIn().expect(201);
+
+    expect(res.body.serviceCharges).toHaveLength(1);
+    expect(res.body.serviceCharges[0].nameRuSnapshot).toBe('Кабинка');
+  });
+
+  it('котировка называет ту же сумму, что и заказ', async () => {
+    await serviceOf();
+
+    const quote = await request(server())
+      .post('/orders/quote')
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      })
+      .expect(201);
+
+    const order = await dineIn().expect(201);
+    // Числом, а не строкой: котировка отдаёт «11», заказ — «11.00», и это
+    // две записи одной суммы.
+    expect(Number(quote.body.total)).toBeCloseTo(Number(order.body.total), 2);
+    expect(Number(quote.body.serviceCharge)).toBeGreaterThan(0);
+  });
+
+  it('обычную услугу кассир снимает, автоуслугу — нет', async () => {
+    const auto = await serviceOf();
+    const order = await dineIn().expect(201);
+    const row = order.body.serviceCharges[0];
+    expect(row.serviceChargeId).toBe(auto.id);
+
+    await request(server())
+      .delete(`/orders/${order.body.id}/service-charges/${row.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(403);
+  });
+
+  it('у кого право есть — снимает', async () => {
+    await serviceOf();
+    const order = await dineIn().expect(201);
+    const row = order.body.serviceCharges[0];
+
+    await grantWaive();
+
+    const after = await request(server())
+      .delete(`/orders/${order.body.id}/service-charges/${row.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .expect(200);
+    expect(after.body.serviceCharges).toEqual([]);
+    expect(Number(after.body.total)).toBeCloseTo(Number(after.body.subtotal), 2);
+  });
+
+  /// Выдать роли кассира право снимать автоуслуги.
+  async function grantWaive() {
+    const permission = await fixture.prisma.permission.upsert({
+      where: { name: 'orders.waive_service' },
+      update: {},
+      create: { name: 'orders.waive_service', groupName: 'orders' },
+    });
+    await fixture.prisma.rolePermission.create({
+      data: { roleId: world.cashierCtx.roleId, permissionId: permission.id },
+    });
+  }
+});

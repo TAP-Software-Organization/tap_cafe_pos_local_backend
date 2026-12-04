@@ -100,6 +100,9 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'orders.create', groupName: 'orders' },
   { name: 'orders.view', groupName: 'orders' },
   { name: 'orders.cancel', groupName: 'orders' },
+  // Снять с заказа услугу, которая встала на него сама: процент за
+  // обслуживание отменяет не всякий кассир.
+  { name: 'orders.waive_service', groupName: 'orders' },
   { name: 'payments.capture', groupName: 'payments' },
   { name: 'payments.refund', groupName: 'payments' },
   { name: 'payments.void', groupName: 'payments' },
@@ -135,6 +138,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'orders.create',
     'orders.view',
     'orders.cancel',
+    'orders.waive_service',
     'payments.capture',
     'shifts.open',
     'shifts.close',
