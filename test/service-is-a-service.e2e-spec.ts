@@ -257,6 +257,51 @@ describe('обслуживание живёт в справочнике услу
     expect(after.body.serviceNote).toBeNull();
   });
 
+  it('право, выданное лично кассиру, работает без права у роли', async () => {
+    // В «Сотрудниках» право выдают человеку, а не цеху. Если бы коробка
+    // спрашивала только роль, выданное там не действовало бы.
+    const auto = await serviceOf();
+    const order = await dineIn().expect(201);
+
+    await grantToPerson('orders.waive_service');
+
+    const after = await request(server())
+      .put(`/orders/${order.body.id}/service-charges`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ serviceChargeIds: [], note: 'Гостю принесли не то' })
+      .expect(200);
+
+    expect(after.body.serviceCharges).toEqual([]);
+    expect(after.body.serviceNote).toBe('Гостю принесли не то');
+    expect(auto.id).toBeTruthy();
+  });
+
+  it('личный запрет сильнее права роли', async () => {
+    // Обратная сторона того же: кассирскому цеху право выдали, а этому
+    // кассиру — отобрали.
+    await serviceOf();
+    const order = await dineIn().expect(201);
+    await grantWaive();
+    const permission = await fixture.prisma.permission.findUniqueOrThrow({
+      where: { name: 'orders.waive_service' },
+    });
+    await fixture.prisma.userPermissionOverride.create({
+      data: {
+        userId: world.cashierCtx.userId,
+        branchId: world.branchId,
+        permissionId: permission.id,
+        isGranted: false,
+        grantedBy: world.cashierCtx.userId,
+      },
+    });
+
+    await request(server())
+      .put(`/orders/${order.body.id}/service-charges`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ serviceChargeIds: [] })
+      .expect(403);
+  });
+
   it('уже стоящая услуга сохраняет свой снимок цены', async () => {
     const auto = await serviceOf();
     const order = await dineIn().expect(201);
@@ -280,6 +325,26 @@ describe('обслуживание живёт в справочнике услу
 
   /// Выдать роли кассира право снимать автоуслуги.
   const grantWaive = () => grant('orders.waive_service');
+
+  /// Выдать право лично этому человеку, минуя роль, — так его и выдают в
+  /// «Сотрудниках»: не всему кассирскому цеху, а тому кассиру, которому
+  /// доверяют.
+  async function grantToPerson(name: string) {
+    const permission = await fixture.prisma.permission.upsert({
+      where: { name },
+      update: {},
+      create: { name, groupName: name.split('.')[0] },
+    });
+    await fixture.prisma.userPermissionOverride.create({
+      data: {
+        userId: world.cashierCtx.userId,
+        branchId: world.branchId,
+        permissionId: permission.id,
+        isGranted: true,
+        grantedBy: world.cashierCtx.userId,
+      },
+    });
+  }
 
   /// Фикстура раздаёт кассиру не все права — отчёты, например, ему там не
   /// нужны. Выдаём точечно тому тесту, которому надо.
