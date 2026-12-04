@@ -2,6 +2,7 @@ import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/co
 import { OrderStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { hasPermission } from '../../common/guards/permission.guard';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
@@ -114,6 +115,9 @@ const SERVEABLE_STATUSES = [
 /// is absent for the same reason a delivery is refused outright: a courier
 /// hands that one over, not anybody here.
 const HANDOVER_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY'];
+
+/// The window when a branch row says nothing — the column's own default.
+const DEFAULT_KITCHEN_CANCEL_MINUTES = 5;
 
 const CANCELLABLE_STATUSES = [
   'PENDING',
@@ -2327,7 +2331,15 @@ export class OrdersService {
     return served;
   }
 
-  async cancelOrder(ctx: RequestContext, orderId: string, dto: CancelOrderDto) {
+  /// [internal] — the box cancelling on its own account (the guest's whole
+  /// first order turned down before the kitchen saw it), not a person at the
+  /// till: the window after the kitchen is not asked about.
+  async cancelOrder(
+    ctx: RequestContext,
+    orderId: string,
+    dto: CancelOrderDto,
+    { internal = false }: { internal?: boolean } = {},
+  ) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, CANCELLABLE_STATUSES, 'Order can no longer be cancelled');
     // A delivery the courier has paid for is the courier's money in the
@@ -2341,6 +2353,7 @@ export class OrdersService {
           '(POST /orders/:id/courier-returned), which also cancels the order',
       );
     }
+    if (!internal) await this.assertKitchenCancelWindow(ctx, order);
 
     const cancelled = await this.prisma.$transaction(async (tx) => {
       // Releasing the promotions this order held frees their global max_uses
@@ -2363,8 +2376,73 @@ export class OrdersService {
       });
     });
     await this.tables.releaseIfNoActiveOrders(order.tableId);
+    await this.printKitchenStop(order, dto.reason);
     await this.notifyOrderChanged(cancelled, 'ORDER_UPDATED', cancelled);
     return cancelled;
+  }
+
+  /// Отмена после кухни — в пределах окна филиала, дальше только с правом
+  /// администратора.
+  ///
+  /// Окно считается от `sentAt`: с этой минуты повар держит бумагу и может
+  /// начать. Гость, передумавший сразу, укладывается в окно; отмена давно
+  /// приготовленного заказа — это уже списание еды, и решает его старший.
+  /// Правом старшего взято `settings.manage` — оно есть у администратора
+  /// филиала и владельца и нет у кассира; отдельного права «отмена после
+  /// кухни» пока нет, и заводить его ради одного правила было бы рано.
+  ///
+  /// Доставка окна не держит. Там отмена — почти всегда «клиент не взял
+  /// трубку» или «отказался у двери», и выясняется это через час после
+  /// кухни. Деньги курьера и курьер в пути охраняются отдельно (выше и в
+  /// CANCELLABLE_STATUSES).
+  private async assertKitchenCancelWindow(
+    ctx: RequestContext,
+    order: { sentAt: Date | null; orderType: string; branchId: string },
+  ): Promise<void> {
+    if (!order.sentAt) return;
+    if (order.orderType === 'DELIVERY') return;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: order.branchId },
+      select: { kitchenCancelMinutes: true },
+    });
+    const minutes = branch?.kitchenCancelMinutes ?? DEFAULT_KITCHEN_CANCEL_MINUTES;
+    if (Date.now() - order.sentAt.getTime() <= minutes * 60_000) return;
+    if (await hasPermission(this.prisma, ctx, 'settings.manage')) return;
+    httpFail(
+      403,
+      minutes > 0
+        ? `Заказ на кухне дольше ${minutes} мин — отменить его может только администратор филиала`
+        : 'Заказ уже на кухне — отменить его может только администратор филиала',
+    );
+  }
+
+  /// Стоп-тикет кухне на отменённый заказ.
+  ///
+  /// Только то, что кухня получила и ещё не отдала: строки, принятые на
+  /// заказе, который ушёл на кухню, и не вынесенные. Строка, снятая раньше,
+  /// и строка, на которую официант уже попросил отмену, свой стоп-тикет
+  /// получили — второй раз им не печатается. Без гарантии, как всякая печать:
+  /// выключенный принтер не мешает отменить заказ.
+  private async printKitchenStop(
+    order: Awaited<ReturnType<OrdersService['findOwned']>>,
+    reason: string,
+  ): Promise<void> {
+    if (!order.sentAt || order.servedAt) return;
+    const lines = order.items.filter(
+      (item) =>
+        item.lockedAt !== null &&
+        item.cancelledAt === null &&
+        item.cancelRequestedAt === null &&
+        item.kitchenStatus !== 'CANCELLED',
+    );
+    if (lines.length === 0) return;
+    try {
+      await this.kitchen.printOrderCancelTickets(order, lines, reason);
+    } catch (err) {
+      this.logger.error(
+        `Stop ticket for cancelled order #${order.orderNumber} failed: ${(err as Error).message}`,
+      );
+    }
   }
 
   /// When a member of staff adds an item, whether it counts as already
@@ -2540,9 +2618,12 @@ export class OrdersService {
     // свободен. Дозаказ сюда не попадает — на заказе остаётся то, что
     // кухня уже готовит.
     if (!updated.items.some(isBillable)) {
-      return this.cancelOrder(ctx, orderId, {
-        reason: 'Гость отменил заказ до отправки на кухню',
-      });
+      return this.cancelOrder(
+        ctx,
+        orderId,
+        { reason: 'Гость отменил заказ до отправки на кухню' },
+        { internal: true },
+      );
     }
 
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);

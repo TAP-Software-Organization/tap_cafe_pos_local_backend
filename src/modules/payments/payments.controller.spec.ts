@@ -16,6 +16,10 @@ describe('who may use the payment routes', () => {
     ]);
   });
 
+  it('lets whoever takes the courier\'s money or hands out deliveries say it was delivered', () => {
+    expect(required('markDelivered')).toEqual(['payments.capture', 'delivery.assign']);
+  });
+
   it('does not widen voiding or refunding for anyone', () => {
     expect(required('voidPayment')).toEqual(['payments.void']);
     expect(required('refundPayment')).toEqual(['payments.refund']);

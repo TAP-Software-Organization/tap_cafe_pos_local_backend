@@ -7,7 +7,12 @@
 ///
 /// The dev database is never touched: DATABASE_URL is rewritten to a `_test`
 /// suffix before Nest ever reads it.
-export const TEST_DATABASE_NAME = 'pos_local_test';
+///
+/// TEST_DATABASE_NAME in the environment picks another one, so two checkouts
+/// running their suites at once do not reset each other's rows mid-test.
+export const TEST_DATABASE_NAME = /^[a-z0-9_]+$/.test(process.env.TEST_DATABASE_NAME ?? '')
+  ? process.env.TEST_DATABASE_NAME!
+  : 'pos_local_test';
 
 export function testDatabaseUrl(): string {
   const dev = process.env.DATABASE_URL;

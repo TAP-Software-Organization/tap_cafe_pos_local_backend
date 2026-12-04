@@ -103,6 +103,8 @@ export class SettingsService {
         // миграции 20261116120000, а экран блюда об этом не знал и
         // отказывал всем подряд.
         stockEnabled: true,
+        // Сколько минут после кухни касса ещё отменяет заказ сама.
+        kitchenCancelMinutes: true,
       },
     });
     const { menuPasswordHash, ...rest } = branch;
@@ -414,6 +416,9 @@ export class SettingsService {
           : {}),
         ...(dto.lastSeatingMinutes !== undefined
           ? { lastSeatingMinutes: dto.lastSeatingMinutes }
+          : {}),
+        ...(dto.kitchenCancelMinutes !== undefined
+          ? { kitchenCancelMinutes: dto.kitchenCancelMinutes }
           : {}),
         // Cleaned on the way in, not on the way out: a malformed holiday
         // stored today is a malformed holiday every screen has to survive.

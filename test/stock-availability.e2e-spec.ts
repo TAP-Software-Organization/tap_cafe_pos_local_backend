@@ -15,6 +15,9 @@ describe('what the kitchen can still make', () => {
   let milkId: string;
   let placeId: string;
 
+  // The shortage check is off on a box unless its .env turns it on.
+  beforeAll(() => { process.env.STOCK_AUTO_STOPLIST = 'on'; });
+  afterAll(() => { delete process.env.STOCK_AUTO_STOPLIST; });
   beforeAll(() => fixture.start());
   afterAll(() => fixture.stop());
 
@@ -84,6 +87,17 @@ describe('what the kitchen can still make', () => {
       dishes,
     };
   };
+
+  it('sells everything while the box has the check switched off (the default)', async () => {
+    await recipe('DISH', world.dishId, 200);
+    await move(150);
+    delete process.env.STOCK_AUTO_STOPLIST;
+    try {
+      expect((await catalog()).dish('Latte').isAvailable).toBe(true);
+    } finally {
+      process.env.STOCK_AUTO_STOPLIST = 'on';
+    }
+  });
 
   describe('a dish whose product has run out', () => {
     it('is still on the menu and no longer orderable', async () => {

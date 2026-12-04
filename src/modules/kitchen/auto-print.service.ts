@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { OrderEventsService } from '../realtime/order-events.service';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
 import { KitchenService } from './kitchen.service';
 import { detached } from '../../common/detached';
@@ -50,6 +51,7 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly kitchen: KitchenService,
     private readonly realtime: RealtimeGateway,
+    private readonly events: OrderEventsService,
   ) {}
 
   /// The sweeper, kept so it can be stopped again.
@@ -140,14 +142,36 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     // accepts it; the paper is a separate promise, and it keeps retrying
     // below whether or not it is kept.
     if (order.orderStatus === 'OPEN') {
-      await this.prisma.order.update({
+      const sent = await this.prisma.order.update({
         where: { id: orderId },
         data: { orderStatus: 'SENT_TO_KITCHEN', sentAt: new Date() },
+        include: {
+          items: {
+            include: { extras: true, comboSlots: { include: { options: { include: { extras: true } } } } },
+          },
+        },
       });
       this.realtime.notifyKitchen(order.branchId, {
         type: 'KITCHEN_QUEUE_CHANGED',
         orderId,
       });
+      // И кассе. Принятие и создание заказа отвечают ей раньше, чем сюда
+      // доходит очередь: в ответе и в ORDER_UPDATED заказ ещё OPEN и без
+      // sentAt, и касса так его и держала. А курьера она предлагает только
+      // по sentAt — то же, что проверяет /couriers/assign, — поэтому у
+      // принятой доставки кнопки «Назначить» не было, пока что-нибудь ещё
+      // не заставляло список перечитаться.
+      //
+      // Только доставке: больше ничего на кассе от sentAt не зависит, а
+      // каждое событие там звенит — столику второй звонок ни к чему.
+      // Сбой оповещения не должен стоить кухне бумаги — печать ниже.
+      if (sent.orderType === 'DELIVERY') {
+        await this.events
+          .orderChanged(sent, 'ORDER_UPDATED', sent)
+          .catch((err: unknown) =>
+            this.logger.warn(`Order #${order.orderNumber}: till not told it reached the kitchen: ${String(err)}`),
+          );
+      }
     }
 
     const printedItemIds = await this.kitchen.printTicketsFor(order, order.items);

@@ -11,6 +11,10 @@ import { CloseOrderDto } from './dto/close-order.dto';
 import { CourierReturnedDto } from './dto/courier-returned.dto';
 import { RefundPaymentDto } from './dto/refund-payment.dto';
 
+/// Who may say at the till that a delivery has reached the guest: whoever
+/// takes the courier's money, or whoever hands out deliveries.
+export const DELIVERED_AT_TILL_PERMISSIONS = ['payments.capture', 'delivery.assign'] as const;
+
 /// Who may give a courier their money back for food that came back.
 export const COURIER_RETURN_PERMISSIONS = [
   'payments.capture',
@@ -85,6 +89,20 @@ export class PaymentsController {
     @Body() dto: CourierReturnedDto,
   ) {
     return this.paymentsService.courierReturned(ctx, orderId, dto);
+  }
+
+  @Post('orders/:id/delivered')
+  @RequirePermission(...DELIVERED_AT_TILL_PERMISSIONS)
+  @ApiOperation({
+    summary: 'The courier has handed a delivery over — said at the till; a paid one closes',
+    description:
+      'For a DELIVERY the kitchen has had, not failed, closed or cancelled. The delivery row ' +
+      'goes DELIVERED and the order DELIVERED; when the courier has paid (or a card delivery ' +
+      'is paid in full) the order closes at once. Idempotent: an order already closed after ' +
+      'delivery comes back unchanged. Returns the order with its payments.',
+  })
+  markDelivered(@CurrentContext() ctx: RequestContext, @Param('id') orderId: string) {
+    return this.paymentsService.markDelivered(ctx, orderId);
   }
 
   @Post('orders/:id/close')

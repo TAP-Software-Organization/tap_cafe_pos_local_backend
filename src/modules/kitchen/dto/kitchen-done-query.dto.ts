@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsUUID, Max, Min } from 'class-validator';
+import { Type, Transform } from 'class-transformer';
+import { IsInt, IsOptional, IsUUID, Max, Min, IsBoolean } from 'class-validator';
 
 /// What a station finished and the floor carried away.
 export class KitchenDoneQueryDto {
@@ -18,4 +18,14 @@ export class KitchenDoneQueryDto {
   @Min(1)
   @Max(50)
   limit?: number;
+
+  /// Also the lines this station gets on paper as a dish's extra station
+  /// (card #176), marked `viewOnly`: their main station says when they are
+  /// ready. Off by default, so a kitchen screen from before #176 never sees a
+  /// line it could mark ready for somebody else.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  includeShared?: boolean;
 }

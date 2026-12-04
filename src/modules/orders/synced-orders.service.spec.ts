@@ -9,7 +9,7 @@ const p2034 = () =>
 
 describe('closing a delivered order when another write got there at once', () => {
   const service = () =>
-    new SyncedOrdersService({ onApplied: jest.fn(), guardApply: jest.fn() } as any, {} as any, {} as any);
+    new SyncedOrdersService({ onApplied: jest.fn(), guardApply: jest.fn() } as any, {} as any, {} as any, {} as any);
 
   it('knows a serialization failure when it sees one', () => {
     expect(isSerializationFailure(p2034())).toBe(true);
