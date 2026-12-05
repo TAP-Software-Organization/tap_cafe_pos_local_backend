@@ -124,6 +124,40 @@ export class MenuService {
     private readonly catalog: StockCatalogService,
   ) {}
 
+  /// Названия продуктов из техкарты блюда (или его порции), по порядку карты,
+  /// без повторов. Ни количества, ни цены сюда не попадает.
+  async composition(ctx: RequestContext, dishId: string, variantId?: string) {
+    const dish = await this.prisma.dish.findFirst({
+      where: { id: dishId, branchId: ctx.branchId },
+      select: { id: true },
+    });
+    if (!dish) throw new NotFoundException('Dish not found');
+
+    const lines = async (ownerKind: 'DISH' | 'DISH_SIZE', ownerId: string) =>
+      this.prisma.stockRecipeLine.findMany({
+        where: { branchId: ctx.branchId, ownerKind, ownerId },
+        orderBy: { createdAt: 'asc' },
+        select: { productId: true },
+      });
+    let recipe = variantId && /^[0-9a-f-]{36}$/i.test(variantId)
+      ? await lines('DISH_SIZE', variantId)
+      : [];
+    if (recipe.length === 0) recipe = await lines('DISH', dish.id);
+
+    const ids = [...new Set(recipe.map((l) => l.productId))];
+    const products = await this.prisma.stockProduct.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, nameEn: true, nameRu: true, nameTm: true },
+    });
+    const byId = new Map(products.map((p) => [p.id, p]));
+    return {
+      items: ids
+        .map((id) => byId.get(id))
+        .filter((p): p is NonNullable<typeof p> => p != null)
+        .map((p) => ({ nameEn: p.nameEn, nameRu: p.nameRu, nameTm: p.nameTm })),
+    };
+  }
+
   // ---------------------------------------------------------------------
   // Categories
   // ---------------------------------------------------------------------

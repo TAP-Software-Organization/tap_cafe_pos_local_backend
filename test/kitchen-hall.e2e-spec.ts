@@ -143,7 +143,7 @@ describe('the hall on a kitchen ticket', () => {
       const paper = await printFor(terraceTable);
 
       // The middle dot is not in the printer's code page; it prints as "-".
-      expect(paper).toContain('Терраса - Table 1');
+      expect(paper).toContain('Терраса / Table 1');
     });
 
     it('prints only the table while the cafe has one room', async () => {

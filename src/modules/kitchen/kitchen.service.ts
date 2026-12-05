@@ -32,6 +32,7 @@ import {
   buildOrderCancelTicket,
   buildTestPage,
   buildTicket,
+  buildCourierTicket,
   probeStatus,
   sendTicket,
 } from './escpos-printer';
@@ -253,6 +254,10 @@ export class KitchenService {
   ///
   /// In memory on purpose: a box restart mid-retry costs at most one repeat,
   /// and nothing outside this process needs to know.
+  /// Delivery orders whose courier slip is out, by when. In memory, like
+  /// ticketSentTo: a box restarted mid-service prints a slip again at most
+  /// once, which is cheaper than a courier leaving without one.
+  private readonly courierSlipAt = new Map<string, number>();
   private readonly ticketSentTo = new Map<string, { stations: Set<string>; at: number }>();
 
   // ---------------------------------------------------------------------
@@ -392,9 +397,21 @@ export class KitchenService {
     fromLabel: string,
     toLabel: string,
   ): Promise<void> {
-    const stations = await this.prisma.kitchenStation.findMany({
+    const cooking = await this.prisma.kitchenStation.findMany({
       where: { id: { in: [...new Set(stationIds)] } },
     });
+    // The pass carries the plates to the table — it needs the new one most.
+    const pass = cooking.length
+      ? await this.prisma.kitchenStation.findMany({
+          where: {
+            branchId: cooking[0].branchId,
+            isActive: true,
+            printsAll: true,
+            id: { notIn: cooking.map((c) => c.id) },
+          },
+        })
+      : [];
+    const stations = [...cooking, ...pass];
 
     for (const station of stations) {
       if (station.ticketMode === 'SCREEN' || !station.printerIp) continue;
@@ -1159,7 +1176,7 @@ export class KitchenService {
     // and a one-room cafe is spared its only hall's name on every slip.
     const where = table
       ? (await this.hasSeveralHalls(station.branchId))
-        ? `${table.hall.name} · ${table.name}`
+        ? `${table.hall.name} / ${table.name}`
         : table.name
       : undefined;
 
@@ -1227,7 +1244,7 @@ export class KitchenService {
       : null;
     const where = table
       ? (await this.hasSeveralHalls(order.branchId))
-        ? `${table.hall.name} · ${table.name}`
+        ? `${table.hall.name} / ${table.name}`
         : table.name
       : undefined;
 
@@ -1316,7 +1333,7 @@ export class KitchenService {
     // and a one-room cafe is spared its only hall's name on every slip.
     const where = table
       ? (await this.hasSeveralHalls(station.branchId))
-        ? `${table.hall.name} · ${table.name}`
+        ? `${table.hall.name} / ${table.name}`
         : table.name
       : undefined;
 
@@ -1353,14 +1370,30 @@ export class KitchenService {
   /// The stations one line prints at: the one stamped on it, then the extra
   /// stations of its dish (card #176), each once.
   private async lineStations(primaryId: string, dishId?: string | null): Promise<string[]> {
-    if (!dishId) return [primaryId];
     const primary = await this.prisma.kitchenStation.findUnique({
       where: { id: primaryId },
       select: { branchId: true },
     });
     if (!primary) return [primaryId];
-    const extras = (await this.extraStationsOf(primary.branchId, [dishId])).get(dishId) ?? [];
-    return [primaryId, ...extras.filter((id) => id !== primaryId)];
+    const extras = dishId
+      ? ((await this.extraStationsOf(primary.branchId, [dishId])).get(dishId) ?? [])
+      : [];
+    const pass = await this.passStationIds(primary.branchId);
+    return [...new Set([primaryId, ...extras, ...pass])];
+  }
+
+  /// Столы раздачи филиала: включённые станции с флагом «все блюда».
+  ///
+  /// Раздача получает каждую строку заказа вдобавок к станции, которая её
+  /// готовит — там заказ собирают целиком. Строка у неё «чужая» (shared):
+  /// на планшете раздачи только для просмотра, готовность ставит повар.
+  private async passStationIds(branchId: string): Promise<string[]> {
+    const rows = await this.prisma.kitchenStation.findMany({
+      where: { branchId, isActive: true, printsAll: true },
+      select: { id: true },
+      orderBy: { name: 'asc' },
+    });
+    return rows.map((r) => r.id);
   }
 
   /// The extra stations of these dishes (card #176), by dish.
@@ -1401,15 +1434,94 @@ export class KitchenService {
   }
 
   private async soleActiveStationId(branchId: string): Promise<string | null> {
+    // A pass is not a kitchen: one kitchen and a pass is still a cafe whose
+    // unrouted dishes have one obvious home. The pass gets them anyway.
     const active = await this.prisma.kitchenStation.findMany({
-      where: { branchId, isActive: true },
+      where: { branchId, isActive: true, printsAll: false },
       select: { id: true },
       take: 2,
     });
     return active.length === 1 ? active[0].id : null;
   }
 
-async printTicketsFor(
+/// Чек курьеру для заказа доставки — один раз, когда заказ впервые уходит
+  /// на кухню (принят онлайн или оператор оформил его по телефону).
+  ///
+  /// На принтер чеков филиала: он стоит у кассы, где курьер забирает пакет.
+  /// Никогда не мешает кухне — ошибка только в лог, и следующий проход
+  /// печати попробует снова.
+  async printCourierSlip(orderId: string): Promise<void> {
+    const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [id, at] of this.courierSlipAt) if (at < dayAgo) this.courierSlipAt.delete(id);
+    if (this.courierSlipAt.has(orderId)) return;
+
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        items: {
+          where: { cancelledAt: null },
+          include: { extras: true, comboSlots: { include: { options: true } } },
+          orderBy: { createdAt: 'asc' },
+        },
+        branch: {
+          select: {
+            receiptPrinterIp: true,
+            receiptPrinterPort: true,
+            receiptPrinterLanguage: true,
+            receiptPaperWidth: true,
+            receiptPrinterModel: true,
+          },
+        },
+      },
+    });
+    if (!order || order.orderType !== 'DELIVERY' || order.items.length === 0) return;
+    const printer = order.branch;
+    if (!printer.receiptPrinterIp) {
+      this.logger.warn(`Courier slip for order #${order.orderNumber}: no receipt printer`);
+      return;
+    }
+    // Claimed before the socket opens: two passes over one order at once
+    // must not both print.
+    this.courierSlipAt.set(order.id, Date.now());
+
+    const lang = this.langOf({ language: printer.receiptPrinterLanguage });
+    const slip = buildCourierTicket({
+      orderNumber: order.orderNumber,
+      lang,
+      customerName: order.customerName,
+      customerPhone: order.customerPhone,
+      deliveryAddress: order.deliveryAddress,
+      orderNote: order.note,
+      items: order.items.map((i) => ({
+        name: withPortion(named(i, lang), i, lang),
+        quantity: i.quantity,
+        details: [
+          ...i.extras.map((e) => `+ ${e.nameSnapshot}`),
+          ...i.comboSlots.flatMap((sl) => sl.options.map((o) => `${sl.nameSnapshot}: ${o.nameSnapshot}`)),
+        ],
+      })),
+      total: order.total.toFixed(2),
+      currency: 'TMT',
+      paid: order.paidAt != null,
+      paymentMethod: order.paymentMethod,
+      paperWidth: printer.receiptPaperWidth,
+    });
+    const result = await sendTicket(
+      printer.receiptPrinterIp,
+      printer.receiptPrinterPort,
+      slip,
+      undefined,
+      printer.receiptPrinterModel,
+    );
+    if (result.success) {
+      this.logger.log(`Courier slip for order #${order.orderNumber} printed`);
+    } else {
+      this.courierSlipAt.delete(order.id);
+      this.logger.warn(`Courier slip for order #${order.orderNumber} not printed: ${result.error}`);
+    }
+  }
+
+  async printTicketsFor(
     order: {
       id: string;
       orderNumber: number;
@@ -1477,7 +1589,7 @@ async printTicketsFor(
     // and a one-room cafe is spared its only hall's name on every slip.
     const where = table
       ? (await this.hasSeveralHalls(order.branchId))
-        ? `${table.hall.name} · ${table.name}`
+        ? `${table.hall.name} / ${table.name}`
         : table.name
       : undefined;
 
@@ -1667,6 +1779,7 @@ async printTicketsFor(
     // Where else each dish prints (card #176). A line keeps its main station
     // and is sent whole to each of these as well.
     const extrasOf = await this.extraStationsOf(branchId, dishIds);
+    const passIds = await this.passStationIds(branchId);
 
     // Anything still without a home falls back to the sole active station.
     // Computed, not written back — the fallback is a routing decision for this
@@ -1753,12 +1866,24 @@ async printTicketsFor(
         }
       }
 
-      if (destinations.size > 0) routed.set(item.id, destinations);
+      // The pass takes every line that goes to the kitchen at all — a bottle
+      // of water routed nowhere stays off it too, as it is off every sheet.
+      if (destinations.size > 0) {
+        for (const pass of passIds) {
+          if (!destinations.has(pass)) {
+            destinations.set(pass, { item, slots: [...item.comboSlots], shared: true });
+          }
+        }
+        routed.set(item.id, destinations);
+      }
     }
     return routed;
   }
 
   async printOrderTickets(order: OrderWithItems): Promise<void> {
+    if (order.orderType === 'DELIVERY') {
+      this.printCourierSlip(order.id).catch(() => undefined);
+    }
     const fallbackStationId = order.items.some((i) => !i.kitchenStationId)
       ? await this.soleActiveStationId(order.branchId)
       : null;
@@ -1769,10 +1894,11 @@ async printTicketsFor(
       order.branchId,
       order.items.map((i) => i.dishId ?? '').filter(Boolean),
     );
+    const passIds = await this.passStationIds(order.branchId);
     const stationsOf = (i: { kitchenStationId: string | null; dishId?: string | null }) => {
       const own = stationOf(i);
       if (!own) return [];
-      return [own, ...(i.dishId ? (extrasOf.get(i.dishId) ?? []) : []).filter((id) => id !== own)];
+      return [...new Set([own, ...(i.dishId ? (extrasOf.get(i.dishId) ?? []) : []), ...passIds])];
     };
 
     const stationIds = [...new Set(order.items.flatMap(stationsOf))];
@@ -1792,7 +1918,7 @@ async printTicketsFor(
     // and a one-room cafe is spared its only hall's name on every slip.
     const where = table
       ? (await this.hasSeveralHalls(order.branchId))
-        ? `${table.hall.name} · ${table.name}`
+        ? `${table.hall.name} / ${table.name}`
         : table.name
       : undefined;
 

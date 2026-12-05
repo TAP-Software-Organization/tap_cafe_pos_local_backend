@@ -101,7 +101,7 @@ describe('the language a printer prints in', () => {
 
       await autoPrint.flush(orderId);
 
-      expect(printer.printed).toContain('Заказ #');
+      expect(printer.printed).toContain('В ЗАЛ');
     });
 
     it('prints the dish under the name it has in that language', async () => {

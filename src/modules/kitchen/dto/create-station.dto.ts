@@ -71,4 +71,12 @@ export class CreateStationDto {
   @IsOptional()
   @IsIn(['xprinter', 'zywell'])
   printerModel?: string;
+
+  @ApiPropertyOptional({
+    default: false,
+    description: 'Pass station: gets every dish of the order, whatever station cooks it',
+  })
+  @IsOptional()
+  @IsBoolean()
+  printsAll?: boolean;
 }

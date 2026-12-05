@@ -2269,7 +2269,10 @@ export class OrdersService {
       // Scan the receipt QR to add this bill to your app account (cashback).
       // The order id is the same UUID that syncs to the cloud, so the cloud
       // /claim/<id> resolves it.
-      qrUrl: `${menuBaseUrl()}/claim/${order.id}`,
+      //
+      // An order placed from a guest's own account is already on that
+      // account: the QR would only offer to claim what they have.
+      qrUrl: order.appCustomerId ? undefined : `${menuBaseUrl()}/claim/${order.id}`,
       design: {
         slogan: branch.receiptSlogan,
         address: branch.receiptAddress,

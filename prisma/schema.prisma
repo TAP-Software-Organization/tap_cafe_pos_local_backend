@@ -899,6 +899,10 @@ model KitchenStation {
   /// Make of the printer: 'xprinter' or 'zywell' — they number code pages
   /// differently. Anything else prints as xprinter.
   printerModel String           @default("xprinter") @map("printer_model") @db.VarChar(16)
+  /// Стол раздачи: получает каждое блюдо заказа, где бы оно ни готовилось —
+  /// там заказ собирают целиком. Для повара на раздаче строки только для
+  /// просмотра: готовность отмечает станция, которая готовит.
+  printsAll    Boolean          @default(false) @map("prints_all")
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]

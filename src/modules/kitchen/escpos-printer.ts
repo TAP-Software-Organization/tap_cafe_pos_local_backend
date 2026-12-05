@@ -166,6 +166,12 @@ const WORDS = {
     ru: 'Обе рамки должны закрываться у правого края.',
     tm: 'Iki çarçuwa hem sag gyrada ýapylmaly.',
   },
+  courier: { en: 'COURIER', ru: 'КУРЬЕР', tm: 'KURÝER' },
+  client: { en: 'Client', ru: 'Клиент', tm: 'Müşderi' },
+  toCollect: { en: 'TO COLLECT', ru: 'ВЗЯТЬ С КЛИЕНТА', tm: 'ALMALY' },
+  alreadyPaid: { en: 'PAID', ru: 'ОПЛАЧЕНО', tm: 'TÖLENDI' },
+  byCash: { en: 'cash', ru: 'наличными', tm: 'nagt' },
+  byCard: { en: 'card', ru: 'картой', tm: 'kart bilen' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -924,6 +930,12 @@ const summaryRule = (L: Layout) => frameRule(L.summaryCols, '├', '┼', '┤')
 
 /// Day and time in one short, unambiguous piece. `toLocaleString` follows the
 /// server's locale, which puts an American date on a Turkmen counter.
+/// Just the time — a kitchen ticket is on the rail for half an hour.
+function clock(at: Date = new Date()): string {
+  const pad = (n: number) => `${n}`.padStart(2, '0');
+  return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
 function stamp(at: Date = new Date()): string {
   const pad = (n: number) => `${n}`.padStart(2, '0');
   return (
@@ -1157,57 +1169,137 @@ export function buildTicket(params: {
 }): string {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
-  const KITCHEN_COLS = L.kitchenCols;
-  // The kitchen's own ticket takes the header's shape but none of the
-  // branch's bill styling — it is a work order, not a bill.
-  //
-  // No station name on top: the printer sits at its station, the cook knows
-  // where they are. The order and table are the headline instead.
+  // Минимум слов, всё важное крупно. Повар читает рельс за секунды:
+  // номер, куда (стол / с собой / доставка), когда, что и сколько, и
+  // пожелания. Без названия станции (принтер и так стоит на ней), без даты
+  // (тикет живёт полчаса), без рамки таблицы — она съедала ширину у названий.
   const lines: string[] = [
-    START + ALIGN_CENTER + SIZE_TALL + BOLD_ON +
-      orderLine(params.orderNumber, lang, params.tableLabel) +
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON +
+      `#${publicOrderNumber(params.orderNumber)}` +
+      BOLD_OFF + SIZE_NORMAL,
+  ];
+  const where = [
+    params.tableLabel ? sanitize(params.tableLabel) : null,
+    params.orderType ? orderTypeWord(params.orderType, lang) : null,
+  ].filter((part): part is string => part != null && part.length > 0);
+  if (where.length > 0) {
+    for (const chunk of wrap(where.join(' - '), L.width)) {
+      lines.push(SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
+    }
+  }
+  lines.push(clock(), ALIGN_LEFT + rule('=', L));
+
+  params.items.forEach((item) => {
+    // Normal size, bold: double height pushed long names onto two lines and
+    // doubled the paper; a name in one bold line reads faster.
+    for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
+      lines.push(BOLD_ON + chunk + BOLD_OFF);
+    }
+    const under = (text: string, bold = false) => {
+      for (const chunk of wrap(sanitize(text), L.width - 3)) {
+        lines.push(bold ? BOLD_ON + '   ' + chunk + BOLD_OFF : '   ' + chunk);
+      }
+    };
+    if (item.context != null) under(`(${item.context})`);
+    for (const detail of item.details) under(detail);
+    if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`, true);
+  });
+
+  const note = params.orderNote?.trim();
+  if (note != null && note.length > 0) {
+    lines.push(rule('-', L));
+    for (const chunk of wrap(`! ${sanitize(note)}`, L.width)) {
+      lines.push(BOLD_ON + chunk + BOLD_OFF);
+    }
+  }
+
+  lines.push(FEED_AND_CUT);
+  return lines.join('\n');
+}
+
+/// Чек курьеру — печатается на принтере чеков, как только заказ доставки
+/// принят.
+///
+/// Не все курьеры пользуются приложением: многим бумага и есть заказ. Им
+/// нужно две вещи, видные с вытянутой руки, — куда ехать и кому звонить, —
+/// поэтому адрес и телефон самые крупные на листе. Ниже — что везти и
+/// сколько взять с клиента.
+export function buildCourierTicket(params: {
+  orderNumber: number;
+  lang: TicketLang;
+  customerName?: string | null;
+  customerPhone?: string | null;
+  deliveryAddress?: string | null;
+  items: { name: string; quantity: number; details?: string[] }[];
+  orderNote?: string | null;
+  total: string;
+  currency: string;
+  /// Paid before it left (online, or settled at the till).
+  paid: boolean;
+  paymentMethod?: string | null;
+  paperWidth?: number | null;
+}): string {
+  const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
+  // SIZE_BIG doubles the width too: half as many letters fit on a line.
+  const bigWidth = Math.floor(L.width / 2);
+  const lines: string[] = [
+    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON +
+      `${word('courier', lang)} #${publicOrderNumber(params.orderNumber)}` +
       BOLD_OFF + SIZE_NORMAL,
     stamp(),
     ALIGN_LEFT + rule('=', L),
   ];
 
-  if (params.orderType) {
-    lines.push(
-      ALIGN_CENTER + SIZE_TALL + BOLD_ON +
-        `** ${orderTypeWord(params.orderType, lang)} **` +
-        BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
-    );
-    lines.push(rule('=', L));
+  const phone = params.customerPhone?.trim();
+  if (phone) {
+    lines.push(SIZE_BIG + BOLD_ON + sanitize(phone) + BOLD_OFF + SIZE_NORMAL);
   }
-
-  lines.push(LINE_SPACING_TIGHT + kitchenTop(L));
-  lines.push(
-    BOLD_ON +
-      framed([
-        cell(word('qty', lang), KITCHEN_COLS[0], 'right'),
-        cell(word('item', lang), KITCHEN_COLS[1], 'left'),
-      ]) +
-      BOLD_OFF,
-  );
-  lines.push(kitchenDivider(L));
-
-  params.items.forEach((item, index) => {
-    if (index > 0) lines.push(kitchenDivider(L));
-    lines.push(...kitchenLines(L, item));
-  });
-
-  const note = params.orderNote?.trim();
-  if (note != null && note.length > 0) {
-    lines.push(kitchenMergeRule(L));
-    for (const chunk of wrap(`${word('note', lang)}: ${sanitize(note)}`, L.kitchenWide[0] - PAD)) {
-      lines.push(BOLD_ON + framed([cell(chunk, L.kitchenWide[0], 'left')]) + BOLD_OFF);
+  const name = params.customerName?.trim();
+  if (name) {
+    for (const chunk of wrap(`${word('client', lang)}: ${sanitize(name)}`, L.width)) {
+      lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
     }
-    lines.push(kitchenBottom(L) + LINE_SPACING_DEFAULT);
-  } else {
-    lines.push(frameRule(KITCHEN_COLS, '└', '┴', '┘') + LINE_SPACING_DEFAULT);
+  }
+  const address = params.deliveryAddress?.trim();
+  if (address) {
+    lines.push('');
+    for (const chunk of wrap(sanitize(address), bigWidth)) {
+      lines.push(SIZE_BIG + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
+    }
+  }
+  const note = params.orderNote?.trim();
+  if (note) {
+    lines.push(rule('-', L));
+    for (const chunk of wrap(`! ${sanitize(note)}`, L.width)) {
+      lines.push(BOLD_ON + chunk + BOLD_OFF);
+    }
   }
 
-  lines.push(FEED_AND_CUT);
+  lines.push(rule('=', L));
+  for (const item of params.items) {
+    for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
+      lines.push(chunk);
+    }
+    for (const detail of item.details ?? []) {
+      for (const chunk of wrap(sanitize(detail), L.width - 3)) lines.push('   ' + chunk);
+    }
+  }
+  lines.push(rule('=', L));
+
+  if (params.paid) {
+    lines.push(ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('alreadyPaid', lang) + BOLD_OFF + SIZE_NORMAL);
+  } else {
+    const how =
+      params.paymentMethod === 'CASH'
+        ? ` (${word('byCash', lang)})`
+        : params.paymentMethod === 'CARD'
+          ? ` (${word('byCard', lang)})`
+          : '';
+    lines.push(ALIGN_CENTER + BOLD_ON + word('toCollect', lang) + how + BOLD_OFF);
+    lines.push(SIZE_BIG + BOLD_ON + `${params.total} ${params.currency}` + BOLD_OFF + SIZE_NORMAL);
+  }
+  lines.push(ALIGN_LEFT + FEED_AND_CUT);
   return lines.join('\n');
 }
 

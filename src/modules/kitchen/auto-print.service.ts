@@ -153,6 +153,13 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     // A guest's order is not the kitchen's problem until a waiter takes it.
     if (order.orderStatus === 'PENDING') return;
 
+    // A delivery's courier slip comes out with its first kitchen tickets —
+    // the courier may not use the app at all. Once per order; never in the
+    // kitchen's way.
+    if (order.orderType === 'DELIVERY') {
+      this.kitchen.printCourierSlip(order.id).catch(() => undefined);
+    }
+
     // The kitchen screen and the printer are two outputs, not one.
     //
     // This used to wait for paper: the order became SENT_TO_KITCHEN only

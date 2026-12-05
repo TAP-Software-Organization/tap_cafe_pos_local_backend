@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -139,6 +140,22 @@ export class MenuController {
   @ApiOperation({ summary: 'List dishes' })
   listDishes(@CurrentContext() ctx: RequestContext) {
     return this.menuService.listDishes(ctx);
+  }
+
+  /// Из чего блюдо — для кассира, отвечающего гостю «а что в нём?».
+  ///
+  /// Только названия продуктов, без граммов и без денег: техкарта целиком —
+  /// дело склада, а кассиру нужно сказать «курица, рис, морковь, лук».
+  /// Порция со своей картой отдаёт свою (variantId), иначе — карта блюда.
+  @Get('dishes/:id/composition')
+  @RequirePermission('menu.view')
+  @ApiOperation({ summary: 'Ingredient names of a dish — no quantities, no costs' })
+  composition(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Query('variantId') variantId?: string,
+  ) {
+    return this.menuService.composition(ctx, id, variantId);
   }
 
   @Post('dishes')

@@ -323,55 +323,40 @@ describe('the kitchen ticket', () => {
     ],
   });
 
-  it('leads with the order, not the station', () => {
+  it('leads with the short number, then where it goes — not the station', () => {
+    const lines = visibleLines(ticket);
     expect(ticket).not.toContain('BAR');
-    expect(ticket).toContain('Order #11');
-    expect(ticket).toContain('Table 3');
+    expect(lines[0]).toBe('#11');
+    expect(lines[1]).toBe('Table 3');
+  });
+
+  it('prints the time only, not the date', () => {
+    const lines = visibleLines(ticket);
+    expect(lines[2]).toMatch(/^\d{2}:\d{2}$/);
   });
 
   it('carries no prices — a cook has no use for them', () => {
-    // Money is the only thing this ticket right-aligns nothing of: no line
-    // ends in an amount, and the currency never appears.
     for (const line of visibleLines(ticket)) {
       expect(line).not.toMatch(/\d\.\d{2}$/);
     }
     expect(ticket).not.toContain('TMT');
   });
 
-  it('is a ruled table, like the bill', () => {
+  it('lists each dish as one bold line, quantity first, with no table frame', () => {
     const lines = visibleLines(ticket);
-    const heading = lines.find((l) => l.includes('Item'))!;
-    const row = lines.find((l) => l.includes('Lemonade'))!;
-
-    expect(lines.some((l) => l.startsWith('┌'))).toBe(true);
-    expect(lines.some((l) => l.startsWith('└'))).toBe(true);
-    expect(row).toHaveLength(ROLL_WIDTH);
-    // Quantity on the left, name on the right, verticals lining up.
-    const bars = (line: string) =>
-      [...line].map((c, i) => (c === '│' ? i : -1)).filter((i) => i >= 0);
-    expect(bars(row)).toEqual(bars(heading));
-    expect(bars(row)).toHaveLength(3);
-    expect(row.split('│')[1].trim()).toBe('2x');
-    expect(row.split('│')[2].trim()).toBe('Lemonade');
+    expect(lines).toContain('2x Lemonade');
+    expect(lines).toContain('1x Espresso');
+    expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
+    expect(ticket).toContain('\x1bE12x Lemonade\x1bE0');
   });
 
-  it('prints dish names at normal size, so one does not take two lines', () => {
-    // Double height read well from a step back and pushed all but the shortest
-    // names onto a second line. A name split in two is slower to read than a
-    // smaller one that is not.
-    expect(ticket).not.toContain('\x1d!\x012x Lemonade');
-    for (const line of visibleLines(ticket).filter((l) => l.startsWith('│'))) {
-      expect(line).toHaveLength(ROLL_WIDTH);
-    }
-  });
-
-  it('keeps options and notes under their dish', () => {
+  it('keeps options and notes under their dish, indented', () => {
     const lines = visibleLines(ticket);
-    expect(lines.some((l) => l.includes('no ice'))).toBe(true);
-    expect(lines.some((l) => l.includes('! for the child'))).toBe(true);
-    // Indented in the name column, with the quantity cell left blank.
-    const note = lines.find((l) => l.includes('! for the child'))!;
-    expect(note.split('│')[1].trim()).toBe('');
+    const at = (text: string) => lines.findIndex((l) => l.includes(text));
+    expect(lines[at('no ice')]).toBe('   no ice');
+    expect(lines[at('! for the child')]).toBe('   ! for the child');
+    expect(at('no ice')).toBe(at('2x Lemonade') + 1);
+    expect(at('1x Espresso')).toBeGreaterThan(at('! for the child'));
   });
 
   it('carries the order-wide note, which never used to reach the kitchen', () => {
@@ -382,18 +367,18 @@ describe('the kitchen ticket', () => {
       orderNote: 'serve everything together',
       items: [{ name: 'Lemonade', quantity: 1, details: [], note: null }],
     });
-
     const lines = visibleLines(printed);
-    expect(lines.some((l) => l.includes('serve everything together'))).toBe(true);
-    // In a row of its own spanning both columns, under the items.
-    expect(lines.some((l) => l.includes('┴'))).toBe(true);
+    expect(lines).toContain('! serve everything together');
+    expect(lines.indexOf('! serve everything together')).toBeGreaterThan(
+      lines.indexOf('1x Lemonade'),
+    );
   });
 
-  it('leaves the note row out when there is no note', () => {
-    expect(visibleLines(ticket).some((l) => l.includes('Note:'))).toBe(false);
+  it('leaves the note out when there is none', () => {
+    expect(visibleLines(ticket).some((l) => l.startsWith('! '))).toBe(false);
   });
 
-  it('puts where a dish came from under it, in the name column', () => {
+  it('puts where a dish came from under it', () => {
     const printed = buildTicket({
       stationName: 'Grill',
       orderNumber: 12,
@@ -408,21 +393,9 @@ describe('the kitchen ticket', () => {
         },
       ],
     });
-
-    // A cook makes the cheeseburger, not the business lunch: the dish is the
-    // row, the combo an indented line under it.
     const lines = visibleLines(printed);
-    const row = lines.find((l) => l.includes('Cheeseburger'))!;
-    expect(row.split('│')[1].trim()).toBe('1x');
-    expect(lines.some((l) => l.includes('(Business Lunch - Main)'))).toBe(true);
-  });
-
-  it('separates dishes so two do not read as one', () => {
-    // An item can run to several rows, so without a rule two of them read as
-    // one order line.
-    const lines = visibleLines(ticket);
-    const at = (text: string) => lines.findIndex((l) => l.includes(text));
-    expect(lines[at('Espresso') - 1]!.startsWith('├')).toBe(true);
+    const row = lines.indexOf('1x Cheeseburger');
+    expect(lines[row + 1]).toBe('   (Business Lunch - Main)');
   });
 
   it('prints the short public number once the running one passes 100', () => {
@@ -432,19 +405,13 @@ describe('the kitchen ticket', () => {
       lang: 'en',
       items: [{ name: 'Tea', quantity: 1, details: [], note: null }],
     });
-    expect(visibleLines(late)[0]).toBe('Order #18');
+    expect(visibleLines(late)[0]).toBe('#18');
     expect(late).not.toContain('2318');
   });
 
-  it('opens on the order line with no blank paper above it', () => {
-    expect(visibleLines(ticket)[0]).toBe('Order #11  Table 3');
-  });
-
   it('cancels the printer\'s Chinese mode before any text', () => {
-    // Left on, the printer reads two high bytes as one glyph and a Cyrillic
-    // name prints as Chinese.
     expect(ticket.indexOf('\x1c.')).toBeGreaterThanOrEqual(0);
-    expect(ticket.indexOf('\x1c.')).toBeLessThan(ticket.indexOf('Order #11'));
+    expect(ticket.indexOf('\x1c.')).toBeLessThan(ticket.indexOf('#11'));
   });
 });
 
@@ -579,9 +546,10 @@ describe('the language a printer prints in', () => {
       stationName: 'Bar',
       orderNumber: 11,
       lang: 'tm',
+      orderType: 'TAKEAWAY',
       items: [{ name: 'Limonad', quantity: 1, details: [], note: null }],
     });
-    expect(printed).toContain('Sargyt #11');
+    expect(printed).toContain('ÖZI BILEN');
   });
 });
 
@@ -623,22 +591,25 @@ describe('where the order is going', () => {
     });
 
   it('says DELIVERY on the kitchen ticket of a courier order', () => {
-    expect(kitchen({ orderType: 'DELIVERY' })).toContain('** ДОСТАВКА **');
+    expect(kitchen({ orderType: 'DELIVERY' })).toContain('ДОСТАВКА');
   });
 
   it('says the hall when the plate goes to a table', () => {
     // An order with no table is not automatically a delivery, so the ticket
     // says which it is rather than leaving the pass to infer it.
-    expect(kitchen({ orderType: 'DINE_IN', tableLabel: 'Стол 3' })).toContain('** В ЗАЛ **');
+    // Table and type share one line: the fewer lines, the faster the read.
+    expect(visibleLines(kitchen({ orderType: 'DINE_IN', tableLabel: 'Стол 3' }))[1]).toBe(
+      'Стол 3 - В ЗАЛ',
+    );
   });
 
   it('tells takeaway apart from delivery', () => {
-    expect(kitchen({ orderType: 'TAKEAWAY' })).toContain('** С СОБОЙ **');
+    expect(kitchen({ orderType: 'TAKEAWAY' })).toContain('С СОБОЙ');
   });
 
   it('prints the type in the printer\'s own language', () => {
-    expect(kitchen({ lang: 'en', orderType: 'DELIVERY' })).toContain('** DELIVERY **');
-    expect(kitchen({ lang: 'tm', orderType: 'DELIVERY' })).toContain('** ELTIP BERMEK **');
+    expect(kitchen({ lang: 'en', orderType: 'DELIVERY' })).toContain('DELIVERY');
+    expect(kitchen({ lang: 'tm', orderType: 'DELIVERY' })).toContain('ELTIP BERMEK');
   });
 
   it('leaves the ticket as it was when nobody said', () => {

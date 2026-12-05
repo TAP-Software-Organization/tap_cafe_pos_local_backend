@@ -4,6 +4,7 @@ import {
   ROLL_WIDTH,
   buildAmendTicket,
   buildCancelTicket,
+  buildCourierTicket,
   buildMoveTicket,
   buildReceipt,
   buildTestPage,
@@ -115,12 +116,12 @@ describe('paper width', () => {
 });
 
 describe('the kitchen ticket on 58 mm', () => {
-  it.each(LANGS)('fits the roll and closes its frame (%s)', (lang) => {
+  it.each(LANGS)('fits the roll, rule to rule (%s)', (lang) => {
     const raw = ticket(lang, 58).split('\n');
     for (const line of raw) expect(paperWidthOf(line)).toBeLessThanOrEqual(32);
-    const frame = raw.map(strip).filter(isFrame);
-    expect(frame.length).toBeGreaterThan(5);
-    for (const line of frame) expect(line).toHaveLength(32);
+    const rules = raw.map(strip).filter((l) => /^=+$/.test(l));
+    expect(rules.length).toBeGreaterThan(0);
+    for (const line of rules) expect(line).toHaveLength(32);
   });
 
   it('wraps a long dish name rather than cutting it', () => {
@@ -131,7 +132,8 @@ describe('the kitchen ticket on 58 mm', () => {
   });
 
   it('is narrower than the 80 mm ticket, line for line', () => {
-    const wide = ticket('en').split('\n').map(strip).filter(isFrame);
+    const wide = ticket('en').split('\n').map(strip).filter((l) => /^=+$/.test(l));
+    expect(wide.length).toBeGreaterThan(0);
     expect(wide.every((l) => l.length === 48)).toBe(true);
   });
 });
@@ -262,5 +264,49 @@ describe('the logo on 58 mm', () => {
     expect(narrow.command[4] + (narrow.command[5] << 8)).toBe(48);
     const wide = rasterize(buffer, rollDots(80));
     expect(wide.command[4] + (wide.command[5] << 8)).toBe(72);
+  });
+});
+
+describe('the courier slip', () => {
+  const slip = (lang: TicketLang, paperWidth?: number, paid = false) =>
+    buildCourierTicket({
+      orderNumber: 2318,
+      lang,
+      customerName: 'Maral',
+      customerPhone: '+99365111222',
+      deliveryAddress: 'Мкр. Парахат 7, дом 12, подъезд 3, этаж 5, кв. 44',
+      orderNote: 'позвонить за 5 минут',
+      items: [{ name: 'Плов', quantity: 2, details: ['+ салат'] }],
+      total: '250.00',
+      currency: 'TMT',
+      paid,
+      paymentMethod: 'CASH',
+      paperWidth,
+    });
+
+  it.each([80, 58])('fits a %i mm roll, the large address included', (width) => {
+    for (const lang of LANGS) {
+      for (const line of slip(lang, width).split('\n')) {
+        expect(paperWidthOf(line)).toBeLessThanOrEqual(width === 58 ? 32 : 48);
+      }
+    }
+  });
+
+  it('keeps every word of the address', () => {
+    const text = slip('ru', 58).split('\n').map(strip).join(' ');
+    for (const w of ['Парахат', 'подъезд', 'кв.', '44']) expect(text).toContain(w);
+  });
+
+  it('carries the short number, what to collect, and how', () => {
+    const text = slip('ru').split('\n').map(strip);
+    expect(text[0]).toBe('КУРЬЕР #18');
+    expect(text).toContain('ВЗЯТЬ С КЛИЕНТА (наличными)');
+    expect(text).toContain('250.00 TMT');
+  });
+
+  it('says it is paid instead of asking for money', () => {
+    const text = slip('ru', 80, true).split('\n').map(strip);
+    expect(text).toContain('ОПЛАЧЕНО');
+    expect(text.join(' ')).not.toContain('ВЗЯТЬ');
   });
 });
