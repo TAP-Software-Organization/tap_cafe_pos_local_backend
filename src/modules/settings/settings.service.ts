@@ -16,6 +16,10 @@ import {
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
 import { pausedUntil } from './branch-settings';
+import {
+  CreateReceiptPrinterDto,
+  UpdateReceiptPrinterDto,
+} from './dto/receipt-printer.dto';
 import { SetBranchHoursDto } from './dto/branch-hours.dto';
 import { evaluateOpen, hoursProblem, sanitizeSpecialDays } from './opening-hours';
 import { menuBaseUrl } from '../../common/utils/menu-base-url';
@@ -55,6 +59,112 @@ const readPlacement = (value: unknown): ReceiptPlacementMap | null =>
 @Injectable()
 export class SettingsService {
   constructor(private readonly prisma: PrismaService) {}
+
+  // ---------------------------------------------------------------------
+  // Receipt printers — one per till, and one for the courier slip
+  // ---------------------------------------------------------------------
+
+  /// The branch's receipt printers. Readable by any till (orders.view): each
+  /// till picks its own from this list.
+  listReceiptPrinters(ctx: RequestContext) {
+    return this.prisma.receiptPrinter.findMany({
+      where: { branchId: ctx.branchId, deletedAt: null },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  /// Only one printer takes the courier slip: marking one unmarks the rest,
+  /// in the same transaction, so two never print the same slip.
+  async createReceiptPrinter(ctx: RequestContext, dto: CreateReceiptPrinterDto) {
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.isCourier) {
+        await tx.receiptPrinter.updateMany({
+          where: { branchId: ctx.branchId, isCourier: true, deletedAt: null },
+          data: { isCourier: false },
+        });
+      }
+      return tx.receiptPrinter.create({
+        data: {
+          branchId: ctx.branchId,
+          name: dto.name,
+          printerIp: dto.printerIp ?? null,
+          printerPort: dto.printerPort ?? 9100,
+          printerModel: dto.printerModel ?? 'xprinter',
+          paperWidth: dto.paperWidth ?? 80,
+          language: dto.language ?? 'ru',
+          isCourier: dto.isCourier ?? false,
+          isActive: dto.isActive ?? true,
+        },
+      });
+    });
+  }
+
+  async updateReceiptPrinter(ctx: RequestContext, id: string, dto: UpdateReceiptPrinterDto) {
+    await this.findReceiptPrinter(ctx, id);
+    return this.prisma.$transaction(async (tx) => {
+      if (dto.isCourier) {
+        await tx.receiptPrinter.updateMany({
+          where: { branchId: ctx.branchId, isCourier: true, deletedAt: null, id: { not: id } },
+          data: { isCourier: false },
+        });
+      }
+      return tx.receiptPrinter.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name } : {}),
+          ...(dto.printerIp !== undefined ? { printerIp: dto.printerIp || null } : {}),
+          ...(dto.printerPort !== undefined ? { printerPort: dto.printerPort } : {}),
+          ...(dto.printerModel !== undefined ? { printerModel: dto.printerModel } : {}),
+          ...(dto.paperWidth !== undefined ? { paperWidth: dto.paperWidth } : {}),
+          ...(dto.language !== undefined ? { language: dto.language } : {}),
+          ...(dto.isCourier !== undefined ? { isCourier: dto.isCourier } : {}),
+          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        },
+      });
+    });
+  }
+
+  /// Soft, like the service list: the deletion syncs as an ordinary update.
+  /// A till still pointing at it falls back to the branch's default printer.
+  async removeReceiptPrinter(ctx: RequestContext, id: string) {
+    await this.findReceiptPrinter(ctx, id);
+    await this.prisma.receiptPrinter.update({
+      where: { id },
+      data: { deletedAt: new Date(), isActive: false, isCourier: false },
+    });
+    return { deleted: true };
+  }
+
+  async testReceiptPrinterById(ctx: RequestContext, id: string, print = false) {
+    const p = await this.findReceiptPrinter(ctx, id);
+    if (!p.printerIp) throw new BadRequestException('This printer has no address');
+    const status = await probeStatus(p.printerIp, p.printerPort);
+    const fault = blockingFault(status);
+    if (!print) return { ...status, fault };
+    if (fault) return { ...status, fault, printed: false };
+    const result = await sendTicket(
+      p.printerIp,
+      p.printerPort,
+      buildTestPage({
+        printerName: p.name,
+        lang: isTicketLang(p.language) ? p.language : 'en',
+        paperWidth: p.paperWidth,
+      }),
+      undefined,
+      p.printerModel,
+    );
+    return { ...status, fault, printed: result.success, printError: result.error };
+  }
+
+  private async findReceiptPrinter(ctx: RequestContext, id: string) {
+    const row = /^[0-9a-f-]{36}$/i.test(id)
+      ? await this.prisma.receiptPrinter.findFirst({
+          where: { id, branchId: ctx.branchId, deletedAt: null },
+        })
+      : null;
+    if (!row) throw new NotFoundException('Receipt printer not found');
+    return row;
+  }
 
   async get(ctx: RequestContext) {
     const branch = await this.prisma.branch.findUniqueOrThrow({

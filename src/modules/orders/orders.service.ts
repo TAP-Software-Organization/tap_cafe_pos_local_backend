@@ -30,6 +30,7 @@ import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
 import { CourierDueSource, withCourierDue } from './courier-due';
 import { PUBLIC_ORDER_CYCLE } from '../../common/utils/public-order-number';
+import { receiptTarget } from '../settings/receipt-printer-target';
 import {
   buildReceipt,
   encodeTicket,
@@ -2183,17 +2184,20 @@ export class OrdersService {
     const nameOf = (id: string | null | undefined) =>
       staff.find((u) => u.id === id)?.username ?? null;
 
+    // The till's own printer when it named one, else the branch's default.
+    const target = await receiptTarget(this.prisma, ctx.branchId, dto.printerId);
+    const paperWidth = target?.paperWidth ?? branch.receiptPaperWidth;
+
     // The bill prints in the receipt printer's language, which is the
     // counter's, not whatever the console happens to be set to.
-    const lang = isTicketLang(branch.receiptPrinterLanguage)
-      ? branch.receiptPrinterLanguage
-      : 'en';
+    const printerLang = target?.language ?? branch.receiptPrinterLanguage;
+    const lang = isTicketLang(printerLang) ? printerLang : 'en';
 
     const receipt = buildReceipt({
       branchName: branch.name,
       orderNumber: order.orderNumber,
       lang,
-      paperWidth: branch.receiptPaperWidth,
+      paperWidth,
       tableLabel: table?.name,
       // The courier needs a number to call from the door; a dine-in guest does
       // not need their own phone printed back at them.
@@ -2287,26 +2291,20 @@ export class OrdersService {
       },
     });
 
-    if (branch.receiptPrinterIp) {
+    if (target) {
       // The cafe's logo goes on the paper ahead of everything else, when the
       // cafe has given us one. Binary, so the text is encoded separately and
       // the two are handed to the socket as bytes.
       const logo = branch.receiptShowLogo
-        ? await this.receiptLogo.command(branch.receiptPaperWidth)
+        ? await this.receiptLogo.command(paperWidth)
         : null;
       const paper = logo
-        ? Buffer.concat([logo, encodeTicket(receipt, branch.receiptPrinterModel)])
+        ? Buffer.concat([logo, encodeTicket(receipt, target.model)])
         : receipt;
-      const result = await sendTicket(
-        branch.receiptPrinterIp,
-        branch.receiptPrinterPort,
-        paper,
-        undefined,
-        branch.receiptPrinterModel,
-      );
+      const result = await sendTicket(target.ip, target.port, paper, undefined, target.model);
       if (!result.success) {
         this.logger.warn(
-          `Bill for order #${order.orderNumber} did not print: ${result.error}`,
+          `Bill for order #${order.orderNumber} did not print${target.name ? ` on ${target.name}` : ''}: ${result.error}`,
         );
       }
     } else {

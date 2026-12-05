@@ -368,6 +368,7 @@ model Branch {
   /// Ведёт ли этот филиал склад. Выключено по умолчанию: правило «блюдо без
   /// техкарты не бывает» осмысленно только там, где склад и правда ведут.
   stockEnabled         Boolean   @default(false) @map("stock_enabled")
+  receiptPrinters ReceiptPrinter[]
 }
 
 model User {
@@ -2542,4 +2543,29 @@ model DishKitchenStation {
   @@id([dishId, kitchenStationId])
   @@index([kitchenStationId], map: "dish_kitchen_stations_station_idx")
   @@map("dish_kitchen_stations")
+}
+
+/// Принтер чеков филиала. У каждой кассы свой — касса выбирает его у себя и
+/// называет в запросе счёта. Без выбора печатает принтер филиала
+/// (branches.receipt_*), как до этой таблицы. [isCourier] — сюда выходит чек
+/// курьеру.
+model ReceiptPrinter {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String    @map("branch_id") @db.Uuid
+  name         String    @db.VarChar(50)
+  printerIp    String?   @map("printer_ip") @db.VarChar(45)
+  printerPort  Int       @default(9100) @map("printer_port")
+  printerModel String    @default("xprinter") @map("printer_model") @db.VarChar(16)
+  paperWidth   Int       @default(80) @map("paper_width") @db.SmallInt
+  language     String    @default("ru") @db.VarChar(2)
+  isCourier    Boolean   @default(false) @map("is_courier")
+  isActive     Boolean   @default(true) @map("is_active")
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId], map: "receipt_printers_branch_idx")
+  @@map("receipt_printers")
 }

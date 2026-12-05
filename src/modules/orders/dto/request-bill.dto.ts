@@ -41,4 +41,11 @@ export class RequestBillDto {
   @ValidateNested({ each: true })
   @Type(() => BillLineDto)
   lines?: BillLineDto[];
+
+  /// The till's own receipt printer, from the branch's list. Omitted — an
+  /// older till, or one not set up — prints on the branch's default printer.
+  @ApiPropertyOptional({ description: "Receipt printer to print on (the till's own)" })
+  @IsOptional()
+  @IsUUID()
+  printerId?: string;
 }

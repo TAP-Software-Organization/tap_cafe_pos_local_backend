@@ -12,6 +12,10 @@ import {
   UpdateServiceChargeDto,
 } from './dto/service-charge.dto';
 import { SettingsService } from './settings.service';
+import {
+  CreateReceiptPrinterDto,
+  UpdateReceiptPrinterDto,
+} from './dto/receipt-printer.dto';
 import { PrinterTestDto } from '../kitchen/dto/printer-test.dto';
 
 @ApiTags('settings')
@@ -117,5 +121,48 @@ export class SettingsController {
   @ApiOperation({ summary: 'Drop a charge from the list' })
   removeServiceCharge(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.settingsService.removeServiceCharge(ctx, id);
+  }
+
+  @Get('receipt-printers')
+  @RequirePermission('orders.view')
+  @ApiOperation({ summary: "The branch's receipt printers — each till picks its own" })
+  listReceiptPrinters(@CurrentContext() ctx: RequestContext) {
+    return this.settingsService.listReceiptPrinters(ctx);
+  }
+
+  @Post('receipt-printers')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Add a receipt printer' })
+  createReceiptPrinter(@CurrentContext() ctx: RequestContext, @Body() dto: CreateReceiptPrinterDto) {
+    return this.settingsService.createReceiptPrinter(ctx, dto);
+  }
+
+  @Patch('receipt-printers/:id')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Change a receipt printer' })
+  updateReceiptPrinter(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UpdateReceiptPrinterDto,
+  ) {
+    return this.settingsService.updateReceiptPrinter(ctx, id, dto);
+  }
+
+  @Delete('receipt-printers/:id')
+  @RequirePermission('settings.manage')
+  @ApiOperation({ summary: 'Remove a receipt printer' })
+  removeReceiptPrinter(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.settingsService.removeReceiptPrinter(ctx, id);
+  }
+
+  @Post('receipt-printers/:id/test')
+  @RequirePermission('orders.view')
+  @ApiOperation({ summary: 'Ask one receipt printer how it is; with print, print a test page' })
+  testReceiptPrinterById(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: PrinterTestDto,
+  ) {
+    return this.settingsService.testReceiptPrinterById(ctx, id, dto?.print === true);
   }
 }

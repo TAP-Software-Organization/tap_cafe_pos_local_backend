@@ -37,6 +37,7 @@ import {
   sendTicket,
 } from './escpos-printer';
 import type { TicketOrderType } from './escpos-printer';
+import { courierTarget } from '../settings/receipt-printer-target';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1454,6 +1455,20 @@ export class KitchenService {
     const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
     for (const [id, at] of this.courierSlipAt) if (at < dayAgo) this.courierSlipAt.delete(id);
     if (this.courierSlipAt.has(orderId)) return;
+    // Claimed before anything is awaited: two passes over one order at once
+    // must not both print. Released on every way out that printed nothing.
+    this.courierSlipAt.set(orderId, Date.now());
+    try {
+      if (!(await this.printCourierSlipNow(orderId))) this.courierSlipAt.delete(orderId);
+    } catch (err) {
+      this.courierSlipAt.delete(orderId);
+      throw err;
+    }
+  }
+
+  /// True when the slip came out, or when there is nothing to print and
+  /// never will be (not a delivery). False to try again on the next pass.
+  private async printCourierSlipNow(orderId: string): Promise<boolean> {
 
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
@@ -1463,28 +1478,17 @@ export class KitchenService {
           include: { extras: true, comboSlots: { include: { options: true } } },
           orderBy: { createdAt: 'asc' },
         },
-        branch: {
-          select: {
-            receiptPrinterIp: true,
-            receiptPrinterPort: true,
-            receiptPrinterLanguage: true,
-            receiptPaperWidth: true,
-            receiptPrinterModel: true,
-          },
-        },
       },
     });
-    if (!order || order.orderType !== 'DELIVERY' || order.items.length === 0) return;
-    const printer = order.branch;
-    if (!printer.receiptPrinterIp) {
+    if (!order || order.orderType !== 'DELIVERY') return true;
+    if (order.items.length === 0) return false;
+    const printer = await courierTarget(this.prisma, order.branchId);
+    if (!printer) {
       this.logger.warn(`Courier slip for order #${order.orderNumber}: no receipt printer`);
-      return;
+      return false;
     }
-    // Claimed before the socket opens: two passes over one order at once
-    // must not both print.
-    this.courierSlipAt.set(order.id, Date.now());
 
-    const lang = this.langOf({ language: printer.receiptPrinterLanguage });
+    const lang = this.langOf({ language: printer.language });
     const slip = buildCourierTicket({
       orderNumber: order.orderNumber,
       lang,
@@ -1504,21 +1508,15 @@ export class KitchenService {
       currency: 'TMT',
       paid: order.paidAt != null,
       paymentMethod: order.paymentMethod,
-      paperWidth: printer.receiptPaperWidth,
+      paperWidth: printer.paperWidth,
     });
-    const result = await sendTicket(
-      printer.receiptPrinterIp,
-      printer.receiptPrinterPort,
-      slip,
-      undefined,
-      printer.receiptPrinterModel,
-    );
+    const result = await sendTicket(printer.ip, printer.port, slip, undefined, printer.model);
     if (result.success) {
       this.logger.log(`Courier slip for order #${order.orderNumber} printed`);
-    } else {
-      this.courierSlipAt.delete(order.id);
-      this.logger.warn(`Courier slip for order #${order.orderNumber} not printed: ${result.error}`);
+      return true;
     }
+    this.logger.warn(`Courier slip for order #${order.orderNumber} not printed: ${result.error}`);
+    return false;
   }
 
   async printTicketsFor(
