@@ -104,11 +104,13 @@ describe('printer status', () => {
         await new Promise((r) => setTimeout(r, 20));
       }
       const bytes = Buffer.concat(printer.received);
-      // ESC t 17 / 18 are Xprinter's pages; a Zywell only ever gets page 2.
+      // ESC t 17 / 18 are Xprinter's pages; a Zywell gets its own: 37 (PC866)
+      // after every reset, 2 for Turkmen.
       for (let i = 0; i < bytes.length - 2; i++) {
-        if (bytes[i] === 0x1b && bytes[i + 1] === 0x74) expect(bytes[i + 2]).toBe(2);
+        if (bytes[i] === 0x1b && bytes[i + 1] === 0x74) expect([2, 37]).toContain(bytes[i + 2]);
       }
       expect(bytes.includes(Buffer.from([0x1b, 0x74, 2]))).toBe(true);
+      expect(bytes.includes(Buffer.from([0x1b, 0x74, 37]))).toBe(true);
     });
 
     it('reports a printer that is ready to print', async () => {
