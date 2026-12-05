@@ -574,6 +574,14 @@ export const printerModelOf = (value?: string | null): PrinterModel =>
 /// the single box-drawing lines included.
 const ZYWELL_LATIN_PAGE = 2;
 
+/// Zywell's PC866, by its own number. The first Zywell we had (Lounge Bar's
+/// till, firmware 2022) is set to start on it, so nothing had to be said; the
+/// kitchen ones bought later (firmware 2025) start on Page0, PC437, and printed
+/// every Russian letter as a box-drawing glyph (5 Dec 2026: both self-tests,
+/// "Default code page: Page37" on the till, "Page0" in the kitchen). Chosen
+/// after every reset now, so a Zywell prints Russian whatever it starts on.
+const ZYWELL_CYRILLIC_PAGE = 37;
+
 /// The Turkmen letters with their marks taken off — what a Turkmen word
 /// becomes on a line that also has Russian in it, where the Zywell has to
 /// stay on its Cyrillic page.
@@ -680,7 +688,7 @@ function encodeForZywell(ticket: string): Buffer {
   };
 
   const backToCyrillic = () => {
-    bytes.push(0x1b, 0x40, 0x1c, 0x2e);
+    bytes.push(0x1b, 0x40, 0x1c, 0x2e, 0x1b, 0x74, ZYWELL_CYRILLIC_PAGE);
     if (align) bytes.push(0x1b, 0x61, align);
     if (bold) bytes.push(0x1b, 0x45, bold);
     if (size) bytes.push(0x1d, 0x21, size);
@@ -717,6 +725,8 @@ function encodeForZywell(ticket: string): Buffer {
         if (t.bytes[0] === 0x1b && t.bytes[1] === 0x74) continue;
         bytes.push(...t.bytes);
         track(t.bytes);
+        // A reset leaves the printer on whatever page it was set to start on.
+        if (t.bytes[0] === 0x1b && t.bytes[1] === 0x40) bytes.push(0x1b, 0x74, ZYWELL_CYRILLIC_PAGE);
         continue;
       }
       if (t.kind !== 'char') continue;

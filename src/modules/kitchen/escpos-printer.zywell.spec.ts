@@ -10,10 +10,12 @@ import {
   type TicketLang,
 } from './escpos-printer';
 
-/// Zywell, as measured on the one at Lounge Bar (27 Nov 2026): after ESC @
-/// it stands on PC866 (Russian + rules), ESC t 2 is a Latin page holding the
-/// PC852 Turkmen letters and the single rules, and no ESC t brings Cyrillic
-/// back — only ESC @, which also drops the line so far and the formatting.
+/// Zywell ZY908, as measured at Lounge Bar: ESC t 2 is a Latin page holding
+/// the PC852 Turkmen letters and the single rules, ESC t 37 is PC866 (Russian
+/// + rules), and ESC @ drops the line so far and the formatting and goes back
+/// to the page the printer is set to start on. That page differs per printer:
+/// PC866 on the till (firmware 2022), PC437 in the kitchen (firmware 2025,
+/// 5 Dec 2026) — so this one starts on PC437, the case that has to work.
 
 const CP866_UPPER = 'АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ';
 const CP866_LOWER_A = 'абвгдежзийклмноп';
@@ -49,7 +51,7 @@ interface PrintedLine {
 /// fails the test on anything the real one would get wrong.
 function zywell(bytes: Buffer): PrintedLine[] {
   const lines: PrintedLine[] = [];
-  let page: 'cyr' | 'latin' = 'cyr';
+  let page: 'cyr' | 'latin' | 'pc437' = 'pc437';
   let text = '';
   let state = { bold: 0, size: 0, align: 0 };
   let lineState = { ...state };
@@ -60,7 +62,7 @@ function zywell(bytes: Buffer): PrintedLine[] {
       const c = bytes[i + 1];
       if (c === 0x40) {
         if (text.length) throw new Error(`ESC @ in the middle of "${text}" would drop it`);
-        page = 'cyr';
+        page = 'pc437';
         state = { bold: 0, size: 0, align: 0 };
         lineState = { ...state };
         i += 2;
@@ -69,8 +71,9 @@ function zywell(bytes: Buffer): PrintedLine[] {
       if (c === 0x32 || c === 0x6d) { i += 2; continue; }
       const n = bytes[i + 2];
       if (c === 0x74) {
-        if (n !== 2) throw new Error(`ESC t ${n}: not a page this Zywell has for us`);
-        page = 'latin';
+        if (n === 2) page = 'latin';
+        else if (n === 37) page = 'cyr';
+        else throw new Error(`ESC t ${n}: not a page this Zywell has for us`);
       }
       if (c === 0x45) state.bold = n;
       if (c === 0x61) state.align = n;
@@ -100,7 +103,8 @@ function zywell(bytes: Buffer): PrintedLine[] {
     if (b < 0x80) {
       text += String.fromCharCode(b);
     } else {
-      const glyph = page === 'cyr' ? cyrillicOf(b) : (LATIN[b] ?? BOX[b]);
+      const glyph =
+        page === 'cyr' ? cyrillicOf(b) : page === 'latin' ? (LATIN[b] ?? BOX[b]) : undefined;
       text += glyph ?? '�';
     }
     i += 1;
@@ -178,7 +182,7 @@ describe('encoding for a Zywell', () => {
       for (const width of [80, 58]) {
         const bytes = encodeTicket(ticket(lang, width), 'zywell');
         for (let i = 0; i < bytes.length - 2; i++) {
-          if (bytes[i] === 0x1b && bytes[i + 1] === 0x74) expect(bytes[i + 2]).toBe(2);
+          if (bytes[i] === 0x1b && bytes[i + 1] === 0x74) expect([2, 37]).toContain(bytes[i + 2]);
         }
       }
     }
@@ -246,7 +250,9 @@ describe('encoding for a Zywell', () => {
     const bytes = encodeTicket(ticket('ru').replace('ýaňy bişen çörek', 'свежий хлеб'), 'zywell');
     const resets = bytes.filter((_b, i) => bytes[i] === 0x1b && bytes[i + 1] === 0x40).length;
     expect(resets).toBe(1);
-    expect(bytes.includes(Buffer.from([0x1b, 0x74]))).toBe(false);
+    // Only the Cyrillic page, once, right after the reset.
+    expect(bytes.includes(Buffer.from([0x1b, 0x74, 0x02]))).toBe(false);
+    expect(bytes.subarray(0, 5)).toEqual(Buffer.from([0x1b, 0x40, 0x1b, 0x74, 37]));
   });
 
   it('copies a QR command whole, length bytes and all', () => {
