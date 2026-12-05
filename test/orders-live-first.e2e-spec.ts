@@ -1,3 +1,6 @@
+import dayjs from 'dayjs';
+import timezonePlugin from 'dayjs/plugin/timezone';
+import utcPlugin from 'dayjs/plugin/utc';
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { TestWorld, buildWorld } from './seed-fixture';
@@ -8,6 +11,9 @@ import { TestWorld, buildWorld } from './seed-fixture';
 /// minute ago sat above one from an hour ago that is still open and still
 /// has people at the table. Live ones first now, then the finished ones,
 /// each newest first within its own half.
+dayjs.extend(utcPlugin);
+dayjs.extend(timezonePlugin);
+
 describe('the order list, live ones first', () => {
   const fixture = new AppFixture();
   let world: TestWorld;
@@ -117,10 +123,20 @@ describe('the order list, live ones first', () => {
   /// На столе 4 лежали октябрьские отменённые счета, под живым заказом и
   /// над ничем. За старым счётом ходят в «Все заказы»; на столе он мешает.
   describe('доделанные — только сегодняшние', () => {
-    /// Сколько минут назад была полночь: всё, что раньше, — вчера.
+    /// Сколько минут назад была полночь по часам филиала — так её находит
+    /// сервер. Не по часам машины, где идёт тест: CI живёт в UTC, и с 19:00
+    /// до 24:00 UTC в Ашхабаде уже завтра — тесты падали каждый вечер.
+    let tz = 'Asia/Ashgabat';
+    beforeEach(async () => {
+      const branch = await fixture.prisma.branch.findUnique({
+        where: { id: world.branchId },
+        select: { timezone: true },
+      });
+      tz = branch?.timezone || 'Asia/Ashgabat';
+    });
     const sinceMidnight = () => {
-      const now = new Date();
-      return now.getHours() * 60 + now.getMinutes() + 1;
+      const now = dayjs().tz(tz);
+      return now.diff(now.startOf('day'), 'minute') + 1;
     };
 
     it('вчерашний закрытый на экран не идёт, сегодняшний идёт', async () => {
