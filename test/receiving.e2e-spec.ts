@@ -71,6 +71,33 @@ describe('receiving goods', () => {
     expect(res.body.places[0].isDefault).toBe(true);
   });
 
+  it('says what is held and what the last priced delivery cost a gram', async () => {
+    const before = await as(request(server()).get('/stock/receiving-options')).expect(200);
+    const fresh = before.body.products.find((p: { id: string }) => p.id === riceId);
+    // Nothing came in yet: nothing held, and no price to remember.
+    expect(Number(fresh.onHand)).toBe(0);
+    expect(fresh.lastPrice).toBeNull();
+
+    // 2 sacks at 120, then one free sack — a gift is not a price.
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }] }),
+    ).expect(201);
+    await as(
+      request(server())
+        .post('/stock/receive')
+        .send({ lines: [{ productId: riceId, quantity: 1, unitId: caseId, unitPrice: 0 }] }),
+    ).expect(201);
+
+    const res = await as(request(server()).get('/stock/receiving-options')).expect(200);
+    const rice = res.body.products.find((p: { id: string }) => p.id === riceId);
+    expect(Number(rice.onHand)).toBe(75000);
+    // 120 a sack of 25 000 g is 0.0048 a gram; the till turns it back into 120 a sack.
+    expect(Number(rice.lastPrice.perBase)).toBeCloseTo(0.0048, 6);
+    expect(typeof rice.lastPrice.at).toBe('string');
+  });
+
   it('turns two sacks into grams on the shelf, and money on the row', async () => {
     await as(
       request(server())

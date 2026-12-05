@@ -91,7 +91,7 @@ export class StockService {
   async receivingOptions(ctx: RequestContext) {
     const branchId = ctx.branchId;
     const allowed = await this.access.placesFor(ctx.userId, branchId);
-    const [products, suppliers, places] = await Promise.all([
+    const [products, suppliers, places, sums, lastBuys] = await Promise.all([
       this.prisma.stockProduct.findMany({
         where: { branchId, isActive: true },
         orderBy: { nameEn: 'asc' },
@@ -119,8 +119,45 @@ export class StockService {
         orderBy: [{ isDefault: 'desc' }, { nameEn: 'asc' }],
         select: { id: true, nameEn: true, nameRu: true, nameTm: true, isDefault: true },
       }),
+      // What the cafe holds of each, every shelf together — the number the
+      // cashier checks a delivery against.
+      this.prisma.stockMovement.groupBy({
+        by: ['productId'],
+        where: { branchId },
+        _sum: { qtyDelta: true },
+      }),
+      // The last priced delivery of each, so the sheet can say «last time
+      // 30 m. / кг» beside the price box (Rasul, 5 Dec 2026). A free arrival
+      // is not a price and is skipped.
+      this.prisma.$queryRaw<{ productId: string; qty: Prisma.Decimal; value: Prisma.Decimal; at: Date }[]>`
+        SELECT DISTINCT ON (product_id)
+               product_id AS "productId", qty_delta AS qty, value_delta AS value, occurred_at AS at
+          FROM stock_movements
+         WHERE branch_id = ${branchId}::uuid
+           AND reason = 'PURCHASE' AND qty_delta > 0 AND value_delta > 0
+         ORDER BY product_id, occurred_at DESC, created_at DESC`,
     ]);
-    return { products, suppliers, places };
+    const onHand = new Map(sums.map((s) => [s.productId, s._sum.qtyDelta ?? new Prisma.Decimal(0)]));
+    const last = new Map(
+      (lastBuys ?? []).map((b) => [
+        b.productId,
+        {
+          // Money per one base unit: per gram, per ml, per piece.
+          perBase: new Prisma.Decimal(b.value).div(new Prisma.Decimal(b.qty)).toDecimalPlaces(6).toString(),
+          at: b.at instanceof Date ? b.at.toISOString() : String(b.at),
+        },
+      ]),
+    );
+    return {
+      // Both fields are new in 1.1.7; an older till ignores them.
+      products: products.map((p) => ({
+        ...p,
+        onHand: (onHand.get(p.id) ?? new Prisma.Decimal(0)).toString(),
+        lastPrice: last.get(p.id) ?? null,
+      })),
+      suppliers,
+      places,
+    };
   }
 
   /**
