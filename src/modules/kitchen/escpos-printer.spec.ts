@@ -323,8 +323,8 @@ describe('the kitchen ticket', () => {
     ],
   });
 
-  it('leads with the station and the order', () => {
-    expect(ticket).toContain('BAR');
+  it('leads with the order, not the station', () => {
+    expect(ticket).not.toContain('BAR');
     expect(ticket).toContain('Order #11');
     expect(ticket).toContain('Table 3');
   });
@@ -425,15 +425,26 @@ describe('the kitchen ticket', () => {
     expect(lines[at('Espresso') - 1]!.startsWith('├')).toBe(true);
   });
 
-  it('opens on the station name with no blank paper above it', () => {
-    expect(visibleLines(ticket)[0]).toBe('BAR');
+  it('prints the short public number once the running one passes 100', () => {
+    const late = buildTicket({
+      stationName: 'Bar',
+      orderNumber: 2318,
+      lang: 'en',
+      items: [{ name: 'Tea', quantity: 1, details: [], note: null }],
+    });
+    expect(visibleLines(late)[0]).toBe('Order #18');
+    expect(late).not.toContain('2318');
+  });
+
+  it('opens on the order line with no blank paper above it', () => {
+    expect(visibleLines(ticket)[0]).toBe('Order #11  Table 3');
   });
 
   it('cancels the printer\'s Chinese mode before any text', () => {
     // Left on, the printer reads two high bytes as one glyph and a Cyrillic
     // name prints as Chinese.
     expect(ticket.indexOf('\x1c.')).toBeGreaterThanOrEqual(0);
-    expect(ticket.indexOf('\x1c.')).toBeLessThan(ticket.indexOf('BAR'));
+    expect(ticket.indexOf('\x1c.')).toBeLessThan(ticket.indexOf('Order #11'));
   });
 });
 

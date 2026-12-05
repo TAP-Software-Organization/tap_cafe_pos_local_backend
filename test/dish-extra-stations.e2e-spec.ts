@@ -159,7 +159,8 @@ describe('a dish printed at more than one station', () => {
       expect(barPrinter.printedText).toContain('no onion');
       expect(grillPrinter.printedText).toContain('Latte');
       expect(grillPrinter.printedText).toContain('no onion');
-      expect(grillPrinter.printedText).toContain('GRILL');
+      // No station name on the ticket: the printer stands at its station.
+      expect(grillPrinter.printedText).not.toContain('GRILL');
 
       const order = await reload(id);
       expect(order.items[0].printedAt).not.toBeNull();

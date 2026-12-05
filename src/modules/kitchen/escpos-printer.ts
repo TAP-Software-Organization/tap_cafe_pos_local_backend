@@ -2,6 +2,7 @@ import { Socket } from 'net';
 import { Logger } from '@nestjs/common';
 import { discountLines } from '../orders/bill-discounts';
 import type { AppliedPromotion } from '../orders/bill-discounts';
+import { publicOrderNumber } from '../../common/utils/public-order-number';
 
 /// Columns on the roll at normal font. An 80mm printer gives 48, a 58mm one
 /// 32. Each printer says which paper it takes (`paperWidth`, in mm), and the
@@ -940,8 +941,11 @@ const orderTypeWord = (type: TicketOrderType, lang: TicketLang) =>
   word(type === 'DELIVERY' ? 'deliveryTo' : type === 'TAKEAWAY' ? 'takeaway' : 'dineIn', lang);
 
 /// `Order #12` and the table it belongs to, as one line the eye can scan.
+///
+/// The number is the public one (1…100, see `publicOrderNumber`): the full
+/// running number means nothing to a cook or a guest.
 const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =>
-  `${word('order', lang)} #${orderNumber}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
+  `${word('order', lang)} #${publicOrderNumber(orderNumber)}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
 
 /// Setup bytes belong on the same line as the text they style. Emitting them
 /// as their own entry costs a blank line of paper each — three of them stacked
@@ -1156,9 +1160,16 @@ export function buildTicket(params: {
   const KITCHEN_COLS = L.kitchenCols;
   // The kitchen's own ticket takes the header's shape but none of the
   // branch's bill styling — it is a work order, not a bill.
-  const sheet = new Sheet();
-  header(sheet, params.stationName, params.orderNumber, lang, params.tableLabel, undefined, [], L);
-  const lines = sheet.lines;
+  //
+  // No station name on top: the printer sits at its station, the cook knows
+  // where they are. The order and table are the headline instead.
+  const lines: string[] = [
+    START + ALIGN_CENTER + SIZE_TALL + BOLD_ON +
+      orderLine(params.orderNumber, lang, params.tableLabel) +
+      BOLD_OFF + SIZE_NORMAL,
+    stamp(),
+    ALIGN_LEFT + rule('=', L),
+  ];
 
   if (params.orderType) {
     lines.push(
@@ -1220,7 +1231,6 @@ export function buildCancelTicket(params: {
   const L = layoutFor(params.paperWidth);
   const lines = [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
     ALIGN_LEFT + rule('=', L),
@@ -1261,7 +1271,6 @@ export function buildOrderCancelTicket(params: {
   const lines = [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
     SIZE_TALL + BOLD_ON + word('orderCancelled', lang) + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang, params.tableLabel),
     ...(params.orderType ? [`** ${orderTypeWord(params.orderType, lang)} **`] : []),
     stamp(),
@@ -1307,7 +1316,6 @@ export function buildAmendTicket(params: {
   const L = layoutFor(params.paperWidth);
   const lines = [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang, params.tableLabel),
     stamp(),
     ALIGN_LEFT + rule('=', L),
@@ -1350,7 +1358,6 @@ export function buildMoveTicket(params: {
   const L = layoutFor(params.paperWidth);
   return [
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('moved', lang) + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + sanitize(params.stationName).toUpperCase() + SIZE_NORMAL,
     orderLine(params.orderNumber, lang),
     stamp(),
     ALIGN_LEFT + rule('=', L),

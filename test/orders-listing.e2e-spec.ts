@@ -114,6 +114,37 @@ describe('order listing', () => {
       );
     });
 
+    it('finds an order by the short number printed on its ticket', async () => {
+      // The shift has run past a hundred: the next order is #104 in the
+      // books and #4 on paper. A cashier types what the guest says.
+      await fixture.prisma.shift.update({
+        where: { id: world.shiftId },
+        data: { lastOrderNumber: 103 },
+      });
+      await createTakeaways(1);
+
+      const short = await list('?search=4').expect(200);
+      const numbers = short.body.items.map((o: { orderNumber: number }) => o.orderNumber);
+      expect(numbers).toContain(104);
+
+      const full = await list('?search=104').expect(200);
+      expect(full.body.total).toBe(1);
+      expect(full.body.items[0].orderNumber).toBe(104);
+    });
+
+    it('lists the newest of several orders sharing a short number first', async () => {
+      // #3 is taken by the seeded takeaway; push the shift on to make 103.
+      await fixture.prisma.shift.update({
+        where: { id: world.shiftId },
+        data: { lastOrderNumber: 102 },
+      });
+      await createTakeaways(1);
+
+      const res = await list('?search=3').expect(200);
+      const numbers = res.body.items.map((o: { orderNumber: number }) => o.orderNumber);
+      expect(numbers.slice(0, 2)).toEqual([103, 3]);
+    });
+
     it('finds an order by the customer', async () => {
       const res = await list('?search=Aygul').expect(200);
 

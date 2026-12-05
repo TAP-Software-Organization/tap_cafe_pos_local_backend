@@ -174,7 +174,7 @@ describe('printer status', () => {
       await autoPrint.flush(orderId);
 
       expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
-      expect(printer.printed).toContain('BAR');
+      expect(printer.printed).toContain('Latte');
     });
 
     it('holds the ticket back when the roll is empty, not the order', async () => {
@@ -203,7 +203,7 @@ describe('printer status', () => {
       await autoPrint.flush(orderId);
 
       expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
-      expect(printer.printed).toContain('BAR');
+      expect(printer.printed).toContain('Latte');
     });
 
     it('prints on a low roll rather than stopping service over it', async () => {
@@ -226,7 +226,7 @@ describe('printer status', () => {
       await autoPrint.flush(orderId);
 
       expect((await reload(orderId)).orderStatus).toBe('SENT_TO_KITCHEN');
-      expect(printer.printed).toContain('BAR');
+      expect(printer.printed).toContain('Latte');
     });
   });
 });

@@ -29,6 +29,7 @@ import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
 import { CourierDueSource, withCourierDue } from './courier-due';
+import { PUBLIC_ORDER_CYCLE } from '../../common/utils/public-order-number';
 import {
   buildReceipt,
   encodeTicket,
@@ -339,6 +340,12 @@ export class OrdersService {
     // it could equally be part of a table's name ("Table 12"), so both are
     // tried rather than guessing.
     const asNumber = search && /^\d+$/.test(search) ? Number(search) : null;
+    // A short number (1…100) is the public one printed on the ticket: it
+    // stands for every running number that shows as it — 7, 107, 207… — and
+    // the list puts the live and the newest first, which is the one the
+    // guest at the counter means. A longer number is the full running one.
+    const orderNumbers =
+      asNumber !== null ? await this.orderNumbersFor(ctx.branchId, asNumber) : [];
 
     const waiterScope = await this.waiterScope(ctx);
 
@@ -372,7 +379,7 @@ export class OrdersService {
             // AND-ed rather than sharing the waiter scope's OR — otherwise a
             // search would quietly widen a waiter's view to the whole branch.
             AND: [{ OR: [
-              ...(asNumber !== null ? [{ orderNumber: asNumber }] : []),
+              ...(orderNumbers.length > 0 ? [{ orderNumber: { in: orderNumbers } }] : []),
               { customerName: { contains: search, mode: 'insensitive' as const } },
               { customerPhone: { contains: search, mode: 'insensitive' as const } },
               { note: { contains: search, mode: 'insensitive' as const } },
@@ -3835,6 +3842,29 @@ export class OrdersService {
   /// row takes a row lock, so concurrent creates queue on it and each leaves
   /// with its own number. Must be called on the same `tx` that inserts the
   /// order, or the number can be burnt without an order to carry it.
+  /// Every running order number a typed number can mean.
+  ///
+  /// Above the public cycle it is the running number itself. Within it, the
+  /// public number stands for n, n+100, n+200… up to the highest number the
+  /// branch has used — bounded, so a branch that never closes a shift does
+  /// not grow the query without end.
+  private async orderNumbersFor(branchId: string, typed: number): Promise<number[]> {
+    if (!Number.isSafeInteger(typed) || typed < 1) return [];
+    if (typed > PUBLIC_ORDER_CYCLE) return [typed];
+    const top = await this.prisma.order.aggregate({
+      where: { branchId },
+      _max: { orderNumber: true },
+    });
+    const max = Math.max(typed, top._max.orderNumber ?? typed);
+    const numbers: number[] = [];
+    // Newest first, so the bound cuts the oldest, never the latest.
+    const highest = typed + Math.floor((max - typed) / PUBLIC_ORDER_CYCLE) * PUBLIC_ORDER_CYCLE;
+    for (let n = highest; n >= typed && numbers.length < 1000; n -= PUBLIC_ORDER_CYCLE) {
+      numbers.push(n);
+    }
+    return numbers;
+  }
+
   private async nextOrderNumber(
     tx: Prisma.TransactionClient,
     shiftId: string,
