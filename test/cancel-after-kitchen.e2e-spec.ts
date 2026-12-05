@@ -207,8 +207,8 @@ describe('cancelling an order the kitchen already has', () => {
       expect(paper).toContain('НЕ ГОТОВИТЬ');
       expect(paper).toContain('Гость ушёл');
       // Both lines, so the cook can match them against the order ticket.
-      expect(paper).toContain('2x');
-      expect(paper).toContain('1x');
+      expect(paper).toContain('2 Латте');
+      expect(paper).toContain('1 Эспрессо');
     });
 
     it('prints nothing for an order the kitchen never had', async () => {

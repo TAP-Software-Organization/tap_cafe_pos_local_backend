@@ -156,8 +156,8 @@ describe('the bill on 58 mm', () => {
 
   it('prints the unit price under a line of more than one, and only there', () => {
     const text = visible(58);
-    expect(text).toContain('2 x 86.00');
-    expect(text).not.toContain('1 x 24.00');
+    expect(text).toContain('2 * 86.00');
+    expect(text).not.toContain('1 * 24.00');
   });
 
   it('has three columns where 80 mm has four', () => {
@@ -278,6 +278,8 @@ describe('the courier slip', () => {
       orderNote: 'позвонить за 5 минут',
       items: [{ name: 'Плов', quantity: 2, details: ['+ салат'] }],
       total: '250.00',
+      deliveryFee: '20.00',
+      toRestaurant: paid ? null : '230.00',
       currency: 'TMT',
       paid,
       paymentMethod: 'CASH',
@@ -302,6 +304,19 @@ describe('the courier slip', () => {
     expect(text[0]).toBe('КУРЬЕР #18');
     expect(text).toContain('ВЗЯТЬ С КЛИЕНТА (наличными)');
     expect(text).toContain('250.00 TMT');
+  });
+
+  it('shows the delivery price, and what to give the restaurant under the sum, smaller', () => {
+    const raw = slip('ru').split('\n');
+    const text = raw.map(strip);
+    expect(text).toContain('Доставка: 20.00 TMT');
+    const sum = text.indexOf('250.00 TMT');
+    expect(text[sum + 1]).toBe('ДАТЬ РЕСТОРАНУ');
+    expect(text[sum + 2]).toBe('230.00 TMT');
+    // The guest's sum is double width; the restaurant's only double height.
+    expect(raw[sum]).toContain('\x1d!\x11');
+    expect(raw[sum + 2]).toContain('\x1d!\x01');
+    expect(text.join(' ')).not.toMatch(/\dx /);
   });
 
   it('says it is paid instead of asking for money', () => {

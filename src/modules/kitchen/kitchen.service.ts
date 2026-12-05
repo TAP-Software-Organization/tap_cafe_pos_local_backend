@@ -1,3 +1,4 @@
+import { courierDue } from '../orders/courier-due';
 import {
   BadRequestException,
   ConflictException,
@@ -1505,6 +1506,11 @@ export class KitchenService {
         ],
       })),
       total: order.total.toFixed(2),
+      deliveryFee: order.deliveryFee.toFixed(2),
+      toRestaurant: (() => {
+        const due = courierDue(order);
+        return due != null && due.gt(0) ? due.toFixed(2) : null;
+      })(),
       currency: 'TMT',
       paid: order.paidAt != null,
       paymentMethod: order.paymentMethod,

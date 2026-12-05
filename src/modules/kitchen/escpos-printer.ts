@@ -28,7 +28,7 @@ export const rollColumns = (paperWidth?: number | null): number =>
 /// always printed. 32 columns cannot hold four readable ones: with the
 /// frame's five verticals the name would get six characters. So the narrow
 /// bill drops the price column, and a line of more than one prints its unit
-/// price under the name (`3 x 24.00`) where a guest checking the sum finds it.
+/// price under the name (`3 * 24.00`) where a guest checking the sum finds it.
 interface Layout {
   width: number;
   /// Bill table columns, borders excluded.
@@ -172,6 +172,7 @@ const WORDS = {
   alreadyPaid: { en: 'PAID', ru: 'ОПЛАЧЕНО', tm: 'TÖLENDI' },
   byCash: { en: 'cash', ru: 'наличными', tm: 'nagt' },
   byCard: { en: 'card', ru: 'картой', tm: 'kart bilen' },
+  toRestaurant: { en: 'GIVE THE RESTAURANT', ru: 'ДАТЬ РЕСТОРАНУ', tm: 'RESTORANA BERMELI' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -811,7 +812,7 @@ function itemRows(
         cell(index === 0 ? total : '', COLS[2], 'right'),
       ]),
     );
-    if (qty !== '1') rows.push(...detailRows(L, `${qty} x ${price}`));
+    if (qty !== '1') rows.push(...detailRows(L, `${qty} * ${price}`));
     return rows;
   }
   return chunks.map((chunk, index) =>
@@ -1104,7 +1105,7 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
     const name = cell(chunk, KITCHEN_COLS[1], 'left');
     rows.push(
       framed([
-        cell(index === 0 ? `${item.quantity}x` : '', KITCHEN_COLS[0], 'right'),
+        cell(index === 0 ? `${item.quantity}` : '', KITCHEN_COLS[0], 'right'),
         index === 0 ? BOLD_ON + name + BOLD_OFF : name,
       ]),
     );
@@ -1135,7 +1136,7 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
 /// ticket gave up for the sake of fitting long names on one line.
 function calloutLines(L: Layout, item: KitchenLine): string[] {
   const lines: string[] = [];
-  for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
+  for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
     lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   for (const detail of item.details) {
@@ -1192,7 +1193,7 @@ export function buildTicket(params: {
   params.items.forEach((item) => {
     // Normal size, bold: double height pushed long names onto two lines and
     // doubled the paper; a name in one bold line reads faster.
-    for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
+    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
       lines.push(BOLD_ON + chunk + BOLD_OFF);
     }
     const under = (text: string, bold = false) => {
@@ -1233,6 +1234,11 @@ export function buildCourierTicket(params: {
   items: { name: string; quantity: number; details?: string[] }[];
   orderNote?: string | null;
   total: string;
+  /// The delivery price inside `total`; '0.00' or absent prints no line.
+  deliveryFee?: string | null;
+  /// What the courier hands the cafe at pickup (total less delivery);
+  /// absent or null when the courier owes the cafe nothing.
+  toRestaurant?: string | null;
   currency: string;
   /// Paid before it left (online, or settled at the till).
   paid: boolean;
@@ -1278,7 +1284,7 @@ export function buildCourierTicket(params: {
 
   lines.push(rule('=', L));
   for (const item of params.items) {
-    for (const chunk of wrap(`${item.quantity}x ${sanitize(item.name)}`, L.width)) {
+    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
       lines.push(chunk);
     }
     for (const detail of item.details ?? []) {
@@ -1286,6 +1292,12 @@ export function buildCourierTicket(params: {
     }
   }
   lines.push(rule('=', L));
+
+  const fee = params.deliveryFee?.trim();
+  if (fee && Number(fee) > 0) {
+    lines.push(BOLD_ON + `${word('delivery', lang)}: ${fee} ${params.currency}` + BOLD_OFF);
+    lines.push(rule('-', L));
+  }
 
   if (params.paid) {
     lines.push(ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('alreadyPaid', lang) + BOLD_OFF + SIZE_NORMAL);
@@ -1298,6 +1310,13 @@ export function buildCourierTicket(params: {
           : '';
     lines.push(ALIGN_CENTER + BOLD_ON + word('toCollect', lang) + how + BOLD_OFF);
     lines.push(SIZE_BIG + BOLD_ON + `${params.total} ${params.currency}` + BOLD_OFF + SIZE_NORMAL);
+    // Smaller, under the guest's sum: the part the courier leaves at the
+    // cafe — the order without the delivery, which the courier keeps.
+    const owed = params.toRestaurant?.trim();
+    if (owed) {
+      lines.push(BOLD_ON + word('toRestaurant', lang) + BOLD_OFF);
+      lines.push(SIZE_TALL + BOLD_ON + `${owed} ${params.currency}` + BOLD_OFF + SIZE_NORMAL);
+    }
   }
   lines.push(ALIGN_LEFT + FEED_AND_CUT);
   return lines.join('\n');
@@ -1420,7 +1439,7 @@ export function buildAmendTicket(params: {
     }),
   ];
   if (params.wasQuantity !== params.nowQuantity) {
-    lines.push(rule('-', L), `(${word('was', lang)} ${params.wasQuantity}x)`);
+    lines.push(rule('-', L), `(${word('was', lang)} ${params.wasQuantity})`);
   }
   lines.push(
     rule('=', L),

@@ -344,10 +344,10 @@ describe('the kitchen ticket', () => {
 
   it('lists each dish as one bold line, quantity first, with no table frame', () => {
     const lines = visibleLines(ticket);
-    expect(lines).toContain('2x Lemonade');
-    expect(lines).toContain('1x Espresso');
+    expect(lines).toContain('2 Lemonade');
+    expect(lines).toContain('1 Espresso');
     expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
-    expect(ticket).toContain('\x1bE12x Lemonade\x1bE0');
+    expect(ticket).toContain('\x1bE12 Lemonade\x1bE0');
   });
 
   it('keeps options and notes under their dish, indented', () => {
@@ -355,8 +355,8 @@ describe('the kitchen ticket', () => {
     const at = (text: string) => lines.findIndex((l) => l.includes(text));
     expect(lines[at('no ice')]).toBe('   no ice');
     expect(lines[at('! for the child')]).toBe('   ! for the child');
-    expect(at('no ice')).toBe(at('2x Lemonade') + 1);
-    expect(at('1x Espresso')).toBeGreaterThan(at('! for the child'));
+    expect(at('no ice')).toBe(at('2 Lemonade') + 1);
+    expect(at('1 Espresso')).toBeGreaterThan(at('! for the child'));
   });
 
   it('carries the order-wide note, which never used to reach the kitchen', () => {
@@ -370,7 +370,7 @@ describe('the kitchen ticket', () => {
     const lines = visibleLines(printed);
     expect(lines).toContain('! serve everything together');
     expect(lines.indexOf('! serve everything together')).toBeGreaterThan(
-      lines.indexOf('1x Lemonade'),
+      lines.indexOf('1 Lemonade'),
     );
   });
 
@@ -394,7 +394,7 @@ describe('the kitchen ticket', () => {
       ],
     });
     const lines = visibleLines(printed);
-    const row = lines.indexOf('1x Cheeseburger');
+    const row = lines.indexOf('1 Cheeseburger');
     expect(lines[row + 1]).toBe('   (Business Lunch - Main)');
   });
 
@@ -446,8 +446,8 @@ describe('the amend and cancel tickets', () => {
     });
 
     expect(printed).toContain('** CHANGED **');
-    expect(printed).toContain('3x Steak');
-    expect(printed).toContain('(was 1x)');
+    expect(printed).toContain('3 Steak');
+    expect(printed).toContain('(was 1)');
     expect(printed).toContain('REPLACES THE EARLIER TICKET');
   });
 });

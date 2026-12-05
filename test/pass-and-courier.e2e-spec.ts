@@ -82,8 +82,8 @@ describe('the pass, the courier slip and the bill QR', () => {
     it('gets every dish, as well as the station that cooks it', async () => {
       const id = await place({ orderType: 'DINE_IN', tableId: world.assignedTableId });
 
-      expect(barPrinter.printedText).toContain('2x Latte');
-      expect(passPrinter.printedText).toContain('2x Latte');
+      expect(barPrinter.printedText).toContain('2 Latte');
+      expect(passPrinter.printedText).toContain('2 Latte');
       const order = await fixture.prisma.order.findUniqueOrThrow({
         where: { id },
         include: { items: true },
@@ -106,7 +106,7 @@ describe('the pass, the courier slip and the bill QR', () => {
     it('a switched-off pass gets nothing', async () => {
       await fixture.prisma.kitchenStation.update({ where: { id: passId }, data: { isActive: false } });
       await place({ orderType: 'DINE_IN', tableId: world.assignedTableId });
-      expect(barPrinter.printedText).toContain('2x Latte');
+      expect(barPrinter.printedText).toContain('2 Latte');
       expect(passPrinter.printedText).toBe('');
     });
 
@@ -132,8 +132,9 @@ describe('the pass, the courier slip and the bill QR', () => {
       expect(slip).toContain('КУРЬЕР #');
       expect(slip).toContain('+99365111222');
       expect(slip).toContain('Oguzhan 12');
-      expect(slip).toContain('2x Латте');
+      expect(slip).toContain('2 Латте');
       expect(slip).toContain('ВЗЯТЬ С КЛИЕНТА');
+      expect(slip).toContain('ДАТЬ РЕСТОРАНУ');
       // Phone and address are double width and height.
       expect(tillPrinter.printed).toMatch(/\x1d!\x11\x1bE1\+99365111222/);
       expect(tillPrinter.printed).toMatch(/\x1d!\x11\x1bE1Oguzhan 12/);
