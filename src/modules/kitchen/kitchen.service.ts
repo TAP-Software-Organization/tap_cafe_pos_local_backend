@@ -242,6 +242,19 @@ export class KitchenService {
     private readonly events: OrderEventsService,
   ) {}
 
+  /// Which stations already have a line's ticket on paper, while the line as
+  /// a whole is not yet printed.
+  ///
+  /// A line counts as printed only once every one of its stations took it,
+  /// and the auto-print retries whatever is not printed. A dish on three
+  /// stations (card #176) with one printer down was sent again to all three
+  /// on every retry — Lounge Bar, 5 Dec: the same ticket three times on each
+  /// station. A retry now goes only to the stations still owed the paper.
+  ///
+  /// In memory on purpose: a box restart mid-retry costs at most one repeat,
+  /// and nothing outside this process needs to know.
+  private readonly ticketSentTo = new Map<string, { stations: Set<string>; at: number }>();
+
   // ---------------------------------------------------------------------
   // Stations
   // ---------------------------------------------------------------------
@@ -1428,12 +1441,27 @@ async printTicketsFor(
     // printed once all of its stations have had their sheet.
     const delivered = new Map<string, number>();
     const byStation = new Map<string, StationJob[]>();
-    for (const [, destinations] of jobs) {
+    this.forgetOldTicketSends();
+    for (const [itemId, destinations] of jobs) {
+      const sentTo = this.ticketSentTo.get(itemId)?.stations;
       for (const [stationId, job] of destinations) {
+        // Already on this station's paper from an earlier try: count it, do
+        // not print it again.
+        if (sentTo?.has(stationId)) {
+          delivered.set(itemId, (delivered.get(itemId) ?? 0) + 1);
+          continue;
+        }
         const list = byStation.get(stationId) ?? [];
         list.push(job);
         byStation.set(stationId, list);
       }
+    }
+    if (byStation.size === 0) {
+      const done = [...jobs.keys()].filter(
+        (id) => (delivered.get(id) ?? 0) === jobs.get(id)!.size,
+      );
+      for (const id of done) this.ticketSentTo.delete(id);
+      return [...printedIds, ...done];
     }
 
     const stations = await this.prisma.kitchenStation.findMany({
@@ -1458,6 +1486,9 @@ async printTicketsFor(
       const succeed = () => {
         for (const job of stationJobs) {
           delivered.set(job.item.id, (delivered.get(job.item.id) ?? 0) + 1);
+          const entry = this.ticketSentTo.get(job.item.id) ?? { stations: new Set<string>(), at: Date.now() };
+          entry.stations.add(station.id);
+          this.ticketSentTo.set(job.item.id, entry);
         }
       };
 
@@ -1527,9 +1558,21 @@ async printTicketsFor(
     }
 
     for (const [itemId, destinations] of jobs) {
-      if ((delivered.get(itemId) ?? 0) === destinations.size) printedIds.push(itemId);
+      if ((delivered.get(itemId) ?? 0) === destinations.size) {
+        printedIds.push(itemId);
+        this.ticketSentTo.delete(itemId);
+      }
     }
     return printedIds;
+  }
+
+  /// A line whose last station never came back (the printer stayed dead, the
+  /// order was cancelled) would otherwise stay in [ticketSentTo] for ever.
+  private forgetOldTicketSends(): void {
+    const cutoff = Date.now() - 12 * 60 * 60 * 1000;
+    for (const [itemId, entry] of this.ticketSentTo) {
+      if (entry.at < cutoff) this.ticketSentTo.delete(itemId);
+    }
   }
 
   /// What one station is told to make, as lines a cook reads.

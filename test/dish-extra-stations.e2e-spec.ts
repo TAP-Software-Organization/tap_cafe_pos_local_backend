@@ -1,7 +1,7 @@
 import request from 'supertest';
 import { AutoPrintService } from '../src/modules/kitchen/auto-print.service';
 import { AppFixture } from './app-fixture';
-import { FakePrinter } from './fake-printer';
+import { FakePrinter, PRINTER_STATUS } from './fake-printer';
 import { TestWorld, buildWorld } from './seed-fixture';
 
 /// Одно блюдо — на несколько станций (card #176).
@@ -165,6 +165,47 @@ describe('a dish printed at more than one station', () => {
       expect(order.items[0].printedAt).not.toBeNull();
       // The line stays the main station's.
       expect(order.items[0].kitchenStationId).toBe(barId);
+    });
+
+    // Lounge Bar, 5 Dec: one of a dish's stations was down, and every retry
+    // sent the ticket again to all of them — three copies on each printer.
+    it('a retry goes only to the station that has not printed yet', async () => {
+      await patchDish({ extraStationIds: [grillId] }).expect(200);
+      grillPrinter.status = PRINTER_STATUS.outOfPaper;
+      const { id } = await orderAndPrint();
+
+      expect(barPrinter.received).toHaveLength(1);
+      expect(grillPrinter.received).toHaveLength(0);
+      expect((await reload(id)).items[0].printedAt).toBeNull();
+
+      // The retries while the grill is still empty: the bar is not asked again.
+      await autoPrint.flush(id);
+      await autoPrint.flush(id);
+      expect(barPrinter.received).toHaveLength(1);
+      expect(grillPrinter.received).toHaveLength(0);
+
+      // Paper back in: the grill gets its one ticket and the line is printed.
+      grillPrinter.status = PRINTER_STATUS.ready;
+      await autoPrint.flush(id);
+      expect(barPrinter.received).toHaveLength(1);
+      expect(grillPrinter.printedText).toContain('Latte');
+      expect((await reload(id)).items[0].printedAt).not.toBeNull();
+    });
+
+    it('two passes over one order at once print it once', async () => {
+      await patchDish({ extraStationIds: [grillId] }).expect(200);
+      const res = await api()
+        .post('/orders')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          orderType: 'DINE_IN',
+          tableId: world.assignedTableId,
+          items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+        })
+        .expect(201);
+      await Promise.all([autoPrint.flush(res.body.id), autoPrint.flush(res.body.id)]);
+      expect(barPrinter.received).toHaveLength(1);
+      expect(grillPrinter.received).toHaveLength(1);
     });
 
     it('a dish with no extra stations prints only where it always did', async () => {

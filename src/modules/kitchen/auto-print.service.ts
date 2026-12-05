@@ -104,8 +104,29 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     this.pending.set(orderId, timer);
   }
 
+  /// Orders being printed right now, and whether another pass was asked for
+  /// meanwhile. Two passes over one order at once — a retry timer and a fresh
+  /// change landing together — both read the same unprinted lines and both
+  /// print them.
+  private readonly flushing = new Map<string, boolean>();
+
   /// Print everything on this order the kitchen has not seen yet.
   async flush(orderId: string): Promise<void> {
+    if (this.flushing.has(orderId)) {
+      this.flushing.set(orderId, true);
+      return;
+    }
+    this.flushing.set(orderId, false);
+    try {
+      await this.flushOnce(orderId);
+    } finally {
+      const again = this.flushing.get(orderId) === true;
+      this.flushing.delete(orderId);
+      if (again) await this.flush(orderId);
+    }
+  }
+
+  private async flushOnce(orderId: string): Promise<void> {
     const order = await this.prisma.order.findUnique({
       where: { id: orderId },
       include: {
