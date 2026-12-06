@@ -151,6 +151,8 @@ const WORDS = {
   deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
   dineIn: { en: 'DINE-IN', ru: 'В ЗАЛ', tm: 'ZALDA' },
   takeaway: { en: 'TAKEAWAY', ru: 'С СОБОЙ', tm: 'ÖZI BILEN' },
+  tableLabel: { en: 'Table', ru: 'Стол', tm: 'Stol' },
+  timeLabel: { en: 'Time', ru: 'Время', tm: 'Wagt' },
   phone: { en: 'Phone', ru: 'Телефон', tm: 'Telefon' },
   waiter: { en: 'Waiter', ru: 'Официант', tm: 'Ofisiant' },
   cashier: { en: 'Cashier', ru: 'Кассир', tm: 'Kassir' },
@@ -1183,21 +1185,26 @@ export function buildTicket(params: {
   // номер, куда (стол / с собой / доставка), когда, что и сколько, и
   // пожелания. Без названия станции (принтер и так стоит на ней), без даты
   // (тикет живёт полчаса), без рамки таблицы — она съедала ширину у названий.
+  // Шапка слева и крупно в обе стороны (Lounge Bar, 6 дек 2026): номер,
+  // затем стол с залом — или тип заказа, если стола нет, — затем время.
+  // Двойная ширина вдвое сокращает строку, поэтому перенос по L.width / 2.
+  const bigWidth = Math.floor(L.width / 2);
+  const big = (text: string) =>
+    wrap(text, bigWidth).map((chunk) => SIZE_BIG + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
   const lines: string[] = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON +
+    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON +
       `#${publicOrderNumber(params.orderNumber)}` +
       BOLD_OFF + SIZE_NORMAL,
   ];
-  const where = [
-    params.tableLabel ? sanitize(params.tableLabel) : null,
-    params.orderType ? orderTypeWord(params.orderType, lang) : null,
-  ].filter((part): part is string => part != null && part.length > 0);
-  if (where.length > 0) {
-    for (const chunk of wrap(where.join(' - '), L.width)) {
-      lines.push(SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
-    }
+  if (params.tableLabel) {
+    // The service passes "Hall / Table" when the branch has several halls.
+    const [first, second] = sanitize(params.tableLabel).split(' / ');
+    const place = second ? `${second}, ${first}` : first;
+    lines.push(...big(`${word('tableLabel', lang)}: ${place}`));
+  } else if (params.orderType) {
+    lines.push(...big(orderTypeWord(params.orderType, lang)));
   }
-  lines.push(clock(), ALIGN_LEFT + rule('=', L));
+  lines.push(...big(`${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
 
   params.items.forEach((item) => {
     // Double height, same width, not bold (Lounge Bar, 6 Dec 2026): bold on

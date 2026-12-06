@@ -327,12 +327,20 @@ describe('the kitchen ticket', () => {
     const lines = visibleLines(ticket);
     expect(ticket).not.toContain('BAR');
     expect(lines[0]).toBe('#11');
-    expect(lines[1]).toBe('Table 3');
+    expect(lines[1]).toBe('Table: Table 3');
+    // Left, and double in both directions (Lounge Bar, 6 Dec 2026).
+    expect(ticket).toContain('\x1ba0\x1d!\x11\x1bE1#11');
+    expect(ticket).toContain('\x1d!\x11\x1bE1Table: Table 3');
+  });
+
+  it('puts the hall after the table when the service names one', () => {
+    const lines = visibleLines(buildTicket({ stationName: 'Kitchen', orderNumber: 11, lang: 'ru', tableLabel: 'Зал 2 / Кабина 1', items: [] }));
+    expect(lines[1]).toBe('Стол: Кабина 1, Зал 2');
   });
 
   it('prints the time only, not the date', () => {
     const lines = visibleLines(ticket);
-    expect(lines[2]).toMatch(/^\d{2}:\d{2}$/);
+    expect(lines[2]).toMatch(/^Time: \d{2}:\d{2}$/);
   });
 
   it('carries no prices — a cook has no use for them', () => {
@@ -608,13 +616,14 @@ describe('where the order is going', () => {
     expect(kitchen({ orderType: 'DELIVERY' })).toContain('ДОСТАВКА');
   });
 
-  it('says the hall when the plate goes to a table', () => {
-    // An order with no table is not automatically a delivery, so the ticket
-    // says which it is rather than leaving the pass to infer it.
-    // Table and type share one line: the fewer lines, the faster the read.
+  it('names the table when the plate goes to one, and the type when it does not', () => {
+    // The table is the answer to "where": a cook who reads «Стол: 3» knows it
+    // is the hall (Lounge Bar, 6 Dec 2026). With no table the type says
+    // takeaway or delivery.
     expect(visibleLines(kitchen({ orderType: 'DINE_IN', tableLabel: 'Стол 3' }))[1]).toBe(
-      'Стол 3 - В ЗАЛ',
+      'Стол: Стол 3',
     );
+    expect(visibleLines(kitchen({ orderType: 'TAKEAWAY' }))[1]).toBe('С СОБОЙ');
   });
 
   it('tells takeaway apart from delivery', () => {
