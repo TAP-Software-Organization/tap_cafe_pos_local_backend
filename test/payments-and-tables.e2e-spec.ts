@@ -96,6 +96,68 @@ describe('payment closes the order and frees the table', () => {
     expect(await tableStatus()).toBe('OCCUPIED');
   });
 
+  /// Оплаченный заказ ушедших гостей, за стол сели новые. Отмена той оплаты
+  /// вернула бы старый заказ на занятый стол — бокс говорит об этом словами.
+  it('refuses to void when the table already has a new order', async () => {
+    const order = await openOrder();
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${order.id}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'CASH', amount: order.total })
+      .expect(201);
+    await openOrder();
+
+    const payment = await fixture.prisma.orderPayment.findFirstOrThrow({
+      where: { orderId: order.id, status: 'CAPTURED' },
+    });
+    const res = await request(fixture.app.getHttpServer())
+      .post(`/payments/${payment.id}/void`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(400);
+    expect(res.body.message).toContain('already has order');
+    const still = await fixture.prisma.orderPayment.findUniqueOrThrow({ where: { id: payment.id } });
+    expect(still.status).toBe('CAPTURED');
+  });
+
+  it('refuses to void a payment of a closed shift', async () => {
+    const order = await openOrder();
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${order.id}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'CASH', amount: order.total })
+      .expect(201);
+    const payment = await fixture.prisma.orderPayment.findFirstOrThrow({
+      where: { orderId: order.id, status: 'CAPTURED' },
+    });
+    await fixture.prisma.shift.update({
+      where: { id: payment.shiftId },
+      data: { status: 'CLOSED', closedAt: new Date() },
+    });
+
+    const res = await request(fixture.app.getHttpServer())
+      .post(`/payments/${payment.id}/void`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(400);
+    expect(res.body.message).toContain('shift');
+  });
+
+  it('says who took each payment', async () => {
+    const order = await openOrder();
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${order.id}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'CASH', amount: order.total / 2 })
+      .expect(201);
+
+    const res = await request(fixture.app.getHttpServer())
+      .get(`/orders/${order.id}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(res.body).toHaveLength(1);
+    expect(res.body[0]).toHaveProperty('createdByName');
+    expect(res.body[0]).not.toHaveProperty('createdByUser');
+  });
+
   it('refuses DIRTY, which is no longer a table status', async () => {
     await request(fixture.app.getHttpServer())
       .patch(`/tables/tables/${world.assignedTableId}/status`)
