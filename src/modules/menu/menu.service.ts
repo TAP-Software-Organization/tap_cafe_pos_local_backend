@@ -382,6 +382,9 @@ export class MenuService {
           })),
         });
       }
+      const nets = recipe?.length
+        ? await this.catalog.netsFor(tx, ctx.branchId, 'DISH', null, recipe)
+        : new Map();
       for (const line of recipe ?? []) {
         await tx.stockRecipeLine.create({
           data: {
@@ -390,6 +393,7 @@ export class MenuService {
             ownerId: created.id,
             productId: line.productId,
             grossQty: line.grossQty,
+            netQty: nets.get(line.productId) ?? null,
           },
         });
       }

@@ -9,6 +9,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
@@ -58,6 +59,16 @@ export class CreateProductDto {
   @IsNumber()
   @Min(0)
   plannedYield?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Typical waste in percent (peel, bones, frying). Fills the net of a new tech card line. Null: none. Left out: unchanged.',
+  })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(99.99)
+  wastePercent?: number | null;
 }
 
 export class UpdateProductDto extends CreateProductDto {
@@ -113,6 +124,15 @@ export class RecipeLineDto {
   @IsNumber()
   @Min(0)
   grossQty!: number;
+
+  @ApiPropertyOptional({
+    description:
+      'What is left after trimming and cooking — the yield. Not more than gross. Null: none. Left out: kept from the old line while the gross is the same, else the product’s typical waste.',
+  })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  netQty?: number | null;
 }
 
 /** A whole recipe, replacing whatever the owner had. */
