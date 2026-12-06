@@ -137,13 +137,14 @@ describe('the hall on a kitchen ticket', () => {
       return printer.printedText;
     };
 
-    it('names the room before the table once there are two', async () => {
+    // Lounge Bar, 6 Dec 2026: the kitchen wants the table only, never the room.
+    it('leaves the room off even once there are two', async () => {
       const terraceTable = await secondHall();
 
       const paper = await printFor(terraceTable);
 
-      // The middle dot is not in the printer's code page; it prints as "-".
-      expect(paper).toContain('Терраса / Table 1');
+      expect(paper).toContain('Table 1');
+      expect(paper).not.toContain('Терраса');
     });
 
     it('prints only the table while the cafe has one room', async () => {

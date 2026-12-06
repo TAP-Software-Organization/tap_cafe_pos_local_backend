@@ -101,7 +101,8 @@ describe('the language a printer prints in', () => {
 
       await autoPrint.flush(orderId);
 
-      expect(printer.printed).toContain('В ЗАЛ');
+      // A dine-in ticket names its table («Стол: …») in the station's language.
+      expect(printer.printed).toContain('Стол:');
     });
 
     it('prints the dish under the name it has in that language', async () => {
