@@ -61,10 +61,17 @@ export class PaymentsService {
 
   async listPayments(ctx: RequestContext, orderId: string) {
     await this.findOwnedOrder(orderId, ctx.branchId);
-    return this.prisma.orderPayment.findMany({
+    const rows = await this.prisma.orderPayment.findMany({
       where: { orderId },
       orderBy: { createdAt: 'asc' },
+      include: { createdByUser: { select: { username: true } } },
     });
+    // Кто принял деньги — словом, а не id: касса показывает это в списке
+    // оплат, когда оплату отменяют. Поле добавлено, остальное как было.
+    return rows.map(({ createdByUser, ...row }) => ({
+      ...row,
+      createdByName: createdByUser?.username ?? null,
+    }));
   }
 
   async capturePayment(ctx: RequestContext, orderId: string, dto: CapturePaymentDto) {
@@ -395,6 +402,39 @@ export class PaymentsService {
     // (paidAt never set) is genuinely done.
     if (order.orderStatus === 'CLOSED' && order.paidAt === null) {
       httpFail(400, 'Cannot void a payment on a closed order — issue a refund instead');
+    }
+    // Смена, в которую взяли деньги, уже закрыта и пересчитана: отмена задним
+    // числом разошлась бы с кассой, которую сдали. Там — возврат.
+    const shift = await this.prisma.shift.findUnique({
+      where: { id: payment.shiftId },
+      select: { status: true },
+    });
+    if (shift?.status === 'CLOSED') {
+      httpFail(400, 'The shift this payment was taken in is closed — issue a refund instead');
+    }
+    // Оплаченный заказ за столом вернётся в работу и снова займёт стол. Если
+    // за столом уже новый заказ, второй живой туда не встанет
+    // (orders_one_active_per_table) — говорим об этом до того, как что-то
+    // поменяли, а не падаем на середине.
+    if (
+      order.orderStatus === 'CLOSED' &&
+      order.tableId &&
+      money(order.amountPaid).sub(payment.amount).lt(order.total)
+    ) {
+      const other = await this.prisma.order.findFirst({
+        where: {
+          tableId: order.tableId,
+          id: { not: order.id },
+          orderStatus: { notIn: ['CLOSED', 'CANCELLED', 'PENDING'] },
+        },
+        select: { orderNumber: true },
+      });
+      if (other) {
+        httpFail(
+          400,
+          `The table already has order №${other.orderNumber} open — close or move it before voiding this payment`,
+        );
+      }
     }
 
     await this.prisma.$transaction(async (tx) => {
