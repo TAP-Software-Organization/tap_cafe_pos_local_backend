@@ -285,4 +285,147 @@ describe('the summary report', () => {
       .set('Authorization', `Bearer ${cookToken}`)
       .expect(403);
   });
+
+  describe('delivery and staff (as the cabinet counts them)', () => {
+    async function deliveryOrder(opts: {
+      fee: number;
+      status?: 'OPEN' | 'CLOSED' | 'CANCELLED';
+      total?: number;
+    }) {
+      const now = new Date();
+      return fixture.prisma.order.create({
+        data: {
+          tenantId: world.tenantId,
+          branchId: world.branchId,
+          shiftId: world.shiftId,
+          orderNumber: Math.floor(Math.random() * 100000),
+          orderType: 'DELIVERY',
+          orderStatus: opts.status ?? 'CLOSED',
+          deliveryAddress: 'Mir 3',
+          deliveryFee: opts.fee,
+          subtotal: opts.total ?? 100,
+          total: (opts.total ?? 100) + opts.fee,
+          taxTotal: 0,
+          closedAt: opts.status === 'CLOSED' || !opts.status ? now : null,
+          createdAt: now,
+          createdBy: world.cashierCtx.userId,
+          servedBy: world.waiterId,
+        },
+      });
+    }
+
+    async function courier(username: string, phone: string) {
+      const user = await fixture.prisma.user.create({
+        data: { tenantId: world.tenantId, phone, username },
+      });
+      return fixture.prisma.courier.create({
+        data: { userId: user.id, branchId: world.branchId, vehicleType: 'BIKE' },
+      });
+    }
+
+    it('adds up delivery fees, courier pay and the cash a courier still holds', async () => {
+      const merdan = await courier('Merdan', '+99365000101');
+      const a = await deliveryOrder({ fee: 20 });
+      const b = await deliveryOrder({ fee: 10, status: 'OPEN' });
+      await deliveryOrder({ fee: 0 });
+      await deliveryOrder({ fee: 15, status: 'CANCELLED' });
+      await fixture.prisma.delivery.create({
+        data: {
+          orderId: a.id,
+          courierId: merdan.id,
+          status: 'DELIVERED',
+          courierFee: 12,
+          cashCollected: 120,
+          cashHandedOverAt: new Date(),
+        },
+      });
+      await fixture.prisma.delivery.create({
+        data: {
+          orderId: b.id,
+          courierId: merdan.id,
+          status: 'PICKED_UP',
+          courierFee: 6,
+          cashCollected: 110,
+        },
+      });
+
+      const { delivery } = (await summary()) as unknown as {
+        delivery: Record<string, unknown> & {
+          byCourier: Record<string, unknown>[];
+        };
+      };
+
+      expect(delivery).toMatchObject({
+        orders: 3,
+        fees: '30.00',
+        avgFee: '10.00',
+        freeOrders: 1,
+        closedOrders: 2,
+        closedFees: '20.00',
+        openOrders: 1,
+        openFees: '10.00',
+        courierFees: '18.00',
+        cafeKeeps: '12.00',
+        cashCollected: '230.00',
+        cashHandedOver: '120.00',
+        cashOnHand: '110.00',
+        cancelledOrders: 1,
+        cancelledFees: '15.00',
+      });
+      const byName = Object.fromEntries(
+        delivery.byCourier.map((c) => [c.name ?? '—', c]),
+      );
+      expect(byName.Merdan).toMatchObject({
+        orders: 2,
+        delivered: 1,
+        fees: '30.00',
+        courierFees: '18.00',
+        cashOnHand: '110.00',
+      });
+      // The free order never went to a courier: it shows with no courier.
+      expect(byName['—']).toMatchObject({ courierId: null, orders: 1, fees: '0.00' });
+    });
+
+    it('credits an order to the waiter who served it, a payment to who rang it up', async () => {
+      const order = await deliveryOrder({ fee: 0, total: 80 });
+      await deliveryOrder({ fee: 0, total: 40 });
+      await deliveryOrder({ fee: 0, total: 999, status: 'CANCELLED' });
+      await fixture.prisma.orderPayment.create({
+        data: {
+          orderId: order.id,
+          branchId: world.branchId,
+          shiftId: world.shiftId,
+          type: 'CASH',
+          amount: 80,
+          createdBy: world.cashierCtx.userId,
+          capturedAt: new Date(),
+        },
+      });
+
+      const { staff } = (await summary()) as unknown as {
+        staff: {
+          waiters: Record<string, unknown>[];
+          cashiers: Record<string, unknown>[];
+        };
+      };
+
+      expect(staff.waiters).toHaveLength(1);
+      expect(staff.waiters[0]).toMatchObject({
+        userId: world.waiterId,
+        orders: 2,
+        revenue: '120.00',
+        cancelled: 1,
+        avgCheck: '60.00',
+      });
+      expect(staff.cashiers).toHaveLength(1);
+      expect(staff.cashiers[0]).toMatchObject({
+        userId: world.cashierCtx.userId,
+        payments: 1,
+        amount: '80.00',
+        cash: '80.00',
+        card: '0.00',
+      });
+    });
+  });
 });
+

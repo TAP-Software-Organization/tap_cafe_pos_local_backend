@@ -36,13 +36,15 @@ export class ReportsService {
       period === 'all'
         ? await this.allTime(ctx.branchId, timezone)
         : windowFor(period, timezone);
-    const [money, byHour, byWeekday, topDishes, kitchen, refusals] = await Promise.all([
+    const [money, byHour, byWeekday, topDishes, kitchen, refusals, delivery, staff] = await Promise.all([
       this.money(ctx.branchId, from, to),
       this.byHour(ctx.branchId, from, to, timezone),
       this.byWeekday(ctx.branchId, from, to, timezone),
       this.topDishes(ctx.branchId, from, to),
       this.kitchen(ctx.branchId, from, to),
       this.refusals(ctx.branchId, from, to),
+      this.delivery(ctx.branchId, from, to),
+      this.staff(ctx.branchId, from, to),
     ]);
 
     return {
@@ -54,6 +56,11 @@ export class ReportsService {
       byWeekday,
       topDishes,
       kitchen: { ...kitchen, refusalsByReason: refusals },
+      // Added in 1.1.8 (card «касса как кабинет»). Optional for the till: an
+      // older till ignores them, a newer till shows the blocks only when they
+      // came, so it still reads an older box.
+      delivery,
+      staff,
     };
   }
 
@@ -333,4 +340,213 @@ export class ReportsService {
       .map((r) => ({ reason: r.cancelReason ?? 'OTHER', count: r._count._all }))
       .sort((a, b) => b.count - a.count);
   }
+
+  /// What guests paid for delivery and what of it the couriers earned.
+  ///
+  /// Counted exactly as the cabinet's «Отчёты → Доставка» on the cloud
+  /// (gateway `delivery-reports.service.ts`), so the till and the cabinet
+  /// show the same figures for the same day: an order counts on the day it
+  /// was created, a cancelled one earns nothing, an open one counts too
+  /// (plenty of cafes never press «Доставлен»), and courier money comes
+  /// from `deliveries` — orders that never went to a courier show under no
+  /// courier at all.
+  private async delivery(branchId: string, from: Date, to: Date) {
+    const [totals, cancelled, byCourier] = await Promise.all([
+      this.prisma.$queryRaw<
+        {
+          orders: number;
+          fees: number;
+          free_orders: number;
+          closed_orders: number;
+          closed_fees: number;
+          courier_fees: number;
+          cash_collected: number;
+          cash_handed_over: number;
+        }[]
+      >`
+        SELECT COUNT(o.id)::int AS orders,
+               COALESCE(SUM(o.delivery_fee), 0)::float AS fees,
+               COUNT(*) FILTER (WHERE o.delivery_fee = 0)::int AS free_orders,
+               COUNT(*) FILTER (WHERE o.order_status = 'CLOSED')::int AS closed_orders,
+               COALESCE(SUM(o.delivery_fee) FILTER (WHERE o.order_status = 'CLOSED'), 0)::float AS closed_fees,
+               COALESCE(SUM(dl.courier_fee), 0)::float AS courier_fees,
+               COALESCE(SUM(dl.cash_collected), 0)::float AS cash_collected,
+               COALESCE(SUM(dl.cash_collected) FILTER (WHERE dl.cash_handed_over_at IS NOT NULL), 0)::float AS cash_handed_over
+        FROM orders o
+        LEFT JOIN deliveries dl ON dl.order_id = o.id
+        WHERE o.branch_id = ${branchId}::uuid AND o.order_type = 'DELIVERY'
+          AND o.order_status <> 'CANCELLED'
+          AND o.created_at BETWEEN ${from} AND ${to}
+      `,
+      this.prisma.$queryRaw<{ orders: number; fees: number }[]>`
+        SELECT COUNT(*)::int AS orders, COALESCE(SUM(delivery_fee), 0)::float AS fees
+        FROM orders
+        WHERE branch_id = ${branchId}::uuid AND order_type = 'DELIVERY'
+          AND order_status = 'CANCELLED'
+          AND created_at BETWEEN ${from} AND ${to}
+      `,
+      this.prisma.$queryRaw<
+        {
+          courier_id: string | null;
+          name: string | null;
+          phone: string | null;
+          orders: number;
+          delivered: number;
+          fees: number;
+          courier_fees: number;
+          cash_collected: number;
+          cash_handed_over: number;
+        }[]
+      >`
+        SELECT c.id::text AS courier_id, MAX(u.username) AS name, MAX(u.phone) AS phone,
+               COUNT(o.id)::int AS orders,
+               COUNT(*) FILTER (WHERE dl.status = 'DELIVERED')::int AS delivered,
+               COALESCE(SUM(o.delivery_fee), 0)::float AS fees,
+               COALESCE(SUM(dl.courier_fee), 0)::float AS courier_fees,
+               COALESCE(SUM(dl.cash_collected), 0)::float AS cash_collected,
+               COALESCE(SUM(dl.cash_collected) FILTER (WHERE dl.cash_handed_over_at IS NOT NULL), 0)::float AS cash_handed_over
+        FROM orders o
+        LEFT JOIN deliveries dl ON dl.order_id = o.id
+        LEFT JOIN couriers c ON c.id = dl.courier_id
+        LEFT JOIN users u ON u.id = c.user_id
+        WHERE o.branch_id = ${branchId}::uuid AND o.order_type = 'DELIVERY'
+          AND o.order_status <> 'CANCELLED'
+          AND o.created_at BETWEEN ${from} AND ${to}
+        GROUP BY c.id
+        ORDER BY fees DESC
+      `,
+    ]);
+
+    const t = totals[0];
+    const fees = num(t?.fees);
+    const orders = t?.orders ?? 0;
+    const courierFees = num(t?.courier_fees);
+    const cashCollected = num(t?.cash_collected);
+    const cashHandedOver = num(t?.cash_handed_over);
+    const closedFees = num(t?.closed_fees);
+    const closedOrders = t?.closed_orders ?? 0;
+    return {
+      orders,
+      fees: money2(fees),
+      avgFee: orders ? money2(fees / orders) : null,
+      freeOrders: t?.free_orders ?? 0,
+      closedOrders,
+      closedFees: money2(closedFees),
+      openOrders: orders - closedOrders,
+      openFees: money2(fees - closedFees),
+      courierFees: money2(courierFees),
+      cafeKeeps: money2(fees - courierFees),
+      cashCollected: money2(cashCollected),
+      cashHandedOver: money2(cashHandedOver),
+      cashOnHand: money2(cashCollected - cashHandedOver),
+      cancelledOrders: cancelled[0]?.orders ?? 0,
+      cancelledFees: money2(num(cancelled[0]?.fees)),
+      byCourier: byCourier.map((r) => ({
+        courierId: r.courier_id,
+        name: r.name,
+        phone: r.phone,
+        orders: r.orders,
+        delivered: r.delivered,
+        fees: money2(num(r.fees)),
+        courierFees: money2(num(r.courier_fees)),
+        cafeKeeps: money2(num(r.fees) - num(r.courier_fees)),
+        cashCollected: money2(num(r.cash_collected)),
+        cashHandedOver: money2(num(r.cash_handed_over)),
+        cashOnHand: money2(num(r.cash_collected) - num(r.cash_handed_over)),
+      })),
+    };
+  }
+
+  /// Who sold and who took the money — the cabinet's «Отчёты → Персонал»
+  /// (gateway `sales-reports.service.ts` → `staff`), counted the same way.
+  /// An order is the waiter's who served it, else whoever opened it, on the
+  /// day it was created; a payment is the cashier's who rang it up, on the
+  /// moment it was captured.
+  private async staff(branchId: string, from: Date, to: Date) {
+    const [waiters, cashiers] = await Promise.all([
+      this.prisma.$queryRaw<
+        {
+          user_id: string | null;
+          name: string | null;
+          phone: string | null;
+          orders: number;
+          revenue: number;
+          guests: number;
+          cancelled: number;
+          discounts: number;
+        }[]
+      >`
+        SELECT u.id::text AS user_id, MAX(u.username) AS name, MAX(u.phone) AS phone,
+               COUNT(*) FILTER (WHERE o.order_status <> 'CANCELLED')::int AS orders,
+               COALESCE(SUM(o.total) FILTER (WHERE o.order_status <> 'CANCELLED'), 0)::float AS revenue,
+               COALESCE(SUM(o.guests_count) FILTER (WHERE o.order_status <> 'CANCELLED'), 0)::int AS guests,
+               COUNT(*) FILTER (WHERE o.order_status = 'CANCELLED')::int AS cancelled,
+               COALESCE(SUM(o.discount_total) FILTER (WHERE o.order_status <> 'CANCELLED'), 0)::float AS discounts
+        FROM orders o
+        LEFT JOIN users u ON u.id = COALESCE(o.served_by, o.created_by)
+        WHERE o.branch_id = ${branchId}::uuid
+          AND o.created_at BETWEEN ${from} AND ${to}
+        GROUP BY u.id
+        ORDER BY revenue DESC
+      `,
+      this.prisma.$queryRaw<
+        {
+          user_id: string | null;
+          name: string | null;
+          phone: string | null;
+          payments: number;
+          amount: number;
+          cash: number;
+          card: number;
+          gift_card: number;
+          refunds: number;
+        }[]
+      >`
+        SELECT u.id::text AS user_id, MAX(u.username) AS name, MAX(u.phone) AS phone,
+               COUNT(*) FILTER (WHERE op.refund_of IS NULL)::int AS payments,
+               COALESCE(SUM(op.amount) FILTER (WHERE op.refund_of IS NULL), 0)::float AS amount,
+               COALESCE(SUM(op.amount) FILTER (WHERE op.refund_of IS NULL AND op.type = 'CASH'), 0)::float AS cash,
+               COALESCE(SUM(op.amount) FILTER (WHERE op.refund_of IS NULL AND op.type = 'CARD'), 0)::float AS card,
+               COALESCE(SUM(op.amount) FILTER (WHERE op.refund_of IS NULL AND op.type = 'GIFT_CARD'), 0)::float AS gift_card,
+               COALESCE(SUM(ABS(op.amount)) FILTER (WHERE op.refund_of IS NOT NULL), 0)::float AS refunds
+        FROM order_payments op
+        LEFT JOIN users u ON u.id = op.created_by
+        WHERE op.branch_id = ${branchId}::uuid
+          AND (op.status = 'CAPTURED' OR op.refund_of IS NOT NULL)
+          AND COALESCE(op.captured_at, op.created_at) BETWEEN ${from} AND ${to}
+        GROUP BY u.id
+        ORDER BY amount DESC
+      `,
+    ]);
+
+    return {
+      waiters: waiters.map((w) => ({
+        userId: w.user_id,
+        name: w.name,
+        phone: w.phone,
+        orders: w.orders,
+        revenue: money2(num(w.revenue)),
+        guests: w.guests,
+        cancelled: w.cancelled,
+        discounts: money2(num(w.discounts)),
+        avgCheck: w.orders ? money2(num(w.revenue) / w.orders) : null,
+      })),
+      cashiers: cashiers.map((c) => ({
+        userId: c.user_id,
+        name: c.name,
+        phone: c.phone,
+        payments: c.payments,
+        amount: money2(num(c.amount)),
+        cash: money2(num(c.cash)),
+        card: money2(num(c.card)),
+        giftCard: money2(num(c.gift_card)),
+        refunds: money2(num(c.refunds)),
+      })),
+    };
+  }
 }
+
+const num = (v: unknown) => Number(v ?? 0) || 0;
+
+/// Money the way the rest of this answer writes it: a string, two decimals.
+const money2 = (v: number) => (Math.round(v * 100) / 100).toFixed(2);
