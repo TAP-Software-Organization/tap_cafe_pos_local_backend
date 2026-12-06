@@ -119,7 +119,7 @@ export class PaymentsService {
             capturedAt: new Date(),
           },
         });
-        settled = await this.syncAmountPaid(orderId, tx);
+        settled = await this.syncAmountPaid(orderId, tx, ctx.userId);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
@@ -232,7 +232,7 @@ export class PaymentsService {
               },
             });
           }
-          await this.syncAmountPaid(orderId, tx);
+          await this.syncAmountPaid(orderId, tx, ctx.userId);
         }
 
         if (!cancel) return;
@@ -317,7 +317,7 @@ export class PaymentsService {
           where: { id: orderId, orderStatus: { notIn: [...TERMINAL_STATUSES, 'DELIVERED'] as any } },
           data: { orderStatus: 'DELIVERED' },
         });
-        settled = await this.syncAmountPaid(orderId, tx);
+        settled = await this.syncAmountPaid(orderId, tx, ctx.userId);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
@@ -373,6 +373,8 @@ export class PaymentsService {
         data: {
           orderStatus: delivered ? 'DELIVERED' : 'READY',
           paidAt: null,
+          // Не закрыт — значит, и закрывшего нет.
+          closedBy: null,
           ...(delivered ? {} : { closedAt: null }),
         },
       });
@@ -466,6 +468,7 @@ export class PaymentsService {
       data: {
         orderStatus: 'CLOSED',
         closedAt: new Date(),
+        closedBy: ctx.userId,
         ...(isShort
           ? {
               writeOffAmount: shortfall,
@@ -493,6 +496,8 @@ export class PaymentsService {
   private async syncAmountPaid(
     orderId: string,
     db: Prisma.TransactionClient = this.prisma,
+    /// Кто сейчас действует: если этим заказ закрывается, он и «закрыл».
+    actorId: string | null = null,
   ): Promise<{ amountPaid: Money; closedNow: boolean; tableId: string | null }> {
     const amountPaid = await paidFromPayments(db, orderId);
 
@@ -527,6 +532,7 @@ export class PaymentsService {
         // The server stamps closedAt when the courier delivers; that is the
         // moment the order was finished, so it is kept.
         data.closedAt = order.closedAt ?? new Date();
+        data.closedBy = actorId;
       }
       await db.order.update({ where: { id: orderId }, data });
       // A delivery is a sale like any other: closing it takes the food off
@@ -545,6 +551,7 @@ export class PaymentsService {
       data.orderStatus = 'CLOSED';
       data.paidAt = new Date();
       data.closedAt = new Date();
+      data.closedBy = actorId;
     }
     await db.order.update({ where: { id: orderId }, data });
     // Closing the bill is what takes the food off the shelves (card #112).

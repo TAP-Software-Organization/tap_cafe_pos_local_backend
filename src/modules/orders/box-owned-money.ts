@@ -45,7 +45,7 @@ export async function keepBoxMoney(
 
   const local = await tx.order.findUnique({
     where: { id },
-    select: { orderStatus: true, paidAt: true, closedAt: true },
+    select: { orderStatus: true, paidAt: true, closedAt: true, closedBy: true },
   });
   if (!local) return payload;
   const payments = await tx.orderPayment.count({ where: { orderId: id } });
@@ -67,6 +67,9 @@ export async function keepBoxMoney(
   ) {
     kept['order_status'] = 'CLOSED';
     kept['closed_at'] = local.closedAt ? local.closedAt.toISOString() : payload['closed_at'];
+    // Кто закрыл — часть того же закрытия: устаревшая копия с сервера его
+    // ещё не знает и затёрла бы имя в карточке заказа.
+    if (local.closedBy) kept['closed_by'] = local.closedBy;
   }
   return kept;
 }

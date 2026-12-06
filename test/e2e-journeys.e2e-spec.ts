@@ -137,8 +137,9 @@ describe('end to end', () => {
 
     const asked = await reload(order.id);
     expect(asked.items.find((i) => i.id === sentBack.id)!.cancelRequestedAt).not.toBeNull();
-    // Asking is not deciding: nothing comes off the bill until the cashier says so.
-    expect(Number(asked.total)).toBe(Number(withRounds.total));
+    // Убранное официантом блюдо уходит со счёта сразу (6 дек 2026);
+    // кассир лишь подтверждает «не брать с гостя».
+    expect(Number(asked.total)).toBeLessThan(Number(withRounds.total));
 
     await as(cashier)(request(server()).post(`/orders/${order.id}/items/${sentBack.id}/cancel`))
       .send({ chargeGuest: false })

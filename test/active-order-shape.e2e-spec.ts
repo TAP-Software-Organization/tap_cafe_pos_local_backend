@@ -83,7 +83,9 @@ describe('the active order a table hands back', () => {
       .expect(201);
 
     const res = await active().expect(200);
-    expect(res.body.order.items[0].status).toBe('CANCEL_REQUESTED');
+    // Убранное официантом блюдо снято сразу (6 дек 2026).
+    expect(res.body.order.items[0].status).toBe('CANCELLED');
+    expect(res.body.order.items[0].billed).toBe(false);
   });
 
   it('matches the shape the same order has when fetched by id', async () => {

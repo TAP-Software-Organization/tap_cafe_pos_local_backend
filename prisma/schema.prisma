@@ -1018,6 +1018,7 @@ model Order {
   createdBy       String?   @map("created_by") @db.Uuid
   servedBy        String?   @map("served_by") @db.Uuid
   cancelledBy     String?   @map("cancelled_by") @db.Uuid
+  closedBy        String?   @map("closed_by") @db.Uuid
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   sentAt          DateTime? @map("sent_at") @db.Timestamptz(6)
   readyAt         DateTime? @map("ready_at") @db.Timestamptz(6)
@@ -1141,6 +1142,7 @@ model OrderItem {
   /// live and still billed.
   cancelledAt       DateTime?              @map("cancelled_at") @db.Timestamptz(6)
   cancelledBy       String?                @map("cancelled_by") @db.Uuid
+  addedBy           String?                @map("added_by") @db.Uuid
   cancelReason      OrderItemCancelReason? @map("cancel_reason")
   cancelNote        String?                @map("cancel_note") @db.VarChar(250)
   /// The cashier's call: does the guest still pay for a dish that was made
