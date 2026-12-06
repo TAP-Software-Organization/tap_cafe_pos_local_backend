@@ -904,6 +904,9 @@ model KitchenStation {
   /// там заказ собирают целиком. Для повара на раздаче строки только для
   /// просмотра: готовность отмечает станция, которая готовит.
   printsAll    Boolean          @default(false) @map("prints_all")
+  /// Бар: напитки отдаёт сам, поэтому строки, которые готовит только он, не
+  /// печатаются на столе раздачи.
+  isBar        Boolean          @default(false) @map("is_bar")
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]

@@ -21,7 +21,7 @@ import {
 /// is the ink on the paper, which is what these assertions are about.
 function visibleLines(ticket: string): string[] {
   return ticket
-    .replace(/\x1b@|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g, '')
+    .replace(/\x1b@|\x1bB..|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g, '')
     .split('\n');
 }
 
@@ -342,12 +342,26 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('lists each dish as one bold line, quantity first, with no table frame', () => {
+  it('lists each dish as one tall, thin line, quantity first, with no table frame', () => {
     const lines = visibleLines(ticket);
     expect(lines).toContain('2 Lemonade');
     expect(lines).toContain('1 Espresso');
     expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
-    expect(ticket).toContain('\x1bE12 Lemonade\x1bE0');
+    // Double height on the same columns, and not bold (Lounge Bar, 6 Dec 2026).
+    expect(ticket).toContain('\x1d!\x012 Lemonade\x1d!\x00');
+    expect(ticket).not.toContain('\x1bE12 Lemonade');
+  });
+
+  it('beeps the kitchen printer once the ticket is out (Lounge Bar, 6 Dec 2026)', () => {
+    expect(ticket).toContain('\x1bB\x03\x02\x1bd');
+  });
+
+  it('leaves an empty line under every dish', () => {
+    const raw = ticket.split('\n');
+    const espresso = raw.findIndex((l) => l.includes('1 Espresso'));
+    expect(raw[espresso + 1]).toBe('');
+    const lemonadeNote = raw.findIndex((l) => l.includes('for the child'));
+    expect(raw[lemonadeNote + 1]).toBe('');
   });
 
   it('keeps options and notes under their dish, indented', () => {

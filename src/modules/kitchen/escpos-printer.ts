@@ -110,6 +110,14 @@ const LINE_SPACING_DEFAULT = `${ESC}2`;
 /// to match the top one.
 const FEED_AND_CUT = `${ESC}d\x08${ESC}m`;
 
+/// `ESC B n t` — the printer's buzzer, n times for t × 50 ms. Every paper a
+/// kitchen station gets beeps (Lounge Bar, 6 Dec 2026: their old system did,
+/// and a ticket that comes out in silence waits on the rail). XPrinter and
+/// Zywell both take it; a printer without a buzzer ignores it. The buzzer
+/// may need switching on in the printer's own settings.
+const BEEP = `${ESC}B\x03\x02`;
+const KITCHEN_END = BEEP + FEED_AND_CUT;
+
 const logger = new Logger('EscPosPrinter');
 
 // ---------------------------------------------------------------------------
@@ -620,8 +628,9 @@ function zyTokens(ticket: string): ZyToken[] {
     const c = chars[i];
     const next = chars[i + 1];
     if (c === ESC && next !== undefined) {
-      // ESC @ / ESC 2 / ESC m take nothing; the rest the builder sends take one byte.
-      const n = next === '@' || next === '2' || next === 'm' ? 2 : 3;
+      // ESC @ / ESC 2 / ESC m take nothing, ESC B (the buzzer) two; the rest
+      // the builder sends take one byte.
+      const n = next === '@' || next === '2' || next === 'm' ? 2 : next === 'B' ? 4 : 3;
       out.push({ kind: 'cmd', bytes: raw(i, n) });
       i += n;
       continue;
@@ -1191,19 +1200,23 @@ export function buildTicket(params: {
   lines.push(clock(), ALIGN_LEFT + rule('=', L));
 
   params.items.forEach((item) => {
-    // Normal size, bold: double height pushed long names onto two lines and
-    // doubled the paper; a name in one bold line reads faster.
+    // Double height, same width, not bold (Lounge Bar, 6 Dec 2026): bold on
+    // the kitchen printers smudged into one black bar, and the cooks asked
+    // for letters taller and thinner. Same columns, so a name wraps as before.
     for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
-      lines.push(BOLD_ON + chunk + BOLD_OFF);
+      lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
     }
     const under = (text: string, bold = false) => {
       for (const chunk of wrap(sanitize(text), L.width - 3)) {
-        lines.push(bold ? BOLD_ON + '   ' + chunk + BOLD_OFF : '   ' + chunk);
+        lines.push(SIZE_TALL + (bold ? BOLD_ON + '   ' + chunk + BOLD_OFF : '   ' + chunk) + SIZE_NORMAL);
       }
     };
     if (item.context != null) under(`(${item.context})`);
     for (const detail of item.details) under(detail);
+    // A guest's wish stays bold: it is the one thing a cook must not miss.
     if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`, true);
+    // An empty line under every dish, so the eye finds where the next begins.
+    lines.push('');
   });
 
   const note = params.orderNote?.trim();
@@ -1214,7 +1227,7 @@ export function buildTicket(params: {
     }
   }
 
-  lines.push(FEED_AND_CUT);
+  lines.push(KITCHEN_END);
   return lines.join('\n');
 }
 
@@ -1355,7 +1368,7 @@ export function buildCancelTicket(params: {
     ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
     rule('=', L),
     ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
-    FEED_AND_CUT,
+    KITCHEN_END,
   ];
   return lines.join('\n');
 }
@@ -1401,7 +1414,7 @@ export function buildOrderCancelTicket(params: {
     ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
     rule('=', L),
     ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
-    FEED_AND_CUT,
+    KITCHEN_END,
   );
   return lines.join('\n');
 }
@@ -1444,7 +1457,7 @@ export function buildAmendTicket(params: {
   lines.push(
     rule('=', L),
     ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT,
-    FEED_AND_CUT,
+    KITCHEN_END,
   );
   return lines.join('\n');
 }
@@ -1477,7 +1490,7 @@ export function buildMoveTicket(params: {
     rule('-', L),
     `(${word('from', lang)} ${sanitize(params.fromLabel)})`,
     rule('=', L),
-    FEED_AND_CUT,
+    KITCHEN_END,
   ].join('\n');
 }
 
@@ -1519,7 +1532,7 @@ export function buildTestPage(params: {
     ...wrap('äňöşüýžç ÄŇÖŞÜÝŽÇ', L.width),
     rule('=', L),
     ...wrap(word('testFits', lang), L.width),
-    FEED_AND_CUT,
+    KITCHEN_END,
   ];
   return lines.join('\n');
 }

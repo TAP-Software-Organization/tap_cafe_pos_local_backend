@@ -58,7 +58,7 @@ export class FakePrinter {
   /// the roll but breaks a match on the raw string.
   get printedText(): string {
     return this.printed.replace(
-      /\x1b@|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g,
+      /\x1b@|\x1bB..|\x1bt.|\x1bE.|\x1ba.|\x1bd.|\x1bm|\x1d!.|\x1c\.|\x1b3.|\x1b2/g,
       '',
     );
   }

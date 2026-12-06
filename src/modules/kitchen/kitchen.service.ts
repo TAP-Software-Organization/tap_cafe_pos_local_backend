@@ -403,7 +403,8 @@ export class KitchenService {
       where: { id: { in: [...new Set(stationIds)] } },
     });
     // The pass carries the plates to the table — it needs the new one most.
-    const pass = cooking.length
+    // A table move that touches only the bar's drinks is the bar's news alone.
+    const pass = cooking.some((c) => !c.isBar)
       ? await this.prisma.kitchenStation.findMany({
           where: {
             branchId: cooking[0].branchId,
@@ -1380,7 +1381,8 @@ export class KitchenService {
     const extras = dishId
       ? ((await this.extraStationsOf(primary.branchId, [dishId])).get(dishId) ?? [])
       : [];
-    const pass = await this.passStationIds(primary.branchId);
+    const bars = await this.barStationIds(primary.branchId);
+    const pass = bars.has(primaryId) ? [] : await this.passStationIds(primary.branchId);
     return [...new Set([primaryId, ...extras, ...pass])];
   }
 
@@ -1396,6 +1398,17 @@ export class KitchenService {
       orderBy: { name: 'asc' },
     });
     return rows.map((r) => r.id);
+  }
+
+  /// Бары филиала. Бар отдаёт напитки сам — официант забирает их у стойки, —
+  /// поэтому строка, которую готовит только бар, на раздачу не печатается.
+  /// (Lounge Bar, 6 дек 2026.)
+  private async barStationIds(branchId: string): Promise<Set<string>> {
+    const rows = await this.prisma.kitchenStation.findMany({
+      where: { branchId, isBar: true },
+      select: { id: true },
+    });
+    return new Set(rows.map((r) => r.id));
   }
 
   /// The extra stations of these dishes (card #176), by dish.
@@ -1784,6 +1797,7 @@ export class KitchenService {
     // and is sent whole to each of these as well.
     const extrasOf = await this.extraStationsOf(branchId, dishIds);
     const passIds = await this.passStationIds(branchId);
+    const barIds = await this.barStationIds(branchId);
 
     // Anything still without a home falls back to the sole active station.
     // Computed, not written back — the fallback is a routing decision for this
@@ -1872,8 +1886,11 @@ export class KitchenService {
 
       // The pass takes every line that goes to the kitchen at all — a bottle
       // of water routed nowhere stays off it too, as it is off every sheet.
+      // Except a line only the bar makes: the bar hands drinks over itself.
+      const cooks = [...destinations].filter(([, job]) => !job.shared).map(([id]) => id);
+      const barOnly = cooks.length > 0 && cooks.every((id) => barIds.has(id));
       if (destinations.size > 0) {
-        for (const pass of passIds) {
+        for (const pass of barOnly ? [] : passIds) {
           if (!destinations.has(pass)) {
             destinations.set(pass, { item, slots: [...item.comboSlots], shared: true });
           }
@@ -1899,10 +1916,12 @@ export class KitchenService {
       order.items.map((i) => i.dishId ?? '').filter(Boolean),
     );
     const passIds = await this.passStationIds(order.branchId);
+    const barIds = await this.barStationIds(order.branchId);
     const stationsOf = (i: { kitchenStationId: string | null; dishId?: string | null }) => {
       const own = stationOf(i);
       if (!own) return [];
-      return [...new Set([own, ...(i.dishId ? (extrasOf.get(i.dishId) ?? []) : []), ...passIds])];
+      const pass = barIds.has(own) ? [] : passIds;
+      return [...new Set([own, ...(i.dishId ? (extrasOf.get(i.dishId) ?? []) : []), ...pass])];
     };
 
     const stationIds = [...new Set(order.items.flatMap(stationsOf))];

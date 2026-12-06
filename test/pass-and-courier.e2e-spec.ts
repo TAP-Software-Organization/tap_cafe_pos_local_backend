@@ -110,6 +110,20 @@ describe('the pass, the courier slip and the bill QR', () => {
       expect(passPrinter.printedText).toBe('');
     });
 
+    it('does not get what only the bar makes (Lounge Bar, 6 Dec 2026)', async () => {
+      await fixture.prisma.kitchenStation.update({ where: { id: world.stationId }, data: { isBar: true } });
+      await place({ orderType: 'DINE_IN', tableId: world.assignedTableId });
+      expect(barPrinter.printedText).toContain('2 Latte');
+      expect(passPrinter.printedText).toBe('');
+    });
+
+    it('takes the bar flag from the station editor', async () => {
+      const res = await auth(api().patch(`/kitchen/stations/${world.stationId}`))
+        .send({ isBar: true })
+        .expect(200);
+      expect(res.body.isBar).toBe(true);
+    });
+
     it('takes the flag from the station editor', async () => {
       const res = await auth(api().patch(`/kitchen/stations/${world.stationId}`))
         .send({ printsAll: true })

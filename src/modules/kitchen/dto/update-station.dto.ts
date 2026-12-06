@@ -76,4 +76,12 @@ export class UpdateStationDto {
   @IsOptional()
   @IsBoolean()
   printsAll?: boolean;
+
+  @ApiPropertyOptional({
+    default: false,
+    description: 'Bar: lines only this kind of station makes do not print on the pass',
+  })
+  @IsOptional()
+  @IsBoolean()
+  isBar?: boolean;
 }
