@@ -99,6 +99,18 @@ export interface TicketComboSlot extends TicketName {
   options: (TicketName & { dishId?: string | null; extras?: TicketName[] })[];
 }
 
+/// A line whose names [KitchenService.fillMissingNames] may complete.
+type NameSlot = { nameSnapshot: string; nameRuSnapshot?: string | null; nameTmSnapshot?: string | null };
+export type NamedLine = NameSlot & {
+  dishId?: string | null;
+  comboId?: string | null;
+  extras?: (NameSlot & { extraId?: string | null })[];
+  comboSlots?: (NameSlot & {
+    comboSlotId?: string | null;
+    options?: (NameSlot & { dishId?: string | null; extras?: (NameSlot & { extraId?: string | null })[] })[];
+  })[];
+};
+
 /// A dish's name with the portion it was sold in, both in the printer's own
 /// language. Parentheses rather than a dash or a dot: a thermal printer's
 /// code page is not guaranteed to carry anything prettier, and an
@@ -1899,6 +1911,68 @@ export class KitchenService {
       }
     }
     return routed;
+  }
+
+  /// Fills in the Russian and Turkmen names a line arrived without, from the
+  /// menu as it is now. Only in memory, only for the paper.
+  ///
+  /// The remote server wrote just the English name on website and booking
+  /// orders until 6 Dec 2026, and a ticket falls back to that name when the
+  /// printer's language has none — a Lounge Bar preorder came out in English.
+  /// Orders already on their way, and any remote not yet updated, still
+  /// carry no translation; the dish they point at does.
+  async fillMissingNames(items: NamedLine[]): Promise<void> {
+    type Named = { nameSnapshot: string; nameRuSnapshot?: string | null; nameTmSnapshot?: string | null };
+    const missing = (n: Named) => !n.nameRuSnapshot?.trim() || !n.nameTmSnapshot?.trim();
+    const fill = (n: Named, src?: { nameRu: string | null; nameTm: string | null }) => {
+      if (!src) return;
+      if (!n.nameRuSnapshot?.trim() && src.nameRu?.trim()) n.nameRuSnapshot = src.nameRu;
+      if (!n.nameTmSnapshot?.trim() && src.nameTm?.trim()) n.nameTmSnapshot = src.nameTm;
+    };
+
+    const dishIds = new Set<string>();
+    const comboIds = new Set<string>();
+    const extraIds = new Set<string>();
+    const slotIds = new Set<string>();
+    for (const i of items) {
+      if (missing(i) && i.dishId) dishIds.add(i.dishId);
+      if (missing(i) && i.comboId) comboIds.add(i.comboId);
+      for (const e of i.extras ?? []) if (missing(e) && e.extraId) extraIds.add(e.extraId);
+      for (const sl of i.comboSlots ?? []) {
+        if (missing(sl) && sl.comboSlotId) slotIds.add(sl.comboSlotId);
+        for (const o of sl.options ?? []) {
+          if (missing(o) && o.dishId) dishIds.add(o.dishId);
+          for (const e of o.extras ?? []) if (missing(e) && e.extraId) extraIds.add(e.extraId);
+        }
+      }
+    }
+    if (!dishIds.size && !comboIds.size && !extraIds.size && !slotIds.size) return;
+
+    const pick = { id: true, nameRu: true, nameTm: true } as const;
+    const [dishes, combos, extras, slots] = await Promise.all([
+      dishIds.size ? this.prisma.dish.findMany({ where: { id: { in: [...dishIds] } }, select: pick }) : [],
+      comboIds.size ? this.prisma.combo.findMany({ where: { id: { in: [...comboIds] } }, select: pick }) : [],
+      extraIds.size ? this.prisma.extra.findMany({ where: { id: { in: [...extraIds] } }, select: pick }) : [],
+      slotIds.size ? this.prisma.comboSlot.findMany({ where: { id: { in: [...slotIds] } }, select: pick }) : [],
+    ]);
+    const byId = <T extends { id: string }>(rows: T[]) => new Map(rows.map((r) => [r.id, r]));
+    const dish = byId(dishes);
+    const combo = byId(combos);
+    const extra = byId(extras);
+    const slot = byId(slots);
+
+    for (const i of items) {
+      if (i.dishId) fill(i, dish.get(i.dishId));
+      if (i.comboId) fill(i, combo.get(i.comboId));
+      for (const e of i.extras ?? []) if (e.extraId) fill(e, extra.get(e.extraId));
+      for (const sl of i.comboSlots ?? []) {
+        if (sl.comboSlotId) fill(sl, slot.get(sl.comboSlotId));
+        for (const o of sl.options ?? []) {
+          if (o.dishId) fill(o, dish.get(o.dishId));
+          for (const e of o.extras ?? []) if (e.extraId) fill(e, extra.get(e.extraId));
+        }
+      }
+    }
   }
 
   async printOrderTickets(order: OrderWithItems): Promise<void> {

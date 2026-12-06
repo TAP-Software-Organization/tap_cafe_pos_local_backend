@@ -988,6 +988,10 @@ model Order {
   publicNumber     Int?          @map("public_number")
   /// When the cafe expects the order to be ready or delivered.
   estimatedAt      DateTime?     @map("estimated_at") @db.Timestamptz(6)
+  /// The time the order is to be ready by («к 18:30») — at a table, to take
+  /// away or for delivery; null = as soon as
+  /// possible. The kitchen hears 30 minutes before it, not when it is taken.
+  scheduledFor     DateTime?     @map("scheduled_for") @db.Timestamptz(6)
   /// An order-level discount, distinct from discountTotal, which is the money
   /// that promotions and this discount together took off.
   discountType     DiscountType? @map("discount_type")

@@ -7,6 +7,7 @@ import {
   IsBoolean,
   IsIn,
   IsInt,
+  IsISO8601,
   IsNumber,
   IsOptional,
   IsString,
@@ -14,11 +15,20 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { AddItemDto, MAX_NOTE_LENGTH } from './add-item.dto';
 
 export class CreateOrderDto {
+  /// Приготовить к 18:30 (ISO, со сдвигом) — стол, с собой, доставка. Кухня получит
+  /// его за 30 минут до этого. Нет поля или null — «как можно скорее».
+  @ApiPropertyOptional({ description: 'Ко времени (ISO 8601); null — как можно скорее', nullable: true })
+  @IsOptional()
+  @ValidateIf((o) => o.scheduledFor !== null)
+  @IsISO8601({ strict: true })
+  scheduledFor?: string | null;
+
   /// An order exists because something was ordered. Creating one empty and
   /// filling it afterwards left OPEN orders holding nothing — visible on the
   /// floor plan as an occupied table with no reason. Same shape the tablet's

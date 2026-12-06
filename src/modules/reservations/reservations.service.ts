@@ -308,21 +308,12 @@ export class ReservationsService {
   /// A booking as the till reads it: the row, plus when the kitchen will hear
   /// about the food attached to it.
   ///
-  /// Null when there is nothing waiting — no preorder, one already sent (its
-  /// own sentAt says when), or one called off.
+  /// Always null since 6 Dec 2026: the kitchen hears at seating, not at an
+  /// hour. The field stays so a till that reads it is not surprised.
   private present<T extends { reservedFor: Date; order: { orderStatus: string; sentAt: Date | null } | null }>(
     booking: T,
   ): T & { preorderDueAt: string | null } {
-    const waiting =
-      booking.order !== null &&
-      booking.order.sentAt === null &&
-      booking.order.orderStatus !== 'CANCELLED';
-    return {
-      ...booking,
-      preorderDueAt: waiting
-        ? this.preorders.dueAt(booking.reservedFor).toISOString()
-        : null,
-    };
+    return { ...booking, preorderDueAt: null };
   }
 
   /// Tell the till, with the numbers its card carries.

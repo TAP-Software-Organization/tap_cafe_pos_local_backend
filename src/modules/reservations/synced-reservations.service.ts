@@ -3,6 +3,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { SyncEngineService } from '../sync/sync-engine.service';
 import { OutboxEntry } from '../sync/sync.types';
 import { ReservationsService } from './reservations.service';
+import { PreordersService } from './preorders.service';
 import { detached } from '../../common/detached';
 
 /// Announces bookings that arrive by replication rather than through the API.
@@ -20,6 +21,7 @@ export class SyncedReservationsService implements OnModuleInit {
     private readonly engine: SyncEngineService,
     private readonly reservations: ReservationsService,
     private readonly prisma: PrismaService,
+    private readonly preorders: PreordersService,
   ) {}
 
   onModuleInit(): void {
@@ -54,6 +56,9 @@ export class SyncedReservationsService implements OnModuleInit {
         this.log.log(
           `Reservation for ${booking.customerNameSnapshot} arrived by sync — staff notified`,
         );
+        // Seated on the remote (the cafe admin): the guests are at the table,
+        // so their preorder goes to the kitchen now — once.
+        await this.preorders.seatedElsewhere(booking);
       } catch (err: any) {
         // Never fail the batch: the booking is in the database either way, and
         // a missed banner beats stalled replication.

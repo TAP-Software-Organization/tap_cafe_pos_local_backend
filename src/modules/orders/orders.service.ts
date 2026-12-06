@@ -759,6 +759,8 @@ export class OrdersService {
         deliveryFee:
           dto.orderType === 'DELIVERY' ? (manualDeliveryFee ?? branchDeliveryFee) : 0,
         deliveryFeeOverride: dto.orderType === 'DELIVERY' ? manualDeliveryFee : null,
+        // Ко времени: кухня получит заказ за полчаса до него (AutoPrintService).
+        scheduledFor: dto.scheduledFor ? new Date(dto.scheduledFor) : null,
         // What the table cost, if it was held for this guest. Snapshotted
         // here and not read from the branch again: the price can change
         // tomorrow and this bill must not change with it.
@@ -1808,6 +1810,9 @@ export class OrdersService {
     if (dto.deliveryFee !== undefined) {
       data.deliveryFeeOverride = dto.deliveryFee == null ? null : money(dto.deliveryFee);
     }
+    if (dto.scheduledFor !== undefined) {
+      data.scheduledFor = dto.scheduledFor ? new Date(dto.scheduledFor) : null;
+    }
 
     if (Object.keys(data).length === 0) return order;
 
@@ -1815,6 +1820,10 @@ export class OrdersService {
     // Адрес мог увести заказ за порог бесплатной доставки, а своя цена —
     // переписать её целиком. И то и другое меняет счёт.
     await this.recomputeTotals(order.id);
+
+    // Новое время: заказ, который кухня ещё не получила, ждёт его — или
+    // уходит сейчас, если до него меньше получаса.
+    if (dto.scheduledFor !== undefined && !order.sentAt) this.autoPrint.schedule(order.id);
 
     const changed = await this.findOwned(order.id, ctx.branchId);
     await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
