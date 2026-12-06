@@ -247,7 +247,14 @@ describe('encoding for a Zywell', () => {
   });
 
   it('does not switch pages for a ticket that is all Russian', () => {
-    const bytes = encodeTicket(ticket('ru').replace('ýaňy bişen çörek', 'свежий хлеб'), 'zywell');
+    // Swapped in the items, not in the printed text: the wide dish lines wrap,
+    // and the phrase can be split across two of them.
+    const allRussian = buildTicket({
+      stationName: 'Mangal', orderNumber: 42, lang: 'ru', tableLabel: 'Стол 4', orderType: 'DINE_IN',
+      items: JSON.parse(JSON.stringify(kitchenItems).split('ýaňy bişen çörek').join('свежий хлеб')),
+      orderNote: 'Аллергия на орехи',
+    });
+    const bytes = encodeTicket(allRussian, 'zywell');
     const resets = bytes.filter((_b, i) => bytes[i] === 0x1b && bytes[i + 1] === 0x40).length;
     expect(resets).toBe(1);
     // Only the Cyrillic page, once, right after the reset.

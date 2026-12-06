@@ -328,14 +328,14 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('BAR');
     expect(lines[0]).toBe('#11');
     expect(lines[1]).toBe('Table: Table 3');
-    // Left, and double in both directions (Lounge Bar, 6 Dec 2026).
-    expect(ticket).toContain('\x1ba0\x1d!\x11\x1bE1#11');
-    expect(ticket).toContain('\x1d!\x11\x1bE1Table: Table 3');
+    // Left, tall and bold, normal width (Lounge Bar, 6 Dec 2026).
+    expect(ticket).toContain('\x1ba0\x1d!\x01\x1bE1#11');
+    expect(ticket).toContain('\x1d!\x01\x1bE1Table: Table 3');
   });
 
-  it('puts the hall after the table when the service names one', () => {
+  it('prints the table without its hall — the kitchen wants the table only', () => {
     const lines = visibleLines(buildTicket({ stationName: 'Kitchen', orderNumber: 11, lang: 'ru', tableLabel: 'Зал 2 / Кабина 1', items: [] }));
-    expect(lines[1]).toBe('Стол: Кабина 1, Зал 2');
+    expect(lines[1]).toBe('Стол: Кабина 1');
   });
 
   it('prints the time only, not the date', () => {
@@ -350,13 +350,13 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('lists each dish as one tall, thin line, quantity first, with no table frame', () => {
+  it('lists each dish double in both directions, quantity first, with no table frame', () => {
     const lines = visibleLines(ticket);
     expect(lines).toContain('2 Lemonade');
     expect(lines).toContain('1 Espresso');
     expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
-    // Double height on the same columns, and not bold (Lounge Bar, 6 Dec 2026).
-    expect(ticket).toContain('\x1d!\x012 Lemonade\x1d!\x00');
+    // Double height and width, not bold (Lounge Bar, 6 Dec 2026).
+    expect(ticket).toContain('\x1d!\x112 Lemonade\x1d!\x00');
     expect(ticket).not.toContain('\x1bE12 Lemonade');
   });
 
@@ -375,8 +375,8 @@ describe('the kitchen ticket', () => {
   it('keeps options and notes under their dish, indented', () => {
     const lines = visibleLines(ticket);
     const at = (text: string) => lines.findIndex((l) => l.includes(text));
-    expect(lines[at('no ice')]).toBe('   no ice');
-    expect(lines[at('! for the child')]).toBe('   ! for the child');
+    expect(lines[at('no ice')]).toBe('  no ice');
+    expect(lines[at('! for the child')]).toBe('  ! for the child');
     expect(at('no ice')).toBe(at('2 Lemonade') + 1);
     expect(at('1 Espresso')).toBeGreaterThan(at('! for the child'));
   });
@@ -417,7 +417,9 @@ describe('the kitchen ticket', () => {
     });
     const lines = visibleLines(printed);
     const row = lines.indexOf('1 Cheeseburger');
-    expect(lines[row + 1]).toBe('   (Business Lunch - Main)');
+    // Wide letters wrap at half the columns, so the context may take two lines.
+    expect(lines[row + 1]).toBe('  (Business Lunch -');
+    expect(lines[row + 2]).toBe('  Main)');
   });
 
   it('prints the short public number once the running one passes 100', () => {
