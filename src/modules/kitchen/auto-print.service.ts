@@ -202,6 +202,9 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
+    // A line from the website or a booking may have only its English name;
+    // the printer prints in its own language (6 Dec 2026).
+    await this.kitchen.fillMissingNames(order.items);
     const printedItemIds = await this.kitchen.printTicketsFor(order, order.items);
 
     if (printedItemIds.length > 0) {

@@ -1,6 +1,8 @@
 import request from 'supertest';
 import { AppFixture } from './app-fixture';
 import { TestWorld, buildWorld } from './seed-fixture';
+import { AutoPrintService } from '../src/modules/kitchen/auto-print.service';
+import { PreordersService } from '../src/modules/reservations/preorders.service';
 
 /// A guest books a table — by ringing the cafe, or from home through the
 /// remote server, which lands the booking here by replication.
@@ -349,18 +351,23 @@ describe('reservations', () => {
     expect(after.sentAt).toBeNull();
   });
 
-  it('sends a preorder to the kitchen when its hour has nearly come', async () => {
-    // Inside the lead window: the guests are practically at the door.
+  /// Rasul, 6 Dec 2026: the ticket came out the moment the till said yes.
+  /// Saying yes agreed the lines, and the auto-printer prints agreed lines.
+  it('does not send a preorder before the guests sit down, even at the door', async () => {
     const { booking, order } = await arriveWithPreorder(at(0.1));
 
     await request(server())
       .post(`/reservations/${booking.id}/confirm`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
+    // Both backstops run, as they would a minute later in the cafe.
+    await fixture.app.get(PreordersService).sweep();
+    await (fixture.app.get(AutoPrintService) as unknown as { sweep(): Promise<void> }).sweep();
+    await new Promise((r) => setTimeout(r, 50));
 
     const after = await orderNow(order.id);
-    expect(after.orderStatus).toBe('SENT_TO_KITCHEN');
-    expect(after.sentAt).not.toBeNull();
+    expect(after.orderStatus).toBe('OPEN');
+    expect(after.sentAt).toBeNull();
   });
 
   it('starts cooking as soon as the guests actually sit down', async () => {
@@ -437,27 +444,23 @@ describe('reservations', () => {
     expect((await orderNow(order.id)).tableId).toBe(world.otherTableId);
   });
 
-  /// Inside the lead window the food goes to the pass before anyone sits
-  /// down. Sitting down still has to hand it a table — the kitchen screen
-  /// re-reads the order, and a waiter carrying it needs to know where to.
-  it('gives a table to food already on the pass', async () => {
-    const { booking, order } = await arriveWithPreorder(at(0.1));
-    await request(server())
-      .post(`/reservations/${booking.id}/confirm`)
-      .set('Authorization', `Bearer ${token}`)
-      .expect(201);
-    expect((await orderNow(order.id)).orderStatus).toBe('SENT_TO_KITCHEN');
-    const sentAt = (await orderNow(order.id)).sentAt;
-
+  /// Seating is reached three ways — the till, a booking seated on the
+  /// remote arriving by sync, the backstop — and the food goes out once.
+  it('sends the food once, however often seating is heard', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
     await request(server())
       .post(`/reservations/${booking.id}/seat`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
+    const sentAt = (await orderNow(order.id)).sentAt;
+    expect(sentAt).not.toBeNull();
 
-    const after = await orderNow(order.id);
-    expect(after.tableId).toBe(world.assignedTableId);
-    // Not sent a second time: the ticket on the pass is the same ticket.
-    expect(after.sentAt).toEqual(sentAt);
+    const preorders = fixture.app.get(PreordersService);
+    const seated = await fixture.prisma.reservation.findUniqueOrThrow({ where: { id: booking.id } });
+    await preorders.seatedElsewhere(seated);
+    await preorders.sweep();
+
+    expect((await orderNow(order.id)).sentAt).toEqual(sentAt);
   });
 
   /// The food was called off but the guests came anyway. They get a table;
@@ -489,10 +492,10 @@ describe('reservations', () => {
   /// left out of the queue, and a preorder arrives from the remote with none
   /// of its lines agreed to.
   it('puts the food on the pass, not just in the database', async () => {
-    const { booking, order } = await arriveWithPreorder(at(0.1));
+    const { booking, order } = await arriveWithPreorder(at(4));
 
     await request(server())
-      .post(`/reservations/${booking.id}/confirm`)
+      .post(`/reservations/${booking.id}/seat`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
 
@@ -507,22 +510,51 @@ describe('reservations', () => {
     expect((queue.body as { items: unknown[] }[])[0].items).toHaveLength(1);
   });
 
-  it('accepting the booking is what accepts its food', async () => {
+  it('seating, not accepting, is what agrees its food', async () => {
     const { booking, order } = await arriveWithPreorder(at(4));
-    const before = await fixture.prisma.orderItem.findFirstOrThrow({
-      where: { orderId: order.id },
-    });
-    expect(before.lockedAt).toBeNull();
+    const line = () => fixture.prisma.orderItem.findFirstOrThrow({ where: { orderId: order.id } });
 
     await request(server())
       .post(`/reservations/${booking.id}/confirm`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
+    // An agreed, unprinted line is exactly what the auto-printer prints.
+    expect((await line()).lockedAt).toBeNull();
 
-    const line = await fixture.prisma.orderItem.findFirstOrThrow({
-      where: { orderId: order.id },
+    await request(server())
+      .post(`/reservations/${booking.id}/seat`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+    expect((await line()).lockedAt).toBeInstanceOf(Date);
+  });
+
+  /// The cafe admin seats a booking on the remote; the booking and its order
+  /// reach the box by sync, and the box sends the food from there.
+  it('sends the food when the booking was seated on the remote', async () => {
+    const { booking, order } = await arriveWithPreorder(at(4));
+    await fixture.prisma.order.update({ where: { id: order.id }, data: { orderStatus: 'OPEN' } });
+    const seated = await fixture.prisma.reservation.update({
+      where: { id: booking.id },
+      data: { status: 'SEATED' },
     });
-    expect(line.lockedAt).toBeInstanceOf(Date);
+
+    await fixture.app.get(PreordersService).seatedElsewhere(seated);
+
+    const after = await orderNow(order.id);
+    expect(after.orderStatus).toBe('SENT_TO_KITCHEN');
+    expect(after.tableId).toBe(world.assignedTableId);
+  });
+
+  /// The backstop never wakes old bookings: the day a box is updated must not
+  /// print last week's seated preorders.
+  it('leaves a seated booking from days ago alone', async () => {
+    const { booking, order } = await arriveWithPreorder(at(-48));
+    await fixture.prisma.order.update({ where: { id: order.id }, data: { orderStatus: 'OPEN' } });
+    await fixture.prisma.reservation.update({ where: { id: booking.id }, data: { status: 'SEATED' } });
+
+    await fixture.app.get(PreordersService).sweep();
+
+    expect((await orderNow(order.id)).sentAt).toBeNull();
   });
 
   it('cancels the food with the booking', async () => {
@@ -576,36 +608,13 @@ describe('reservations', () => {
     expect((await list()).some((b) => b.id === booking.id)).toBe(true);
   });
 
-  it('says when the kitchen will be told, so the card does not guess', () => {
-    // The lead is an environment variable on the server. A card working it out
-    // itself keeps saying 19:45 after someone moves it to half an hour.
-    return (async () => {
-      const { booking } = await arriveWithPreorder(at(4));
-      await request(server())
-        .post(`/reservations/${booking.id}/confirm`)
-        .set('Authorization', `Bearer ${token}`)
-        .expect(201);
-
-      const [card] = (await list()) as unknown as {
-        preorderDueAt: string | null;
-        reservedFor: string;
-      }[];
-
-      const lead =
-        new Date(card.reservedFor).getTime() -
-        new Date(card.preorderDueAt!).getTime();
-      expect(lead).toBe(15 * 60_000);
-    })();
-  });
-
-  it('has no hour to name once the food is on the pass', async () => {
-    const { booking } = await arriveWithPreorder(at(0.1));
+  it('names no hour for the kitchen: it hears at seating', async () => {
+    const { booking } = await arriveWithPreorder(at(4));
     await request(server())
       .post(`/reservations/${booking.id}/confirm`)
       .set('Authorization', `Bearer ${token}`)
       .expect(201);
 
-    // Sent already — sentAt is the answer now, not a promise about later.
     const [card] = (await list()) as unknown as { preorderDueAt: string | null }[];
     expect(card.preorderDueAt).toBeNull();
   });
