@@ -89,6 +89,14 @@ export class CreateServiceChargeDto {
   @IsBoolean()
   isAuto?: boolean;
 
+  /// «По закупочной»: заказ с этой услугой стоит себестоимость техкарт.
+  /// Ставит её на заказ только тот, у кого orders.cost_price; сама она не
+  /// встаёт никогда, даже с isAuto.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  atCost?: boolean;
+
   @ApiPropertyOptional({ default: true })
   @IsOptional()
   @IsBoolean()
@@ -165,6 +173,14 @@ export class UpdateServiceChargeDto {
   @IsOptional()
   @IsBoolean()
   isAuto?: boolean;
+
+  /// «По закупочной»: заказ с этой услугой стоит себестоимость техкарт.
+  /// Ставит её на заказ только тот, у кого orders.cost_price; сама она не
+  /// встаёт никогда, даже с isAuto.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  atCost?: boolean;
 
   @ApiPropertyOptional()
   @IsOptional()

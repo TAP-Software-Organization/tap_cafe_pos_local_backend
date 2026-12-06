@@ -20,6 +20,23 @@ export class ShiftsService {
     });
   }
 
+  /// The open shift, with the debt money taken in it: a debt repaid in cash
+  /// is cash in this drawer, though no order of this shift brought it.
+  /// Extra fields only — a till that does not know them reads the shift as
+  /// before.
+  async currentShiftView(ctx: RequestContext) {
+    const shift = await this.getCurrentShift(ctx);
+    if (!shift) return shift;
+    const rows = await this.prisma.debtPayment.groupBy({
+      by: ['type'],
+      where: { shiftId: shift.id },
+      _sum: { amount: true },
+    });
+    const sum = (type: string) =>
+      (rows.find((r) => r.type === type)?._sum.amount ?? new Prisma.Decimal(0)).toFixed(2);
+    return { ...shift, debtRepaidCash: sum('CASH'), debtRepaidCard: sum('CARD') };
+  }
+
   async openShift(ctx: RequestContext, dto: OpenShiftDto) {
     const existing = await this.getCurrentShift(ctx);
     if (existing) {

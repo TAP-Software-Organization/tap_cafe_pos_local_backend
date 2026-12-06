@@ -4,10 +4,12 @@ import { TablesModule } from '../tables/tables.module';
 import { StockModule } from '../stock/stock.module';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
+import { DebtsController } from './debts.controller';
+import { DebtsService } from './debts.service';
 
 @Module({
   imports: [OrdersModule, TablesModule, StockModule],
-  controllers: [PaymentsController],
-  providers: [PaymentsService],
+  controllers: [PaymentsController, DebtsController],
+  providers: [PaymentsService, DebtsService],
 })
 export class PaymentsModule {}

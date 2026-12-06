@@ -88,7 +88,7 @@ export class ReportsService {
       closedAt: { gte: from, lte: to },
     };
 
-    const [totals, cancelled, services] = await Promise.all([
+    const [totals, cancelled, services, atCost, debtsIssued, debtsRepaid] = await Promise.all([
       this.prisma.order.aggregate({
         where: closed,
         _sum: { total: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
@@ -107,10 +107,30 @@ export class ReportsService {
       // цифру значит занижать обе.
       this.prisma.orderServiceCharge.groupBy({
         by: ['direction'],
-        where: { order: closed },
+        where: { order: closed, atCost: false },
         _sum: { total: true },
       }),
+      // «По закупочной» — отдельной цифрой: это не скидка гостю, а еда,
+      // отданная по себестоимости, и владелец хочет видеть её сам по себе.
+      this.prisma.orderServiceCharge.aggregate({
+        where: { order: closed, atCost: true },
+        _sum: { total: true },
+        _count: { _all: true },
+      }),
+      // «В долг»: сколько записали в долг за окно и сколько вернули.
+      this.prisma.debt.aggregate({
+        where: { branchId, createdAt: { gte: from, lte: to } },
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.debtPayment.groupBy({
+        by: ['type'],
+        where: { branchId, createdAt: { gte: from, lte: to } },
+        _sum: { amount: true },
+      }),
     ]);
+    const repaid = (type: string) =>
+      debtsRepaid.find((row) => row.type === type)?._sum.amount ?? ZERO;
 
     const serviceSum = (direction: string) =>
       services.find((row) => row.direction === direction)?._sum.total ?? ZERO;
@@ -136,6 +156,16 @@ export class ReportsService {
         .toFixed(2),
       writeOff: (totals._sum.writeOffAmount ?? ZERO).toFixed(2),
       cancelledOrders: cancelled,
+      atCost: {
+        orders: atCost._count._all,
+        discount: (atCost._sum.total ?? ZERO).toFixed(2),
+      },
+      debts: {
+        issued: (debtsIssued._sum.amount ?? ZERO).toFixed(2),
+        issuedCount: debtsIssued._count._all,
+        repaidCash: repaid('CASH').toFixed(2),
+        repaidCard: repaid('CARD').toFixed(2),
+      },
     };
   }
 
