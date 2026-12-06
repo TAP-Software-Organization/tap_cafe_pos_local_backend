@@ -29,6 +29,29 @@ const RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
 /// retry schedule that never got to run.
 const SWEEP_INTERVAL_MS = 120_000;
 
+/// How long before the time a guest asked for («к 18:30») the kitchen gets
+/// the order. Rasul, 6 Dec 2026: half an hour.
+/// SCHEDULED_KITCHEN_LEAD_MINUTES moves it; read per call, like the quiet period.
+export function scheduledLeadMs(): number {
+  return Number(process.env.SCHEDULED_KITCHEN_LEAD_MINUTES ?? 30) * 60_000;
+}
+
+/// When the kitchen hears about an order taken for a time — null when now.
+/// Only an order the kitchen has never seen waits: a dish added after it
+/// went out goes out like any other.
+export function heldUntil(
+  order: { scheduledFor?: Date | null; sentAt?: Date | null },
+  now = Date.now(),
+): Date | null {
+  if (!order.scheduledFor || order.sentAt) return null;
+  const due = order.scheduledFor.getTime() - scheduledLeadMs();
+  return now < due ? new Date(due) : null;
+}
+
+/// A held order is looked at again at least this often, so a timer never has
+/// to span days (setTimeout overflows past 24.8 of them).
+const HELD_RECHECK_MS = 3_600_000;
+
 /// Sends kitchen tickets on its own: a short pause after the last dish is
 /// added, everything not yet printed goes out and the order moves to
 /// SENT_TO_KITCHEN. Nobody presses a button.
@@ -110,19 +133,41 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
   /// print them.
   private readonly flushing = new Map<string, boolean>();
 
+  /// The pass running for each order, so a second caller can wait for it.
+  private readonly running = new Map<string, Promise<void>>();
+
   /// Print everything on this order the kitchen has not seen yet.
+  ///
+  /// A caller arriving while a pass is running asks for another and waits
+  /// for both: it used to return at once, before the paper was out — the
+  /// till's seat button and a test alike then read an order not yet printed.
   async flush(orderId: string): Promise<void> {
-    if (this.flushing.has(orderId)) {
+    const inFlight = this.running.get(orderId);
+    if (inFlight) {
       this.flushing.set(orderId, true);
-      return;
+      return inFlight;
     }
-    this.flushing.set(orderId, false);
+    const run = this.runPasses(orderId);
+    this.running.set(orderId, run);
     try {
-      await this.flushOnce(orderId);
+      await run;
     } finally {
+      this.running.delete(orderId);
+    }
+  }
+
+  private async runPasses(orderId: string): Promise<void> {
+    for (;;) {
+      this.flushing.set(orderId, false);
+      try {
+        await this.flushOnce(orderId);
+      } catch (err) {
+        this.flushing.delete(orderId);
+        throw err;
+      }
       const again = this.flushing.get(orderId) === true;
       this.flushing.delete(orderId);
-      if (again) await this.flush(orderId);
+      if (!again) return;
     }
   }
 
@@ -152,6 +197,23 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     if (['CANCELLED', 'CLOSED'].includes(order.orderStatus)) return;
     // A guest's order is not the kitchen's problem until a waiter takes it.
     if (order.orderStatus === 'PENDING') return;
+
+    // Ко времени: the kitchen hears half an hour before it, not now. A timer
+    // wakes this again then; the time may have moved by that moment, and the
+    // order may have been cancelled — both are read afresh.
+    const until = heldUntil(order);
+    if (until) {
+      const wait = Math.min(until.getTime() - Date.now(), HELD_RECHECK_MS);
+      const existing = this.pending.get(orderId);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        this.pending.delete(orderId);
+        detached(this.logger, `auto-print scheduled ${orderId}`, this.flush(orderId));
+      }, Math.max(wait, 1_000));
+      timer.unref();
+      this.pending.set(orderId, timer);
+      return;
+    }
 
     // A delivery's courier slip comes out with its first kitchen tickets —
     // the courier may not use the app at all. Once per order; never in the

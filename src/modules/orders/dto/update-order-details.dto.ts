@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
+import { IsISO8601, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { MAX_NOTE_LENGTH } from './add-item.dto';
 
 /**
@@ -15,6 +15,14 @@ import { MAX_NOTE_LENGTH } from './add-item.dto';
  * будет некуда.
  */
 export class UpdateOrderDetailsDto {
+  /// Приготовить к 18:30 (ISO, со сдвигом). Перенос времени до печати
+  /// учитывается; после того как кухня получила заказ — уже нет. Нет поля или null — «как можно скорее».
+  @ApiPropertyOptional({ description: 'Ко времени (ISO 8601); null — как можно скорее', nullable: true })
+  @IsOptional()
+  @ValidateIf((o) => o.scheduledFor !== null)
+  @IsISO8601({ strict: true })
+  scheduledFor?: string | null;
+
   @ApiPropertyOptional({ maxLength: 50 })
   @IsOptional()
   @IsString()
