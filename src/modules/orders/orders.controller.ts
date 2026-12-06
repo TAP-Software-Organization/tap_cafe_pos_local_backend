@@ -149,8 +149,18 @@ export class OrdersController {
   /// Услуги филиала на заказе: VIP-комната, пробковый сбор, «Персонал —
   /// минус 20%». Право то же, что на правку заказа: кто ведёт заказ, тот и
   /// ставит услугу — отдельного права на скидку здесь нет намеренно.
+  /// Во что заказ обошёлся кафе по техкартам — касса показывает это рядом с
+  /// «По закупочной», вместе со строками без себестоимости.
+  @Get(':id/cost')
+  @RequirePermission('orders.cost_price')
+  @ApiOperation({ summary: 'Tech-card cost of an order and lines that have none' })
+  orderCost(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.ordersService.orderCost(ctx, id);
+  }
+
   @Post(':id/service-charges')
-  @RequirePermission('orders.create')
+  // Админ филиала ставит «По закупочной», хотя заказов сам не ведёт.
+  @RequirePermission('orders.create', 'orders.cost_price')
   @ApiOperation({ summary: "Put one of the branch's services on an order" })
   addServiceCharge(
     @CurrentContext() ctx: RequestContext,
@@ -161,7 +171,8 @@ export class OrdersController {
   }
 
   @Put(':id/service-charges')
-  @RequirePermission('orders.create')
+  // Админ филиала ставит «По закупочной», хотя заказов сам не ведёт.
+  @RequirePermission('orders.create', 'orders.cost_price')
   @ApiOperation({ summary: 'Весь набор услуг заказа разом, с причиной снятия' })
   setServiceCharges(
     @CurrentContext() ctx: RequestContext,
@@ -172,7 +183,8 @@ export class OrdersController {
   }
 
   @Delete(':id/service-charges/:rowId')
-  @RequirePermission('orders.create')
+  // Админ филиала ставит «По закупочной», хотя заказов сам не ведёт.
+  @RequirePermission('orders.create', 'orders.cost_price')
   @ApiOperation({ summary: 'Take a service off an order' })
   removeServiceCharge(
     @CurrentContext() ctx: RequestContext,

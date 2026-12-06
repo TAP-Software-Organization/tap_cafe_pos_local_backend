@@ -19,7 +19,7 @@ export class ShiftsController {
   @Get('current')
   @ApiOperation({ summary: 'The branch\'s currently open shift, or null' })
   getCurrentShift(@CurrentContext() ctx: RequestContext) {
-    return this.shiftsService.getCurrentShift(ctx);
+    return this.shiftsService.currentShiftView(ctx);
   }
 
   @Post('open')

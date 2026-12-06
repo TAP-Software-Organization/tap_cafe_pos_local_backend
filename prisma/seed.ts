@@ -103,6 +103,10 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   // Снять с заказа услугу, которая встала на него сама: процент за
   // обслуживание отменяет не всякий кассир.
   { name: 'orders.waive_service', groupName: 'orders' },
+  // «По закупочной»: заказ по себестоимости — только админ (Расул, 6 дек 2026).
+  { name: 'orders.cost_price', groupName: 'orders' },
+  // Закрыть заказ в долг на клиента или сотрудника.
+  { name: 'orders.debt', groupName: 'orders' },
   { name: 'payments.capture', groupName: 'payments' },
   { name: 'payments.refund', groupName: 'payments' },
   { name: 'payments.void', groupName: 'payments' },
@@ -141,6 +145,8 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     // За стойкой стоит кассир, и это он разбирается с гостем, которому
     // обслуживание обещали не брать (решение Расула, 4 декабря 2026).
     'orders.waive_service',
+    // Кассир записывает заказ в долг и принимает погашение (6 дек 2026).
+    'orders.debt',
     'payments.capture',
     'shifts.open',
     'shifts.close',

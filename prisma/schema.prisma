@@ -357,6 +357,8 @@ model Branch {
   stockMovements          StockMovement[]
   stockCounts             StockCount[]
   staffPresence           StaffPresence[]
+  debts                   Debt[]
+  debtPayments            DebtPayment[]
   stockCountLines         StockCountLine[]
 
   warehouses      Warehouse[]
@@ -2446,6 +2448,9 @@ model ServiceCharge {
   /// зала — на все заказы за столом. Так в справочник переехал процент за
   /// обслуживание, который раньше был отдельным числом на филиале.
   isAuto     Boolean   @default(false) @map("is_auto")
+  /// «По закупочной»: заказ считается по себестоимости техкарт, услуга
+  /// снимает разницу. Ставит и снимает только тот, у кого orders.cost_price.
+  atCost     Boolean   @default(false) @map("at_cost")
   isActive   Boolean   @default(true) @map("is_active")
   sortOrder  Int       @default(0) @map("sort_order")
   deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
@@ -2478,6 +2483,8 @@ model OrderServiceCharge {
   nameRuSnapshot  String?   @map("name_ru_snapshot") @db.VarChar(120)
   nameTmSnapshot  String?   @map("name_tm_snapshot") @db.VarChar(120)
   nameTrSnapshot  String?   @map("name_tr_snapshot") @db.VarChar(120)
+  /// Снимок ServiceCharge.atCost: итог строки = счёт − себестоимость.
+  atCost          Boolean   @default(false) @map("at_cost")
   /// CHARGE | DISCOUNT (CHECK в миграции)
   direction       String    @default("CHARGE") @db.VarChar(16)
   /// FIXED | PERCENT (CHECK в миграции)
@@ -2499,6 +2506,53 @@ model OrderServiceCharge {
 /// The box writes `auto` (presence) and `manual` («Пришёл»/«Ушёл») rows; the
 /// cafe admin writes `edited` rows, which correct a box row by naming it in
 /// `replacesId` instead of changing it. No relation to `users` (synced).
+/// Заказ, закрытый в долг: кто должен и сколько. Пишет только бокс (R9).
+/// order_id и debtor_id — простые id, не ключи (R4).
+model Debt {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String    @map("branch_id") @db.Uuid
+  orderId      String    @unique(map: "debts_order_id_key") @map("order_id") @db.Uuid
+  orderNumber  Int?      @map("order_number")
+  /// CUSTOMER | STAFF (CHECK в миграции)
+  debtorKind   String    @map("debtor_kind") @db.VarChar(16)
+  debtorId     String?   @map("debtor_id") @db.Uuid
+  debtorName   String    @map("debtor_name") @db.VarChar(120)
+  debtorPhone  String?   @map("debtor_phone") @db.VarChar(20)
+  amount       Decimal   @db.Decimal(10, 2)
+  repaidAmount Decimal   @default(0) @map("repaid_amount") @db.Decimal(10, 2)
+  note         String?   @db.VarChar(250)
+  createdBy    String?   @map("created_by") @db.Uuid
+  closedAt     DateTime? @map("closed_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, createdAt], map: "debts_branch_created_idx")
+  @@index([debtorId], map: "debts_debtor_idx")
+  @@map("debts")
+}
+
+/// Погашение долга: наличные или карта, в смене, открытой в тот момент.
+model DebtPayment {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  debtId    String   @map("debt_id") @db.Uuid
+  shiftId   String?  @map("shift_id") @db.Uuid
+  /// CASH | CARD (CHECK в миграции)
+  type      String   @db.VarChar(16)
+  amount    Decimal  @db.Decimal(10, 2)
+  createdBy String?  @map("created_by") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([debtId], map: "debt_payments_debt_idx")
+  @@index([shiftId], map: "debt_payments_shift_idx")
+  @@map("debt_payments")
+}
+
 model StaffPresence {
   id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   branchId   String    @map("branch_id") @db.Uuid

@@ -34,6 +34,11 @@ export interface OrderPricingInput {
   /// в обоих случаях считается от еды после акций — от той же базы, что и
   /// процент за обслуживание.
   services?: readonly AppliedService[];
+
+  /// Во что заказ обошёлся кафе: техкарты всех строк по средней закупочной.
+  /// Нужен только когда на заказе стоит услуга «По закупочной» (`atCost`);
+  /// без него такая услуга ничего не снимает.
+  costTotal?: Prisma.Decimal | number | null;
 }
 
 /// Одна услуга, как её применили к заказу.
@@ -41,6 +46,10 @@ export interface AppliedService {
   direction: string;
   chargeType: string;
   amount: Prisma.Decimal | number;
+
+  /// «По закупочной»: строка снимает со счёта всё, что выше себестоимости.
+  /// Пока она стоит на заказе, остальные услуги и обслуживание — ноль.
+  atCost?: boolean | null;
 
   /// Как её зовут. Расчёту имя не нужно, но тот же список показывают гостю —
   /// в корзине планшета и на кассе, — и «плюс 6.75» без объяснения там не
@@ -88,7 +97,13 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
   if (discountTotal.gt(subtotal)) discountTotal = subtotal;
   if (discountTotal.lt(0)) discountTotal = ZERO;
 
-  const taxPercent = input.taxPercent ?? 0;
+  const services = input.services ?? [];
+  const atCostIndex = services.findIndex((s) => s.atCost === true);
+  const atCost = atCostIndex >= 0;
+
+  // По закупочной гость платит то, во что еда обошлась кафе — и ничего
+  // сверху: ни обслуживания, ни других услуг.
+  const taxPercent = atCost ? 0 : input.taxPercent ?? 0;
   const taxable = subtotal.sub(discountTotal);
   const taxTotal = round2(taxable.mul(taxPercent).div(100));
 
@@ -99,15 +114,21 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
   // что и процент за обслуживание. Так «минус 20% персоналу» снимает со
   // стоимости еды и не трогает ни поездку курьера, ни бронь: за них кафе
   // заплатило, сколько бы ни стоил обед.
-  const serviceTotals = (input.services ?? []).map((s) =>
-    s.chargeType === 'PERCENT'
+  const cost = input.costTotal == null ? null : round2(money(input.costTotal));
+  const serviceTotals = services.map((s, i) => {
+    if (atCost) {
+      if (i !== atCostIndex || cost == null) return ZERO;
+      const off = round2(taxable.sub(cost));
+      return off.lt(0) ? ZERO : off;
+    }
+    return s.chargeType === 'PERCENT'
       ? round2(taxable.mul(money(s.amount)).div(100))
-      : money(s.amount),
-  );
+      : money(s.amount);
+  });
   let serviceCharges = ZERO;
   let serviceDiscounts = ZERO;
-  (input.services ?? []).forEach((s, i) => {
-    if (s.direction === 'DISCOUNT') serviceDiscounts = serviceDiscounts.add(serviceTotals[i]);
+  services.forEach((s, i) => {
+    if (s.direction === 'DISCOUNT' || i === atCostIndex) serviceDiscounts = serviceDiscounts.add(serviceTotals[i]);
     else serviceCharges = serviceCharges.add(serviceTotals[i]);
   });
   serviceCharges = round2(serviceCharges);

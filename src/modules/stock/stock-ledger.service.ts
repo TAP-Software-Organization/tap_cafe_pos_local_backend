@@ -97,6 +97,67 @@ export class StockLedgerService {
    * reason, and it belongs to the waste screen, not here.
    */
   async saleDrafts(tx: Tx, orderId: string): Promise<MovementDraft[]> {
+    const usage = await this.orderUsage(tx, orderId);
+    if (!usage) return [];
+
+    const place = await this.defaultPlace(tx, usage.branchId);
+    if (!place) return [];
+
+    const at = usage.closedAt ?? new Date();
+    const drafts: MovementDraft[] = [];
+    for (const item of usage.items) {
+      for (const [productId, qty] of item.used) {
+        drafts.push({
+          productId,
+          storagePlaceId: place,
+          qtyDelta: qty.negated(),
+          reason: 'SALE',
+          sourceKind: 'ORDER_ITEM',
+          sourceId: item.id,
+          sourceSeq: SALE_SEQ,
+          occurredAt: at,
+        });
+      }
+    }
+    return drafts;
+  }
+
+  /**
+   * What an order cost the cafe: every live line's tech card at the average
+   * purchase price of each product — the same products and quantities a sale
+   * would take off the shelf (saleDrafts), priced by averageCost.
+   *
+   * `unpriced` names the lines that added nothing — no tech card, or only
+   * products never received with a price. The till shows them, because an
+   * order «по закупочной» with a free line in it is a line given away.
+   */
+  async orderCost(
+    tx: Tx,
+    orderId: string,
+  ): Promise<{ cost: Prisma.Decimal; unpriced: string[] }> {
+    const usage = await this.orderUsage(tx, orderId);
+    let cost = new Prisma.Decimal(0);
+    const unpriced: string[] = [];
+    if (!usage) return { cost, unpriced };
+    const prices = new Map<string, Prisma.Decimal>();
+    for (const item of usage.items) {
+      let line = new Prisma.Decimal(0);
+      for (const [productId, qty] of item.used) {
+        let price = prices.get(productId);
+        if (price === undefined) {
+          price = await this.averageCost(tx, productId);
+          prices.set(productId, price);
+        }
+        line = line.add(qty.mul(price));
+      }
+      if (line.lte(0)) unpriced.push(item.name);
+      cost = cost.add(line);
+    }
+    return { cost: cost.toDecimalPlaces(2), unpriced };
+  }
+
+  /** Each live line of an order and the products it consumes. */
+  private async orderUsage(tx: Tx, orderId: string) {
     const order = await tx.order.findUnique({
       where: { id: orderId },
       select: {
@@ -110,6 +171,7 @@ export class StockLedgerService {
             dishId: true,
             variantId: true,
             quantity: true,
+            nameSnapshot: true,
             extras: { select: { extraId: true } },
             comboSlots: {
               select: {
@@ -126,10 +188,7 @@ export class StockLedgerService {
         },
       },
     });
-    if (!order) return [];
-
-    const place = await this.defaultPlace(tx, order.branchId);
-    if (!place) return [];
+    if (!order) return null;
 
     // Sizes that have a tech card of their own. A large plov is a different
     // recipe, not a bigger helping of the same one — but only where the cafe
@@ -145,8 +204,7 @@ export class StockLedgerService {
       ).map((r) => r.ownerId),
     );
 
-    const at = order.closedAt ?? new Date();
-    const drafts: MovementDraft[] = [];
+    const items: { id: string; name: string; used: Map<string, Prisma.Decimal> }[] = [];
     for (const item of order.items) {
       // Everything one line of the order consumes, as (owner, multiplier).
       const owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[] = [];
@@ -170,22 +228,13 @@ export class StockLedgerService {
           }
         }
       }
-
-      const used = await this.consumed(tx, order.branchId, owners);
-      for (const [productId, qty] of used) {
-        drafts.push({
-          productId,
-          storagePlaceId: place,
-          qtyDelta: qty.negated(),
-          reason: 'SALE',
-          sourceKind: 'ORDER_ITEM',
-          sourceId: item.id,
-          sourceSeq: SALE_SEQ,
-          occurredAt: at,
-        });
-      }
+      items.push({
+        id: item.id,
+        name: item.nameSnapshot,
+        used: await this.consumed(tx, order.branchId, owners),
+      });
     }
-    return drafts;
+    return { branchId: order.branchId, closedAt: order.closedAt, items };
   }
 
   /**

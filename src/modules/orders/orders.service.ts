@@ -1274,6 +1274,8 @@ export class OrdersService {
         isAuto: true,
         isActive: true,
         deletedAt: null,
+        // «По закупочной» сама не встаёт никогда: её ставит админ руками.
+        atCost: false,
         // Ничейная — на все столы; залу — на столы этого зала; столу — на
         // него одного.
         OR: [
@@ -1310,6 +1312,7 @@ export class OrdersService {
           direction: service.direction,
           chargeType: service.chargeType,
           amount: service.amount,
+          atCost: false,
         },
       });
     }
@@ -1341,6 +1344,8 @@ export class OrdersService {
         isAuto: true,
         isActive: true,
         deletedAt: null,
+        // «По закупочной» сама не встаёт никогда: её ставит админ руками.
+        atCost: false,
         OR: [
           { hallId: null, tableId: null },
           ...(hallId ? [{ hallId, tableId: null }] : []),
@@ -1386,6 +1391,22 @@ export class OrdersService {
     }
   }
 
+  /// «По закупочной» ставит и снимает только тот, у кого orders.cost_price —
+  /// по умолчанию владелец и админ филиала, не кассир.
+  private async assertMayCostPrice(ctx: RequestContext) {
+    if (!(await hasPermission(this.prisma, ctx, 'orders.cost_price'))) {
+      httpFail(403, '«По закупочной» ставит и снимает только администратор');
+    }
+  }
+
+  /// Во что заказ обошёлся кафе — для кассы, которая ставит «По закупочной»:
+  /// сумма по техкартам и строки, у которых себестоимости нет.
+  async orderCost(ctx: RequestContext, orderId: string) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    const { cost, unpriced } = await this.stock.orderCost(this.prisma, order.id);
+    return { cost: cost.toFixed(2), unpriced };
+  }
+
   async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     // Тот же набор статусов, что и у дописывания блюд, а не узкий
@@ -1403,6 +1424,7 @@ export class OrdersService {
       },
     });
     if (!service) throw new NotFoundException('Service charge not found');
+    if (service.atCost) await this.assertMayCostPrice(ctx);
 
     await this.prisma.orderServiceCharge.create({
       data: {
@@ -1412,9 +1434,11 @@ export class OrdersService {
         nameRuSnapshot: service.nameRu,
         nameTmSnapshot: service.nameTm,
         nameTrSnapshot: service.nameTr,
-        direction: service.direction,
+        // Строка «По закупочной» всегда снимает деньги, как её ни завели.
+        direction: service.atCost ? 'DISCOUNT' : service.direction,
         chargeType: service.chargeType,
         amount: service.amount,
+        atCost: service.atCost,
         createdBy: ctx.userId ?? null,
       },
     });
@@ -1456,6 +1480,9 @@ export class OrdersService {
       if (row.serviceChargeId && !wanted.has(row.serviceChargeId)) {
         await this.assertMayWaive(ctx, row.serviceChargeId);
       }
+      if (row.atCost && (!row.serviceChargeId || !wanted.has(row.serviceChargeId))) {
+        await this.assertMayCostPrice(ctx);
+      }
     }
 
     const services = await this.prisma.serviceCharge.findMany({
@@ -1468,6 +1495,10 @@ export class OrdersService {
     });
     if (services.length !== wanted.size) {
       throw new NotFoundException('Service charge not found');
+    }
+    const alreadyOn = new Set(current.map((r) => r.serviceChargeId));
+    if (services.some((sv) => sv.atCost && !alreadyOn.has(sv.id))) {
+      await this.assertMayCostPrice(ctx);
     }
 
     const have = new Map(
@@ -1495,9 +1526,11 @@ export class OrdersService {
             nameRuSnapshot: service.nameRu,
             nameTmSnapshot: service.nameTm,
             nameTrSnapshot: service.nameTr,
-            direction: service.direction,
+            // Строка «По закупочной» всегда снимает деньги, как её ни завели.
+            direction: service.atCost ? 'DISCOUNT' : service.direction,
             chargeType: service.chargeType,
             amount: service.amount,
+            atCost: service.atCost,
             createdBy: ctx.userId ?? null,
           },
         });
@@ -1524,10 +1557,11 @@ export class OrdersService {
 
     const row = await this.prisma.orderServiceCharge.findFirst({
       where: { id: rowId, orderId: order.id },
-      select: { id: true, serviceChargeId: true },
+      select: { id: true, serviceChargeId: true, atCost: true },
     });
     if (!row) throw new NotFoundException('Service charge not on this order');
     await this.assertMayWaive(ctx, row.serviceChargeId);
+    if (row.atCost) await this.assertMayCostPrice(ctx);
 
     await this.prisma.orderServiceCharge.delete({ where: { id: row.id } });
     await this.recomputeTotals(order.id);
@@ -2083,11 +2117,20 @@ export class OrdersService {
     // выдавали бумагу на стоимость еды, а в кассе заказ числился на 200
     // больше.
     const taxable = subtotal.sub(discountTotal);
+    // «По закупочной» считает сам пересчёт заказа (себестоимость техкарт),
+    // и записанный итог строк — единственная верная цифра. Целый счёт берёт
+    // её как есть, часть счёта — долю по еде.
+    const atCost = order.serviceCharges.some((sc) => sc.atCost);
     const services = order.serviceCharges
       .map((sc) => ({
         row: sc,
-        amount:
-          sc.chargeType === 'PERCENT'
+        amount: atCost
+          ? whole
+            ? money(sc.total)
+            : orderSubtotal.gt(0)
+              ? round2(money(sc.total).mul(subtotal).div(orderSubtotal))
+              : ZERO
+          : sc.chargeType === 'PERCENT'
             ? round2(taxable.mul(money(sc.amount)).div(100))
             : whole
               ? money(sc.amount)
@@ -2266,7 +2309,7 @@ export class OrdersService {
             ? `${named(row, lang)} ${Number(row.amount)}%`
             : named(row, lang),
         amount: amount.toFixed(2),
-        isDiscount: row.direction === 'DISCOUNT',
+        isDiscount: row.direction === 'DISCOUNT' || row.atCost,
       })),
       total: selection.total.toFixed(2),
       currency: 'TMT',
@@ -3791,6 +3834,11 @@ export class OrdersService {
           deliveryFee,
           bookingFee: order.bookingFee,
           services,
+          // «По закупочной»: себестоимость техкарт считается только тогда,
+          // когда она нужна — это несколько запросов к журналу склада.
+          costTotal: services.some((s) => s.atCost)
+            ? (await this.stock.orderCost(tx, orderId)).cost
+            : null,
         });
         // Процентная услуга стоит столько, сколько стоила еда в этот момент:
         // дописали блюдо — «минус 20%» выросли вместе со счётом.
