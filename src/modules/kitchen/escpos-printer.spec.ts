@@ -329,8 +329,8 @@ describe('the kitchen ticket', () => {
     expect(lines[0]).toBe('#11');
     expect(lines[1]).toBe('Table: Table 3');
     // Left, tall and bold, normal width (Lounge Bar, 6 Dec 2026).
-    expect(ticket).toContain('\x1ba0\x1d!\x22\x1bE1#11');
-    expect(ticket).toContain('\x1d!\x11\x1bE1Table: Table 3');
+    expect(ticket).toContain('\x1ba0\x1d!\x11\x1bE1#11');
+    expect(ticket).toContain('\x1d!\x01\x1bE1Table: Table 3');
   });
 
   it('prints the table without its hall — the kitchen wants the table only', () => {
@@ -356,7 +356,7 @@ describe('the kitchen ticket', () => {
     expect(lines).toContain('1 Espresso');
     expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
     // Double height and width, not bold (Lounge Bar, 6 Dec 2026).
-    expect(ticket).toContain('\x1d!\x012 Lemonade\x1d!\x00');
+    expect(ticket).toContain('\n2 Lemonade\n');
     expect(ticket).not.toContain('\x1bE12 Lemonade');
   });
 
@@ -417,7 +417,7 @@ describe('the kitchen ticket', () => {
     });
     const lines = visibleLines(printed);
     const row = lines.indexOf('1 Cheeseburger');
-    // Tall letters keep the full width, so the context fits on one line.
+    // Normal letters keep the full width, so the context fits on one line.
     expect(lines[row + 1]).toBe('  (Business Lunch - Main)');
   });
 
