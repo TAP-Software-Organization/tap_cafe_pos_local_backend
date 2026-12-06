@@ -28,18 +28,26 @@ describe('the one way a new order is made', () => {
     );
   });
 
-  it('has exactly one place in the whole source', () => {
+  // Two places since the order split (6 Dec 2026): a new order, and the part
+  // of an order split off into a new one. Both live in OrdersService.
+  it('lives only in OrdersService: new order and split', () => {
     expect(writers.map((w) => w.path.slice(root.length + 1))).toEqual([
+      join('modules', 'orders', 'orders.service.ts'),
       join('modules', 'orders', 'orders.service.ts'),
     ]);
   });
 
-  it('checks the licence in that place, before the order exists', () => {
-    const text = readFileSync(writers[0].path, 'utf8');
-    const start = text.lastIndexOf('private async insertNewOrder(', writers[0].index);
-    const body = text.slice(start, writers[0].index);
+  it('checks the licence in each place, before the order exists', () => {
+    for (const writer of writers) {
+      const text = readFileSync(writer.path, 'utf8');
+      const start = Math.max(
+        text.lastIndexOf('private async insertNewOrder(', writer.index),
+        text.lastIndexOf('async splitOrder(', writer.index),
+      );
+      const body = text.slice(start, writer.index);
 
-    expect(start).toBeGreaterThan(-1);
-    expect(body).toContain('this.licence.assertNewOrdersOpen(');
+      expect(start).toBeGreaterThan(-1);
+      expect(body).toContain('this.licence.assertNewOrdersOpen(');
+    }
   });
 });
