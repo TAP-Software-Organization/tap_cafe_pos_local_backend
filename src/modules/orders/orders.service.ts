@@ -2141,9 +2141,15 @@ export class OrdersService {
     dto: RequestBillDto = {},
   ) {
     const order = await this.findOwned(orderId, ctx.branchId);
-    if (['CLOSED', 'CANCELLED'].includes(order.orderStatus)) {
+    // A cancelled order has no bill to give. A closed one has been paid, and
+    // the guest who walks back for the paper they did not take — or a
+    // takeaway bag that left without one — gets a copy: the same paper, and
+    // nothing about the order moves (Lounge Bar, 6 Dec 2026: «не могу
+    // напечатать чек второй раз, заказ закрыт»).
+    if (order.orderStatus === 'CANCELLED') {
       httpFail(400, 'This order is already closed');
     }
+    const copyOnly = order.orderStatus === 'CLOSED';
     if (order.items.length === 0) {
       httpFail(400, 'There is nothing to bill for');
     }
@@ -2321,6 +2327,11 @@ export class OrdersService {
         `Bill for order #${order.orderNumber} requested — no receipt printer configured`,
       );
     }
+
+    // A copy of a settled bill is paper only: the request time, the figure
+    // and the billed quantities were written when the order was open, and a
+    // closed order has nobody on the floor waiting to hear it changed.
+    if (copyOnly) return order;
 
     const updated = await this.prisma.$transaction(async (tx) => {
       // Remember what went on this paper, so asking for the rest afterwards

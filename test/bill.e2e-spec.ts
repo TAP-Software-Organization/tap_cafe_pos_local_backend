@@ -94,7 +94,38 @@ describe('requesting the bill', () => {
     expect((await reload(orderId)).billRequestedAt?.getTime()).toBe(stamped?.getTime());
   });
 
-  it('refuses a bill for an order that is already closed', async () => {
+  it('prints a copy of a paid bill and leaves the closed order as it was', async () => {
+    // A takeaway bag that left without its paper: the guest asks again after
+    // paying. The copy is paper only — nothing about the order moves.
+    const orderId = await openOrder();
+    await requestBill(orderId).expect(201);
+    const total = Number((await reload(orderId)).total);
+    await request(fixture.app.getHttpServer())
+      .post(`/orders/${orderId}/payments`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ type: 'CASH', amount: total })
+      .expect(201);
+    const closed = await reload(orderId);
+    expect(closed.orderStatus).toBe('CLOSED');
+    const items = await fixture.prisma.orderItem.findMany({
+      where: { orderId },
+      orderBy: { id: 'asc' },
+    });
+
+    await requestBill(orderId).expect(201);
+    await requestBill(orderId).expect(201);
+
+    const after = await reload(orderId);
+    expect(after.orderStatus).toBe('CLOSED');
+    expect(after.billRequestedAt?.getTime()).toBe(closed.billRequestedAt?.getTime());
+    expect(after.billAmount?.toString()).toBe(closed.billAmount?.toString());
+    expect(after.updatedAt.getTime()).toBe(closed.updatedAt.getTime());
+    expect(
+      await fixture.prisma.orderItem.findMany({ where: { orderId }, orderBy: { id: 'asc' } }),
+    ).toEqual(items);
+  });
+
+  it('prints a copy of a bill that was paid without ever being asked for', async () => {
     const orderId = await openOrder();
     const total = Number((await reload(orderId)).total);
     await request(fixture.app.getHttpServer())
@@ -103,8 +134,11 @@ describe('requesting the bill', () => {
       .send({ type: 'CASH', amount: total })
       .expect(201);
 
-    const res = await requestBill(orderId).expect(400);
-    expect(res.body.message).toMatch(/already closed/i);
+    await requestBill(orderId).expect(201);
+
+    const after = await reload(orderId);
+    expect(after.orderStatus).toBe('CLOSED');
+    expect(after.billRequestedAt).toBeNull();
   });
 
   it('records the request even with no receipt printer wired up', async () => {
@@ -129,7 +163,8 @@ describe('requesting the bill', () => {
       .send({ reason: 'guest left' })
       .expect(201);
 
-    await requestBill(orderId).expect(400);
+    const res = await requestBill(orderId).expect(400);
+    expect(res.body.message).toMatch(/already closed/i);
   });
 
   /// Why an order came off is the only record of what happened — it is kept
