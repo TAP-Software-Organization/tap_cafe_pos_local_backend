@@ -56,6 +56,7 @@ export class AuthGuard implements CanActivate {
 
     this.sameBinding(payload);
     await this.stillHolds(payload);
+    payload.device = deviceOf(request);
     (request as unknown as { context: RequestContext }).context = payload;
     // Never awaited, never throws: presence must not slow or fail a request.
     // The tracker counts only the waiter app's role (the till stays signed in all day).
@@ -147,4 +148,25 @@ export class AuthGuard implements CanActivate {
     }
     return header.slice('Bearer '.length);
   }
+}
+
+/// Какое устройство сделало запрос — для журнала действий. Приложение может
+/// назвать себя заголовком `X-Device` («Касса 2»); иначе пишем адрес в сети
+/// кафе, по нему видно, с какой кассы это было.
+export function deviceOf(request: Request): string | undefined {
+  const named = request.headers['x-device'];
+  const name = Array.isArray(named) ? named[0] : named;
+  // Заголовок HTTP — только ASCII: имя вроде «Касса 2» приложение шлёт
+  // через encodeURIComponent, здесь оно раскодируется.
+  if (name && name.trim()) {
+    let text = name.trim();
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      /* не URI-код — берём как есть */
+    }
+    return text.slice(0, 120);
+  }
+  const ip = (request.ip ?? request.socket?.remoteAddress ?? '').replace(/^::ffff:/, '');
+  return ip ? ip.slice(0, 120) : undefined;
 }

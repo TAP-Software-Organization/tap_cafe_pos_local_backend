@@ -1,3 +1,4 @@
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import {
   BadRequestException,
   ConflictException,
@@ -46,6 +47,7 @@ export class CouriersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
+    private readonly journal: OrderJournalService,
   ) {}
 
   /** The branch's couriers. Active only by default (the assignment picker);
@@ -147,6 +149,7 @@ export class CouriersService {
         orderType: true,
         orderStatus: true,
         sentAt: true,
+        orderNumber: true,
       },
     });
     if (!order) throw new NotFoundException('Order not found');
@@ -187,6 +190,11 @@ export class CouriersService {
       },
     });
 
+    await this.journal.recordAfter(ctx, {
+      action: 'courier.assigned',
+      order: { id: order.id, orderNumber: order.orderNumber },
+      details: { courier: courier.user?.username || courier.user?.phone || null, courierId },
+    });
     await this.announce(order, 'DELIVERY_UPDATED');
     return this.forOrder(ctx, orderId);
   }
@@ -195,7 +203,7 @@ export class CouriersService {
   async unassign(ctx: RequestContext, orderId: string) {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, branchId: ctx.branchId },
-      select: { id: true, branchId: true, tableId: true },
+      select: { id: true, branchId: true, tableId: true, orderNumber: true },
     });
     if (!order) throw new NotFoundException('Order not found');
     const existing = await this.prisma.delivery.findUnique({ where: { orderId } });
@@ -203,6 +211,11 @@ export class CouriersService {
       await this.prisma.delivery.update({
         where: { orderId },
         data: { courierId: null, status: 'REJECTED' },
+      });
+      await this.journal.recordAfter(ctx, {
+        action: 'courier.unassigned',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        details: { courierId: existing.courierId },
       });
       await this.announce(order, 'DELIVERY_UPDATED');
     }

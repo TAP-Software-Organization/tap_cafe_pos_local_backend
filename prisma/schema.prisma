@@ -2576,3 +2576,29 @@ model ReceiptPrinter {
   @@index([branchId], map: "receipt_printers_branch_idx")
   @@map("receipt_printers")
 }
+
+/// Журнал действий по заказам и деньгам: кто принял оплату, кто закрыл, кто
+/// отменил. Строка пишется один раз в той же транзакции, что и действие, и
+/// больше не меняется (APPEND_ONLY на сервере). Без внешних ключей: событие
+/// может приехать раньше заказа, а у событий смены заказа нет.
+model OrderEvent {
+  id          String   @id @db.Uuid
+  branchId    String   @map("branch_id") @db.Uuid
+  orderId     String?  @map("order_id") @db.Uuid
+  orderNumber Int?     @map("order_number")
+  /// Код действия (order.created, payment.captured …). Строка, не enum.
+  action      String   @db.VarChar(64)
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  /// Имя и роль сотрудника на момент действия.
+  actorName   String?  @map("actor_name") @db.VarChar(120)
+  actorRole   String?  @map("actor_role") @db.VarChar(120)
+  /// Откуда: касса (адрес устройства), кабинет, гость, облако.
+  device      String?  @db.VarChar(120)
+  amount      Decimal? @db.Decimal(12, 2)
+  details     Json     @default("{}")
+  occurredAt  DateTime @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  @@index([branchId, occurredAt], map: "order_events_branch_time_idx")
+  @@index([orderId], map: "order_events_order_idx")
+  @@map("order_events")
+}

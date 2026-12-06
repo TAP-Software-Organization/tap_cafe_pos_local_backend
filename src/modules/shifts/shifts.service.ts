@@ -1,3 +1,4 @@
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -8,7 +9,10 @@ import { CloseShiftDto } from './dto/close-shift.dto';
 
 @Injectable()
 export class ShiftsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly journal: OrderJournalService,
+  ) {}
 
   async getCurrentShift(ctx: RequestContext) {
     return this.prisma.shift.findFirst({
@@ -22,12 +26,20 @@ export class ShiftsService {
       httpFail(409, 'A shift is already open for this branch');
     }
     try {
-      return await this.prisma.shift.create({
-        data: {
-          branchId: ctx.branchId,
-          openedBy: ctx.userId,
-          openingCash: dto.openingCash,
-        },
+      return await this.prisma.$transaction(async (tx) => {
+        const shift = await tx.shift.create({
+          data: {
+            branchId: ctx.branchId,
+            openedBy: ctx.userId,
+            openingCash: dto.openingCash,
+          },
+        });
+        await this.journal.record(tx, ctx, {
+          action: 'shift.opened',
+          amount: dto.openingCash,
+          details: { shiftId: shift.id },
+        });
+        return shift;
       });
     } catch (err) {
       // The partial unique index shifts_one_open_per_branch caught a second
@@ -55,15 +67,23 @@ export class ShiftsService {
       httpFail(400, `${unfinishedOrders} order(s) in this shift are still open — pay/close or cancel them first`);
     }
 
-    return this.prisma.shift.update({
-      where: { id: shift!.id },
-      data: {
-        closedBy: ctx.userId,
-        closedAt: new Date(),
-        closingCash: dto.closingCash,
-        notes: dto.notes,
-        status: 'CLOSED',
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const closed = await tx.shift.update({
+        where: { id: shift!.id },
+        data: {
+          closedBy: ctx.userId,
+          closedAt: new Date(),
+          closingCash: dto.closingCash,
+          notes: dto.notes,
+          status: 'CLOSED',
+        },
+      });
+      await this.journal.record(tx, ctx, {
+        action: 'shift.closed',
+        amount: dto.closingCash,
+        details: { shiftId: shift!.id, notes: dto.notes ?? null },
+      });
+      return closed;
     });
   }
 }

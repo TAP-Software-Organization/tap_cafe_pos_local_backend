@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, Money } from '../../common/utils/money';
@@ -55,6 +56,7 @@ export class PaymentsService {
     private readonly tables: TablesService,
     private readonly orders: OrdersService,
     private readonly stock: StockLedgerService,
+    private readonly journal: OrderJournalService,
   ) {}
 
   async listPayments(ctx: RequestContext, orderId: string) {
@@ -120,6 +122,26 @@ export class PaymentsService {
           },
         });
         settled = await this.syncAmountPaid(orderId, tx);
+        const ref = { id: order.id, orderNumber: order.orderNumber };
+        await this.journal.record(tx, ctx, {
+          action: 'payment.captured',
+          order: ref,
+          amount: dto.amount,
+          details: {
+            type: dto.type,
+            ...(dto.givenAmount !== undefined ? { given: Number(dto.givenAmount) } : {}),
+            ...(changeAmount.gt(0) ? { change: Number(changeAmount) } : {}),
+            ...(dto.cardLastFour ? { cardLastFour: dto.cardLastFour } : {}),
+          },
+        });
+        if (settled.closedNow) {
+          await this.journal.record(tx, ctx, {
+            action: 'order.closed',
+            order: ref,
+            amount: order.total,
+            details: { by: 'payment' },
+          });
+        }
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
@@ -231,10 +253,21 @@ export class PaymentsService {
                 refundedAt: new Date(),
               },
             });
+            await this.journal.record(tx, ctx, {
+              action: 'payment.refunded',
+              order: { id: order.id, orderNumber: order.orderNumber },
+              amount: refundable,
+              details: { type: payment.type, paymentId: payment.id, reason: COURIER_RETURN_REASON },
+            });
           }
           await this.syncAmountPaid(orderId, tx);
         }
 
+        await this.journal.record(tx, ctx, {
+          action: 'courier.returned_money',
+          order: { id: order.id, orderNumber: order.orderNumber },
+          details: { notTaken, cancel, failReason: delivery?.failReason ?? null },
+        });
         if (!cancel) return;
         // Same as an ordinary cancel: the promotions this order held are
         // released, and the reason is kept on the order.
@@ -252,6 +285,12 @@ export class PaymentsService {
             cancelledBy: ctx.userId,
             cancelledAt: new Date(),
           },
+        });
+        await this.journal.record(tx, ctx, {
+          action: 'order.cancelled',
+          order: { id: order.id, orderNumber: order.orderNumber },
+          amount: order.total,
+          details: { reason, by: 'courier_returned' },
         });
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
@@ -318,6 +357,16 @@ export class PaymentsService {
           data: { orderStatus: 'DELIVERED' },
         });
         settled = await this.syncAmountPaid(orderId, tx);
+        const ref = { id: order.id, orderNumber: order.orderNumber };
+        await this.journal.record(tx, ctx, { action: 'courier.delivered', order: ref });
+        if (settled.closedNow) {
+          await this.journal.record(tx, ctx, {
+            action: 'order.closed',
+            order: ref,
+            amount: order.total,
+            details: { by: 'delivered' },
+          });
+        }
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
@@ -348,9 +397,17 @@ export class PaymentsService {
       httpFail(400, 'Cannot void a payment on a closed order — issue a refund instead');
     }
 
-    await this.prisma.orderPayment.update({
-      where: { id: paymentId },
-      data: { status: 'VOIDED', voidedAt: new Date() },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.orderPayment.update({
+        where: { id: paymentId },
+        data: { status: 'VOIDED', voidedAt: new Date() },
+      });
+      await this.journal.record(tx, ctx, {
+        action: 'payment.voided',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        amount: payment.amount,
+        details: { type: payment.type, paymentId },
+      });
     });
 
     const { amountPaid } = await this.syncAmountPaid(payment.orderId);
@@ -426,6 +483,15 @@ export class PaymentsService {
         // Refunds are a financial adjustment, not an operational rewind — a
         // CLOSED order stays CLOSED even after a later refund.
         await this.syncAmountPaid(payment.orderId, tx);
+        await this.journal.record(tx, ctx, {
+          action: 'payment.refunded',
+          order: await tx.order.findUnique({
+            where: { id: payment.orderId },
+            select: { id: true, orderNumber: true },
+          }),
+          amount: refundAmount,
+          details: { type: payment.type, paymentId, reason: dto.reason ?? null },
+        });
         return refund;
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
@@ -461,7 +527,8 @@ export class PaymentsService {
       httpFail(400, 'This bill is paid in full — there is nothing to write off');
     }
 
-    const closed = await this.prisma.order.update({
+    const closed = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.order.update({
       where: { id: orderId },
       data: {
         orderStatus: 'CLOSED',
@@ -475,6 +542,16 @@ export class PaymentsService {
             }
           : {}),
       },
+    });
+      await this.journal.record(tx, ctx, {
+        action: isShort ? 'order.written_off' : 'order.closed',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        amount: isShort ? shortfall : order.total,
+        details: isShort
+          ? { reason, total: Number(order.total), paid: Number(order.amountPaid) }
+          : { by: 'close' },
+      });
+      return row;
     });
     // A bill closed short is still a bill: the kitchen cooked it and the food
     // is gone. What the guest did not pay is a write-off of money, not of

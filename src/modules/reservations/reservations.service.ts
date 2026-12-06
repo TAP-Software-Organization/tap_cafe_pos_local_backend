@@ -1,3 +1,4 @@
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -75,6 +76,7 @@ export class ReservationsService {
     private readonly events: OrderEventsService,
     private readonly tables: TablesService,
     private readonly preorders: PreordersService,
+    private readonly journal: OrderJournalService,
   ) {}
 
   /// The book, oldest booking first. Defaults to everything from the start of
@@ -233,6 +235,11 @@ export class ReservationsService {
     // Saying yes to the booking says yes to the food that came with it. The
     // kitchen still waits for the hour.
     await this.preorders.accept(booking);
+    await this.journal.recordAfter(ctx, {
+      action: 'reservation.confirmed',
+      order: booking.order ? { id: booking.order.id, orderNumber: booking.order.orderNumber } : null,
+      details: { reservationId: id, table: booking.table?.name ?? null, guest: booking.customer?.fullName ?? null },
+    });
     await this.announce(confirmed, 'RESERVATION_UPDATED');
     return this.present(await this.findOwned(id, ctx.branchId));
   }
@@ -257,6 +264,11 @@ export class ReservationsService {
     // Food ordered ahead of a booking nobody is coming to is food nobody
     // ordered.
     await this.preorders.cancel(booking, dto.reason ?? 'Бронь отменена');
+    await this.journal.recordAfter(ctx, {
+      action: 'reservation.cancelled',
+      order: booking.order ? { id: booking.order.id, orderNumber: booking.order.orderNumber } : null,
+      details: { reservationId: id, table: booking.table?.name ?? null, guest: booking.customer?.fullName ?? null, reason: dto.reason ?? null },
+    });
     await this.announce(cancelled, 'RESERVATION_UPDATED');
     return this.present(await this.findOwned(id, ctx.branchId));
   }
@@ -284,6 +296,11 @@ export class ReservationsService {
     await this.tables.markOccupied(booking.tableId);
     // They are at the table: the hour has come, whatever the booking said.
     await this.preorders.sendNow(booking);
+    await this.journal.recordAfter(ctx, {
+      action: 'reservation.seated',
+      order: booking.order ? { id: booking.order.id, orderNumber: booking.order.orderNumber } : null,
+      details: { reservationId: id, table: booking.table?.name ?? null, guest: booking.customer?.fullName ?? null },
+    });
     await this.announce(seated, 'RESERVATION_UPDATED');
     return this.present(await this.findOwned(id, ctx.branchId));
   }
@@ -300,6 +317,11 @@ export class ReservationsService {
     });
     await this.releaseTable(booking.tableId);
     await this.preorders.cancel(booking, 'Гость не пришёл');
+    await this.journal.recordAfter(ctx, {
+      action: 'reservation.no_show',
+      order: booking.order ? { id: booking.order.id, orderNumber: booking.order.orderNumber } : null,
+      details: { reservationId: id, table: booking.table?.name ?? null, guest: booking.customer?.fullName ?? null },
+    });
     await this.announce(missed, 'RESERVATION_UPDATED');
     return this.present(missed);
   }

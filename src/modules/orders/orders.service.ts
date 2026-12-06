@@ -65,6 +65,7 @@ import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 import { PublicCreateOrderDto } from './dto/public-create-order.dto';
 import { StockLedgerService } from '../stock/stock-ledger.service';
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import { menuBaseUrl } from '../../common/utils/menu-base-url';
 import {
   deliveryFeeFor,
@@ -320,6 +321,7 @@ export class OrdersService {
     private readonly receiptLogo: ReceiptLogoService,
     private readonly stock: StockLedgerService,
     private readonly licence: LicenceService,
+    private readonly journal: OrderJournalService,
   ) {}
 
   /// Paged, filtered and searched on the server.
@@ -792,6 +794,16 @@ export class OrdersService {
       const withItems = await this.findOwned(created.id, ctx.branchId);
       this.autoPrint.schedule(created.id);
       await this.tables.markOccupied(withItems.tableId);
+      await this.journal.recordAfter(ctx, {
+        action: 'order.created',
+        order: { id: withItems.id, orderNumber: withItems.orderNumber },
+        amount: withItems.total,
+        details: {
+          type: withItems.orderType,
+          table: withItems.tableId,
+          items: briefItems(withItems.items),
+        },
+      });
       await this.notifyOrderChanged(withItems, 'ORDER_UPDATED', withItems);
       if (hold) await this.announceOverride(ctx, hold, withItems.orderNumber);
       return withItems;
@@ -934,6 +946,11 @@ export class OrdersService {
     // A dish added to an order that had been handed over means it has
     // not been handed over any more — even before anyone accepts it.
     await this.syncServedFromItems(order.id);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.items_added',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { round, items: briefItems(updated.items.filter((i) => i.roundNumber === round)) },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -986,6 +1003,11 @@ export class OrdersService {
     // A dish added to an order that had been handed over means it has
     // not been handed over any more — even before anyone accepts it.
     await this.syncServedFromItems(order.id);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.items_added',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { round, items: briefItems(updated.items.filter((i) => i.roundNumber === round)) },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1189,6 +1211,11 @@ export class OrdersService {
       }
     }
 
+    await this.journal.recordAfter(ctx, {
+      action: 'order.item_changed',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { item: briefItems([item])[0], quantity },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CHANGED', {
       ...updated,
       ...changedItem(item),
@@ -1227,6 +1254,12 @@ export class OrdersService {
     await this.prisma.orderItem.delete({ where: { id: itemId } });
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.item_removed',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      amount: item.totalPrice,
+      details: { item: briefItems([item])[0] },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1423,6 +1456,11 @@ export class OrdersService {
 
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.service_added',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { name: service.nameRu ?? service.name },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1505,6 +1543,11 @@ export class OrdersService {
         });
       }
       const note = dto.note?.trim();
+      await this.journal.record(tx, ctx, {
+        action: 'order.services_set',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        details: { serviceChargeIds: [...wanted] },
+      });
       await tx.order.update({
         where: { id: order.id },
         data: { serviceNote: note ? note.slice(0, 400) : null },
@@ -1526,7 +1569,7 @@ export class OrdersService {
 
     const row = await this.prisma.orderServiceCharge.findFirst({
       where: { id: rowId, orderId: order.id },
-      select: { id: true, serviceChargeId: true },
+      select: { id: true, serviceChargeId: true, total: true, nameSnapshot: true, nameRuSnapshot: true },
     });
     if (!row) throw new NotFoundException('Service charge not on this order');
     await this.assertMayWaive(ctx, row.serviceChargeId);
@@ -1534,6 +1577,12 @@ export class OrdersService {
     await this.prisma.orderServiceCharge.delete({ where: { id: row.id } });
     await this.recomputeTotals(order.id);
     const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.service_removed',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      amount: row.total,
+      details: { name: row.nameRuSnapshot ?? row.nameSnapshot },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1673,6 +1722,11 @@ export class OrdersService {
     await this.tables.releaseIfNoActiveOrders(order.tableId);
 
     const moved = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.moved',
+      order: { id: moved.id, orderNumber: moved.orderNumber },
+      details: { from: from.name, to: target!.name },
+    });
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
     if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
@@ -1753,6 +1807,11 @@ export class OrdersService {
     await this.recomputeTotals(order.id);
 
     const changed = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.type_changed',
+      order: { id: changed.id, orderNumber: changed.orderNumber },
+      details: { from: order.orderType, to: dto.orderType },
+    });
     await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
     return changed;
   }
@@ -1826,6 +1885,11 @@ export class OrdersService {
     if (dto.scheduledFor !== undefined && !order.sentAt) this.autoPrint.schedule(order.id);
 
     const changed = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.details_changed',
+      order: { id: changed.id, orderNumber: changed.orderNumber },
+      details: { fields: Object.keys(data) },
+    });
     await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
     return changed;
   }
@@ -1867,6 +1931,12 @@ export class OrdersService {
     }
 
     const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'item.cancel_requested',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      amount: item.totalPrice,
+      details: { item: briefItems([item])[0], reason: dto.reason, note: dto.note ?? null },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCEL_REQUESTED', {
       ...updated,
       ...changedItem(item),
@@ -1917,6 +1987,17 @@ export class OrdersService {
 
     await this.recomputeTotals(orderId);
     const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'item.cancelled',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      amount: item.totalPrice,
+      details: {
+        item: briefItems([item])[0],
+        reason: dto.reason ?? item.cancelReason ?? 'OTHER',
+        note: dto.note ?? item.cancelNote ?? null,
+        chargeGuest: dto.chargeGuest,
+      },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCELLED', {
       ...updated,
       ...changedItem(item),
@@ -1947,6 +2028,11 @@ export class OrdersService {
     });
 
     const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'item.cancel_rejected',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { item: briefItems([item])[0] },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -1987,6 +2073,10 @@ export class OrdersService {
     // order transition the waiter/cashier is waiting on.
     this.kitchen.printOrderTickets(updated).catch(() => undefined);
 
+    await this.journal.recordAfter(ctx, {
+      action: 'order.sent_to_kitchen',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -2346,6 +2436,12 @@ export class OrdersService {
           });
         }
       }
+      await this.journal.record(tx, ctx, {
+        action: order.billRequestedAt ? 'order.bill_reprinted' : 'order.bill_printed',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        amount: selection.total,
+        details: { lines: selection.lines.length },
+      });
       return tx.order.update({
         where: { id: order.id },
         data: {
@@ -2474,6 +2570,10 @@ export class OrdersService {
       },
       include: ORDER_INCLUDE,
     });
+    await this.journal.recordAfter(ctx, {
+      action: 'order.served',
+      order: { id: served.id, orderNumber: served.orderNumber },
+    });
     await this.notifyOrderChanged(served, 'ORDER_UPDATED', served);
     return served;
   }
@@ -2511,6 +2611,12 @@ export class OrdersService {
       // opposite movement, never an edit of the first (R10). An order that
       // never closed deducted nothing, and this finds nothing to undo.
       await this.stock.returnForOrder(tx, order.id);
+      await this.journal.record(tx, ctx, {
+        action: 'order.cancelled',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        amount: order.total,
+        details: { reason: dto.reason, ...(internal ? { by: 'system' } : {}) },
+      });
       return tx.order.update({
         where: { id: order.id },
         data: {
@@ -2623,6 +2729,10 @@ export class OrdersService {
           where: { orderId: order.id, lockedAt: null, cancelledAt: null },
           data: { lockedAt: new Date() },
         });
+        await this.journal.record(tx, ctx, {
+          action: 'order.accepted',
+          order: { id: order.id, orderNumber: order.orderNumber },
+        });
         return tx.order.update({
           where: { id: order.id },
           data: { orderStatus: 'OPEN', servedBy: ctx.userId },
@@ -2698,6 +2808,11 @@ export class OrdersService {
     // out of READY — the floor was being told the food was up while a new
     // dish sat unmade.
     await this.kitchen.syncOrderStatusFromItems(orderId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.pending_accepted',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      details: { items: briefItems(waiting) },
+    });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
   }
@@ -2759,6 +2874,11 @@ export class OrdersService {
     });
     await this.recomputeTotals(orderId);
 
+    await this.journal.recordAfter(ctx, {
+      action: 'order.pending_rejected',
+      order: { id: order.id, orderNumber: order.orderNumber },
+      details: { items: briefItems(chosen) },
+    });
     const updated = await this.findOwned(orderId, ctx.branchId);
     // Первый заказ гостя, снятый целиком, не должен оставаться пустой
     // строчкой на столе: платить не за что, кухне нечего готовить, стол
@@ -2923,6 +3043,13 @@ export class OrdersService {
     // Its own type, not ORDER_UPDATED: that one also fires on the waiter's own
     // edits, so reusing it would light up their table every time they added a
     // dish themselves. This says specifically "the guest ordered more".
+    await this.journal.recordAfter(null, {
+      action: isNew ? 'order.created' : 'order.items_added',
+      order: { id: created.id, orderNumber: created.orderNumber },
+      details: { round, items: briefItems(created.items.filter((i) => i.roundNumber === round)) },
+      branchId,
+      device: 'guest',
+    });
     await this.notifyOrderChanged(
       created,
       isNew ? 'NEW_ORDER_PENDING' : 'GUEST_ITEMS_ADDED',
@@ -4019,4 +4146,24 @@ export class OrdersService {
       httpFail(400, message);
     }
   }
+}
+
+/// Блюда для журнала действий: по-русски, с порцией, сколько.
+function briefItems(
+  items: readonly {
+    nameSnapshot: string;
+    nameRuSnapshot?: string | null;
+    variantName?: string | null;
+    variantNameRu?: string | null;
+    quantity: number;
+  }[],
+) {
+  return items.map((i) => {
+    const portion = i.variantNameRu ?? i.variantName;
+    return {
+      name: i.nameRuSnapshot ?? i.nameSnapshot,
+      qty: i.quantity,
+      ...(portion ? { portion } : {}),
+    };
+  });
 }
