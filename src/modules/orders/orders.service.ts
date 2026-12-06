@@ -14,6 +14,7 @@ import { AppliedService, priceOrder } from './order-pricing';
 import { SetServiceChargesDto } from './dto/order-service-charge.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
+import { SplitOrderDto } from './dto/split-order.dto';
 import { PublicQuoteDto } from './dto/public-quote.dto';
 import {
   AppliedPromotion,
@@ -94,6 +95,10 @@ const APPENDABLE_STATUSES = [
   'READY',
   'SERVED',
 ];
+/// An order can be split while it is in service and nobody has paid on it.
+/// PENDING is left out: a guest's order nobody has accepted is not the
+/// till's to cut up yet.
+const SPLITTABLE_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY', 'SERVED'];
 /// Items can be marked served once the order is live in service — not while
 /// it's still a draft/pending, cancelled, or closed.
 const SERVEABLE_STATUSES = [
@@ -1251,24 +1256,27 @@ export class OrdersService {
   ///
   /// Снимок берётся тот же, что у услуги, поставленной руками: подорожавшая
   /// завтра услуга не должна переписать сегодняшний счёт.
-  private async attachAutoServices(order: {
-    id: string;
-    branchId: string;
-    orderType: string;
-    tableId: string | null;
-  }): Promise<void> {
+  private async attachAutoServices(
+    order: {
+      id: string;
+      branchId: string;
+      orderType: string;
+      tableId: string | null;
+    },
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<void> {
     if (order.orderType !== 'DINE_IN') return;
 
     const hallId = order.tableId
       ? (
-          await this.prisma.diningTable.findUnique({
+          await db.diningTable.findUnique({
             where: { id: order.tableId },
             select: { hallId: true },
           })
         )?.hallId ?? null
       : null;
 
-    const services = await this.prisma.serviceCharge.findMany({
+    const services = await db.serviceCharge.findMany({
       where: {
         branchId: order.branchId,
         isAuto: true,
@@ -1290,7 +1298,7 @@ export class OrdersService {
     // должен приносить вторые пятнадцать процентов.
     const already = new Set(
       (
-        await this.prisma.orderServiceCharge.findMany({
+        await db.orderServiceCharge.findMany({
           where: { orderId: order.id },
           select: { serviceChargeId: true },
         })
@@ -1299,7 +1307,7 @@ export class OrdersService {
 
     for (const service of services) {
       if (already.has(service.id)) continue;
-      await this.prisma.orderServiceCharge.create({
+      await db.orderServiceCharge.create({
         data: {
           orderId: order.id,
           serviceChargeId: service.id,
@@ -1674,6 +1682,277 @@ export class OrdersService {
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
     if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
+  }
+
+  /**
+   * Вынести часть заказа в новый заказ.
+   *
+   * Заказ ушедших гостей забыли закрыть, и новые гости за тем же столом
+   * дозаказали поверх него — один счёт на две компании. Выбранные строки
+   * (целые или частью количества) уходят в новый заказ, и у каждой компании
+   * свой счёт.
+   *
+   * Новый заказ не может сесть за тот же стол: на столе живёт один заказ
+   * (`orders_one_active_per_table`, одинаковый на боксе и в облаке). Поэтому
+   * он встаёт за свободный стол, если кассир его назвал, или остаётся без
+   * стола — с пометкой, откуда он взят, и с автоуслугами того стола, за
+   * которым гости сидели (10% кабины не теряются оттого, что строка
+   * переехала).
+   *
+   * Кухне ничего не печатается заново: строки переезжают со своими
+   * отметками «напечатано», «готовится», «готово», «подано». Всё — одна
+   * транзакция: номер, строки, услуги и пересчёт обоих заказов.
+   */
+  async splitOrder(ctx: RequestContext, orderId: string, dto: SplitOrderDto) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, SPLITTABLE_STATUSES, 'Only a live order can be split');
+    if (order.orderType === 'DELIVERY') {
+      httpFail(400, 'A delivery cannot be split');
+    }
+    if (money(order.amountPaid).gt(0)) {
+      httpFail(400, 'This order already has money on it — void the payment before splitting');
+    }
+    if (order.tableId) await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    // Что берём: строки этого заказа, живые, не больше, чем в них есть.
+    const live = order.items.filter((i) => i.cancelledAt === null && i.kitchenStatus !== 'CANCELLED');
+    const byId = new Map(live.map((i) => [i.id, i]));
+    const seen = new Set<string>();
+    const picks: { item: (typeof live)[number]; quantity: number }[] = [];
+    for (const line of dto.lines) {
+      const item = byId.get(line.itemId);
+      if (!item) httpFail(400, 'That dish is not on this order, or was cancelled');
+      if (seen.has(line.itemId)) httpFail(400, 'The same dish is picked twice');
+      seen.add(line.itemId);
+      if (line.quantity > item!.quantity) {
+        httpFail(400, `Only ${item!.quantity} of "${item!.nameSnapshot}" are on the order`);
+      }
+      picks.push({ item: item!, quantity: line.quantity });
+    }
+    const leftBehind = live.reduce((n, i) => n + i.quantity, 0) -
+      picks.reduce((n, p) => n + p.quantity, 0);
+    if (leftBehind <= 0) {
+      httpFail(400, 'Nothing would be left on this order — move the table instead');
+    }
+
+    // Куда: свободный стол или без стола.
+    let target: { id: string; name: string } | null = null;
+    if (dto.tableId) {
+      if (order.orderType !== 'DINE_IN') httpFail(400, 'Only a dine-in order goes to a table');
+      const table = await this.prisma.diningTable.findUnique({
+        where: { id: dto.tableId },
+        include: { hall: true },
+      });
+      if (!table || table.hall.branchId !== ctx.branchId) {
+        httpFail(400, 'tableId does not belong to this branch');
+      }
+      if (table!.parentTableId) httpFail(400, 'That table is joined to another one');
+      const busy = await this.prisma.order.count({
+        where: { tableId: table!.id, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
+      });
+      if (busy > 0) httpFail(400, `"${table!.name}" already has an open bill`);
+      target = { id: table!.id, name: table!.name };
+    }
+
+    const shift = await this.prisma.shift.findFirst({
+      where: { branchId: ctx.branchId, status: 'OPEN' },
+    });
+    if (!shift) httpFail(400, 'No open shift — open a shift before splitting an order');
+    this.licence.assertNewOrdersOpen(shift!);
+
+    const fromTable = order.tableId
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: order.tableId },
+          select: { name: true },
+        })
+      : null;
+    const origin = fromTable
+      ? `Отделён от №${order.orderNumber} (${fromTable.name})`
+      : `Отделён от №${order.orderNumber}`;
+
+    const newId = await this.prisma.$transaction(
+      async (tx) => {
+        const orderNumber = await this.nextOrderNumber(tx, shift!.id);
+        const created = await tx.order.create({
+          data: {
+            tenantId: order.tenantId,
+            branchId: order.branchId,
+            shiftId: shift!.id,
+            orderNumber,
+            orderType: order.orderType,
+            tableId: target?.id ?? null,
+            // Заказ живёт там же, где жил исходный: кухня его уже знает.
+            orderStatus: order.orderStatus,
+            sentAt: order.sentAt,
+            readyAt: order.readyAt,
+            servedAt: order.servedAt,
+            customerName: order.customerName,
+            customerPhone: order.customerPhone,
+            note: target ? origin : `${origin}. Без стола`,
+            createdBy: ctx.userId,
+            servedBy: order.servedBy,
+          },
+        });
+
+        for (const { item, quantity } of picks) {
+          if (quantity === item.quantity) {
+            // Целиком — строка просто меняет заказ; её добавки и слоты едут с ней.
+            await tx.orderItem.update({
+              where: { id: item.id },
+              data: { orderId: created.id },
+            });
+            continue;
+          }
+          // Частью — строка делится надвое.
+          const rest = item.quantity - quantity;
+          await tx.orderItem.update({
+            where: { id: item.id },
+            data: {
+              quantity: rest,
+              totalPrice: round2(money(item.unitPrice).mul(rest)),
+              billedQuantity: Math.min(item.billedQuantity, rest),
+            },
+          });
+          await this.copyItemInto(tx, item, created.id, quantity);
+        }
+
+        // Процентные услуги исходного заказа — скидка «минус 10%», ручной
+        // сервис — относятся к еде, а не к компании: идут и в новый заказ.
+        // Фиксированные остаются, где были.
+        const percent = await tx.orderServiceCharge.findMany({
+          where: { orderId: order.id, chargeType: 'PERCENT' },
+        });
+        for (const s of percent) {
+          await tx.orderServiceCharge.create({
+            data: {
+              orderId: created.id,
+              serviceChargeId: s.serviceChargeId,
+              nameSnapshot: s.nameSnapshot,
+              nameRuSnapshot: s.nameRuSnapshot,
+              nameTmSnapshot: s.nameTmSnapshot,
+              nameTrSnapshot: s.nameTrSnapshot,
+              direction: s.direction,
+              chargeType: s.chargeType,
+              amount: s.amount,
+              createdBy: s.createdBy,
+            },
+          });
+        }
+        // Автоуслуги — того стола, куда встал заказ, или того, за которым
+        // гости сидели, если стола нет.
+        await this.attachAutoServices(
+          {
+            id: created.id,
+            branchId: order.branchId,
+            orderType: order.orderType,
+            tableId: target?.id ?? order.tableId,
+          },
+          tx,
+        );
+
+        await this.recomputeTotalsIn(tx, order.id);
+        await this.recomputeTotalsIn(tx, created.id);
+        return created.id;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    // Статус каждого — по его строкам: у исходного могли уехать все
+    // готовящиеся блюда.
+    await this.kitchen.syncOrderStatusFromItems(order.id);
+    await this.kitchen.syncOrderStatusFromItems(newId);
+    if (target) await this.tables.markOccupied(target.id);
+
+    const source = await this.findOwned(order.id, ctx.branchId);
+    const split = await this.findOwned(newId, ctx.branchId);
+    await this.notifyOrderChanged(source, 'ORDER_UPDATED', source);
+    await this.notifyOrderChanged(split, 'ORDER_UPDATED', split);
+    return { source, split };
+  }
+
+  /// Копия строки заказа с другим количеством — со всеми добавками, слотами
+  /// комбо и их опциями, и с теми же кухонными отметками.
+  private async copyItemInto(
+    tx: Prisma.TransactionClient,
+    item: Prisma.OrderItemGetPayload<{
+      include: { extras: true; comboSlots: { include: { options: { include: { extras: true } } } } };
+    }>,
+    orderId: string,
+    quantity: number,
+  ) {
+    await tx.orderItem.create({
+      data: {
+        orderId,
+        itemType: item.itemType,
+        dishId: item.dishId,
+        comboId: item.comboId,
+        kitchenStationId: item.kitchenStationId,
+        nameSnapshot: item.nameSnapshot,
+        nameRuSnapshot: item.nameRuSnapshot,
+        nameTmSnapshot: item.nameTmSnapshot,
+        priceSnapshot: item.priceSnapshot,
+        imageIdSnapshot: item.imageIdSnapshot,
+        quantity,
+        unitPrice: item.unitPrice,
+        totalPrice: round2(money(item.unitPrice).mul(quantity)),
+        note: item.note,
+        kitchenStatus: item.kitchenStatus,
+        kitchenStartedAt: item.kitchenStartedAt,
+        kitchenReadyAt: item.kitchenReadyAt,
+        served: item.served,
+        servedAt: item.servedAt,
+        roundNumber: item.roundNumber,
+        billedQuantity: Math.max(0, item.billedQuantity - (item.quantity - quantity)),
+        sortOrder: item.sortOrder,
+        lockedAt: item.lockedAt,
+        printedAt: item.printedAt,
+        cancelRequestedAt: item.cancelRequestedAt,
+        cancelRequestedBy: item.cancelRequestedBy,
+        createdAt: item.createdAt,
+        variantId: item.variantId,
+        variantName: item.variantName,
+        variantNameRu: item.variantNameRu,
+        variantNameTm: item.variantNameTm,
+        variantNameTr: item.variantNameTr,
+        variantPriceDelta: item.variantPriceDelta,
+        extras: {
+          create: item.extras.map((e) => ({
+            extraId: e.extraId,
+            nameSnapshot: e.nameSnapshot,
+            nameRuSnapshot: e.nameRuSnapshot,
+            nameTmSnapshot: e.nameTmSnapshot,
+            priceDelta: e.priceDelta,
+          })),
+        },
+        comboSlots: {
+          create: item.comboSlots.map((slot) => ({
+            comboSlotId: slot.comboSlotId,
+            nameSnapshot: slot.nameSnapshot,
+            nameRuSnapshot: slot.nameRuSnapshot,
+            nameTmSnapshot: slot.nameTmSnapshot,
+            options: {
+              create: slot.options.map((o) => ({
+                dishId: o.dishId,
+                nameSnapshot: o.nameSnapshot,
+                nameRuSnapshot: o.nameRuSnapshot,
+                nameTmSnapshot: o.nameTmSnapshot,
+                priceDelta: o.priceDelta,
+                pick: o.pick,
+                extras: {
+                  create: o.extras.map((e) => ({
+                    extraId: e.extraId,
+                    nameSnapshot: e.nameSnapshot,
+                    nameRuSnapshot: e.nameRuSnapshot,
+                    nameTmSnapshot: e.nameTmSnapshot,
+                    priceDelta: e.priceDelta,
+                  })),
+                },
+              })),
+            },
+          })),
+        },
+      },
+    });
   }
 
   /**
@@ -3696,7 +3975,17 @@ export class OrdersService {
 
   private async recomputeTotals(orderId: string) {
     await this.prisma.$transaction(
-      async (tx) => {
+      (tx) => this.recomputeTotalsIn(tx, orderId),
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  /// The body of [recomputeTotals], on a transaction the caller already has —
+  /// so a change that moves lines between two orders can reprice both before
+  /// anybody sees either.
+  private async recomputeTotalsIn(tx: Prisma.TransactionClient, orderId: string) {
+    {
+      {
         const order = await tx.order.findUniqueOrThrow({
           where: { id: orderId },
           include: { items: true },
@@ -3823,9 +4112,8 @@ export class OrdersService {
             updatedAt: new Date(),
           },
         });
-      },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-    );
+      }
+    }
   }
 
   // ---------------------------------------------------------------------

@@ -22,6 +22,7 @@ import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { UpdateOrderDetailsDto } from './dto/update-order-details.dto';
+import { SplitOrderDto } from './dto/split-order.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
@@ -242,6 +243,24 @@ export class OrdersController {
     @Body() dto: MoveOrderDto,
   ) {
     return this.ordersService.moveToTable(ctx, id, dto);
+  }
+
+  @Post(':id/split')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Take some lines out into a new order of their own',
+    description:
+      'For a table where new guests ordered on top of a bill nobody closed. The picked lines ' +
+      '(whole, or part of a line) go to a new order — at a free table if one is named, else ' +
+      'with no table — with their kitchen state, so nothing prints again. Refused on a paid, ' +
+      'closed, cancelled or delivery order, and when nothing would be left behind.',
+  })
+  splitOrder(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SplitOrderDto,
+  ) {
+    return this.ordersService.splitOrder(ctx, id, dto);
   }
 
   @Post(':id/items/:itemId/cancel-request')
