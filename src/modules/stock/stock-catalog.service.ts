@@ -11,6 +11,7 @@ import {
   SetRecipeDto,
   UpdateProductDto,
 } from './dto/stock-catalog.dto';
+import { resolveNet, wasteOf, yieldOf, type IncomingLine } from './recipe-net';
 import { StockAvailabilityService } from './stock-availability.service';
 
 const ZERO = new Prisma.Decimal(0);
@@ -75,6 +76,7 @@ export class StockCatalogService {
         baseUnit: dto.baseUnit,
         minQty: dto.minQty ?? null,
         plannedYield: dto.plannedYield ?? null,
+        wastePercent: dto.wastePercent ?? null,
       },
       include: { units: true },
     });
@@ -91,6 +93,8 @@ export class StockCatalogService {
         baseUnit: dto.baseUnit,
         minQty: dto.minQty ?? null,
         plannedYield: dto.plannedYield ?? null,
+        // An older screen does not send it — leave the typical waste alone.
+        ...(dto.wastePercent === undefined ? {} : { wastePercent: dto.wastePercent }),
         ...(dto.isActive === undefined ? {} : { isActive: dto.isActive }),
       },
       include: { units: true },
@@ -265,18 +269,30 @@ export class StockCatalogService {
     const costs = await this.averageCosts(branchId);
     const products = await this.prisma.stockProduct.findMany({
       where: { id: { in: lines.map((l) => l.productId) } },
-      select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true },
+      select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true, wastePercent: true },
     });
     const byId = new Map(products.map((p) => [p.id, p]));
+    // Выход блюда — сумма нетто (граммы и миллилитры вместе, штуки отдельно).
+    const yieldByUnit = { G: ZERO, ML: ZERO, PCS: ZERO } as Record<string, Prisma.Decimal>;
+    for (const l of lines) {
+      const unit = byId.get(l.productId)?.baseUnit;
+      if (unit) yieldByUnit[unit] = yieldByUnit[unit].add(yieldOf(l));
+    }
     return {
       ownerKind,
       ownerId,
       lines: lines.map((l) => ({
         ...l,
+        wastePercent: wasteOf(l),
         product: byId.get(l.productId) ?? null,
+        // Себестоимость — по брутто: платят за то, что сняли с полки.
         cost: (costs.get(l.productId) ?? ZERO).mul(l.grossQty),
       })),
       cost: lines.reduce((sum, l) => sum.add((costs.get(l.productId) ?? ZERO).mul(l.grossQty)), ZERO),
+      yield: {
+        grams: yieldByUnit.G.add(yieldByUnit.ML),
+        pieces: yieldByUnit.PCS,
+      },
     };
   }
 
@@ -312,6 +328,7 @@ export class StockCatalogService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const nets = await this.netsFor(tx, branchId, dto.ownerKind, dto.ownerId, dto.lines);
       await tx.stockRecipeLine.deleteMany({
         where: { branchId, ownerKind: dto.ownerKind, ownerId: dto.ownerId },
       });
@@ -323,6 +340,7 @@ export class StockCatalogService {
             ownerId: dto.ownerId,
             productId: line.productId,
             grossQty: line.grossQty,
+            netQty: nets.get(line.productId) ?? null,
           },
         });
       }
@@ -331,6 +349,36 @@ export class StockCatalogService {
     // the branch can still make.
     this.availability.invalidate(branchId);
     return this.getRecipe(branchId, dto.ownerKind, dto.ownerId);
+  }
+
+  /**
+   * The net each line of a recipe is saved with (see recipe-net.ts).
+   *
+   * Read before the old lines are deleted: a client that sends only gross —
+   * the cashier app, an older cabinet — must not wipe the net a cook typed.
+   */
+  async netsFor(
+    tx: Prisma.TransactionClient,
+    branchId: string,
+    ownerKind: string,
+    ownerId: string | null,
+    lines: IncomingLine[],
+  ): Promise<Map<string, Prisma.Decimal | null>> {
+    const previous = ownerId
+      ? await tx.stockRecipeLine.findMany({
+          where: { branchId, ownerKind: ownerKind as $Enums.StockRecipeOwner, ownerId },
+          select: { productId: true, grossQty: true, netQty: true },
+        })
+      : [];
+    const before = new Map(previous.map((l) => [l.productId, l]));
+    const products = await tx.stockProduct.findMany({
+      where: { branchId, id: { in: lines.map((l) => l.productId) } },
+      select: { id: true, wastePercent: true },
+    });
+    const waste = new Map(products.map((p) => [p.id, p.wastePercent]));
+    return new Map(
+      lines.map((l) => [l.productId, resolveNet(l, before.get(l.productId), waste.get(l.productId))]),
+    );
   }
 
   /**
