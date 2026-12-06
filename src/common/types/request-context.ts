@@ -12,4 +12,8 @@ export interface RequestContext {
   /// existed — both are let through, because there is nothing to disagree
   /// with. The first bind after that settles it for good.
   bnd?: string;
+  /// Откуда пришёл запрос — для журнала действий: заголовок `X-Device`, если
+  /// приложение его шлёт, иначе адрес устройства в сети кафе. Не из токена:
+  /// AuthGuard ставит его на каждый запрос.
+  device?: string;
 }

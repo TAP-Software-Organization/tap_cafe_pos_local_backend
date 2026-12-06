@@ -1,3 +1,4 @@
+import { OrderJournalService } from '../order-journal/order-journal.service';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -117,6 +118,7 @@ export class TablesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
+    private readonly journal: OrderJournalService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -321,6 +323,10 @@ export class TablesService {
     });
     for (const id of ids) this.realtime.notifyTableStatus(id, head.status);
     this.realtime.notifyTableStatus(headId, head.status);
+    await this.journal.recordAfter(ctx, {
+      action: 'tables.joined',
+      details: { head: head.name, headId, tableIds: ids },
+    });
 
     return this.tableWithJoined(headId);
   }
@@ -344,6 +350,10 @@ export class TablesService {
     }
 
     await this.releaseJoined(wanted.map((t) => t.id));
+    await this.journal.recordAfter(ctx, {
+      action: 'tables.split',
+      details: { headId, tableIds: wanted.map((t) => t.id) },
+    });
     return this.tableWithJoined(headId);
   }
 
