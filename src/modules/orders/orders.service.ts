@@ -215,6 +215,34 @@ function withItemStatus<
   };
 }
 
+/// Имена тех, кто добавил подзаказ и кто закрыл заказ.
+///
+/// Колонки `added_by` и `closed_by` держат id сотрудника; касса показывает
+/// имя. Одним запросом на весь ответ, а не на каждый заказ. У строк, взятых
+/// до этих колонок, автора нет — имя null, и касса его не рисует.
+async function withAuthorNames<
+  T extends { closedBy: string | null; items: { addedBy: string | null }[] },
+>(prisma: PrismaService, orders: T[]) {
+  const ids = new Set<string>();
+  for (const order of orders) {
+    if (order.closedBy) ids.add(order.closedBy);
+    for (const item of order.items) if (item.addedBy) ids.add(item.addedBy);
+  }
+  const users = ids.size
+    ? await prisma.user.findMany({
+        where: { id: { in: [...ids] } },
+        select: { id: true, username: true, phone: true },
+      })
+    : [];
+  const names = new Map(users.map((u) => [u.id, u.username ?? u.phone]));
+  const nameOf = (id: string | null) => (id ? names.get(id) ?? null : null);
+  return orders.map((order) => ({
+    ...order,
+    closedByName: nameOf(order.closedBy),
+    items: order.items.map((item) => ({ ...item, addedByName: nameOf(item.addedBy) })),
+  }));
+}
+
 /// A Json column as the receipt builder wants it.
 ///
 /// Checked by the DTO on the way in and stored as JSON; a row from before
@@ -467,7 +495,7 @@ export class OrdersService {
     }
 
     return {
-      items: items.map(withItemStatus),
+      items: await withAuthorNames(this.prisma, items.map(withItemStatus)),
       total,
       page: safePage,
       limit,
@@ -782,9 +810,9 @@ export class OrdersService {
       for (const [index, item] of dto.items.entries()) {
         const quantity = item.quantity ?? 1;
         if (item.itemType === 'DISH') {
-          await this.addDishItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index);
+          await this.addDishItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index, ctx.userId);
         } else {
-          await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index);
+          await this.addComboItem(ctx.branchId, created.id, item, quantity, acceptedAt, 1, index, ctx.userId);
         }
       }
       // До пересчёта: автоуслуги — часть суммы, а не приписка к ней.
@@ -928,6 +956,7 @@ export class OrdersService {
         acceptedAt,
         round,
         sort,
+        ctx.userId,
       );
     } else {
       await this.addComboItem(
@@ -938,6 +967,7 @@ export class OrdersService {
         acceptedAt,
         round,
         sort,
+        ctx.userId,
       );
     }
 
@@ -984,6 +1014,7 @@ export class OrdersService {
           acceptedAt,
           round,
           sort + index,
+          ctx.userId,
         );
       } else {
         await this.addComboItem(
@@ -994,6 +1025,7 @@ export class OrdersService {
           acceptedAt,
           round,
           sort + index,
+          ctx.userId,
         );
       }
     }
@@ -2194,11 +2226,22 @@ export class OrdersService {
       httpFail(400, 'This line is already waiting for a cashier');
     }
 
+    // Убранное официантом блюдо сразу уходит со счёта (правка Lounge Bar,
+    // 6 дек 2026). Раньше строка висела в счёте, пока кассир не решит
+    // «брать с гостя или нет», — и гость видел в итоге блюдо, которое ему
+    // уже не несут. Теперь строка снята и не оплачивается; поля запроса
+    // остаются, чтобы касса видела, кто и почему убрал. «Всё равно взять»
+    // за уже приготовленное — отдельное действие кассира
+    // ([settleItemCancel] с chargeGuest: true), не по умолчанию.
+    const now = new Date();
     await this.prisma.orderItem.update({
       where: { id: itemId },
       data: {
-        cancelRequestedAt: new Date(),
+        cancelRequestedAt: now,
         cancelRequestedBy: ctx.userId,
+        cancelledAt: now,
+        cancelledBy: ctx.userId,
+        chargeGuest: false,
         cancelReason: dto.reason,
         cancelNote: dto.note,
       },
@@ -2209,6 +2252,7 @@ export class OrdersService {
       await this.kitchen.printCancelTicket(order, item, dto.reason, dto.note);
     }
 
+    await this.recomputeTotals(orderId);
     const updated = await this.findOwned(orderId, ctx.branchId);
     await this.journal.recordAfter(ctx, {
       action: 'item.cancel_requested',
@@ -2240,6 +2284,27 @@ export class OrdersService {
 
     const item = order.items.find((i) => i.id === itemId);
     if (!item) throw new NotFoundException('Order item not found');
+
+    // Строку уже снял официант — со счёта она ушла сама. Кассир здесь
+    // только решает, брать ли с гостя за уже приготовленное: меняется
+    // chargeGuest, кухне второй стоп-талон не нужен.
+    if (item.cancelledAt && item.cancelRequestedAt) {
+      await this.prisma.orderItem.update({
+        where: { id: itemId },
+        data: {
+          chargeGuest: dto.chargeGuest,
+          cancelReason: dto.reason ?? item.cancelReason ?? 'OTHER',
+          cancelNote: dto.note ?? item.cancelNote,
+        },
+      });
+      await this.recomputeTotals(orderId);
+      const updated = await this.findOwned(orderId, ctx.branchId);
+      await this.notifyOrderChanged(updated, 'ORDER_ITEM_CANCELLED', {
+        ...updated,
+        ...changedItem(item),
+      });
+      return updated;
+    }
     if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
 
     await this.prisma.orderItem.update({
@@ -2289,22 +2354,34 @@ export class OrdersService {
   /// The stop ticket has already gone to the kitchen by this point, so this
   /// clears the request rather than undoing it; whoever decided has to tell
   /// the kitchen to carry on.
+  ///
+  /// Строку, которую официант уже снял со счёта, это возвращает в счёт.
+  /// Строку, снятую самим кассиром (без запроса официанта), — нет.
   async rejectItemCancel(ctx: RequestContext, orderId: string, itemId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     const item = order.items.find((i) => i.id === itemId);
     if (!item) throw new NotFoundException('Order item not found');
-    if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
-    if (!item.cancelRequestedAt) httpFail(400, 'Nothing was requested for this line');
+    if (!item.cancelRequestedAt) {
+      if (item.cancelledAt) httpFail(400, 'This line is already cancelled');
+      httpFail(400, 'Nothing was requested for this line');
+    }
+    if (item.cancelledAt) {
+      this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for changes');
+    }
 
     await this.prisma.orderItem.update({
       where: { id: itemId },
       data: {
         cancelRequestedAt: null,
         cancelRequestedBy: null,
+        cancelledAt: null,
+        cancelledBy: null,
+        chargeGuest: false,
         cancelReason: null,
         cancelNote: null,
       },
     });
+    if (item.cancelledAt) await this.recomputeTotals(orderId);
 
     const updated = await this.findOwned(orderId, ctx.branchId);
     await this.journal.recordAfter(ctx, {
@@ -3047,7 +3124,7 @@ export class OrdersService {
     }
     // Accepting is what makes a guest's order the kitchen's business.
     this.autoPrint.schedule(accepted.id);
-    const decorated = withItemStatus(accepted);
+    const [decorated] = await withAuthorNames(this.prisma, [withItemStatus(accepted)]);
     await this.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
     return decorated;
   }
@@ -3783,6 +3860,9 @@ export class OrdersService {
     acceptedAt: Date | null,
     roundNumber = 1,
     sortOrder = 0,
+    /// Кто добавил строку — сотрудник, на чьём устройстве её внесли. Гость
+    /// с сайта или стола — null.
+    addedBy: string | null = null,
   ) {
     const { dish, extras, variant, unitPrice } = await this.priceDishLine(branchId, dto);
 
@@ -3792,6 +3872,7 @@ export class OrdersService {
         roundNumber,
         sortOrder,
         lockedAt: acceptedAt,
+        addedBy,
         itemType: 'DISH',
         dishId: dish.id,
         kitchenStationId: dish.kitchenStationId,
@@ -3832,6 +3913,9 @@ export class OrdersService {
     acceptedAt: Date | null,
     roundNumber = 1,
     sortOrder = 0,
+    /// Кто добавил строку — сотрудник, на чьём устройстве её внесли. Гость
+    /// с сайта или стола — null.
+    addedBy: string | null = null,
   ) {
     if (!dto.comboId) httpFail(400, 'comboId is required for a COMBO item');
     const { slotBuilds, unitPrice, basePrice, comboNames, imageId } = await this.buildComboSlots(
@@ -3846,6 +3930,7 @@ export class OrdersService {
         roundNumber,
         sortOrder,
         lockedAt: acceptedAt,
+        addedBy,
         itemType: 'COMBO',
         comboId: dto.comboId,
         ...nameSnapshots(comboNames),
@@ -4362,7 +4447,9 @@ export class OrdersService {
     // them the waiter app read every line as PENDING and could not tell a
     // refused dish from a waiting one — this was the only endpoint returning
     // the raw row.
-    return order && withItemStatus(order);
+    if (!order) return null;
+    const [named] = await withAuthorNames(this.prisma, [withItemStatus(order)]);
+    return named;
   }
 
   private async findOwned(id: string, branchId: string) {
@@ -4370,7 +4457,8 @@ export class OrdersService {
     if (!order || order.branchId !== branchId) {
       throw new NotFoundException('Order not found');
     }
-    return withItemStatus(order);
+    const [named] = await withAuthorNames(this.prisma, [withItemStatus(order)]);
+    return named;
   }
 
   private async isWaiterRole(roleId: string): Promise<boolean> {

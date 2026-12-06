@@ -94,14 +94,21 @@ describe('a guest refusing a dish', () => {
       expect(item.cancelRequestedBy).toBe(world.waiterCtx.userId);
     });
 
-    it('does not move the bill on its own', async () => {
-      // Asking is not deciding — the money waits for a cashier.
+    // Правка Lounge Bar (6 дек 2026): убранное официантом блюдо сразу
+    // уходит со счёта и из итога, без решения кассира.
+    it('takes the line off the bill and the total at once', async () => {
       const { id, items } = await orderWithKitchen();
-      const before = (await reload(id)).total;
+      const before = await reload(id);
+      const lineTotal = Number(before.items[0].totalPrice);
 
       await requestCancel(id, items[0]).expect(201);
 
-      expect((await reload(id)).total).toEqual(before);
+      const after = await reload(id);
+      expect(after.items[0].cancelledAt).not.toBeNull();
+      expect(after.items[0].cancelledBy).toBe(world.waiterCtx.userId);
+      expect(after.items[0].chargeGuest).toBe(false);
+      expect(Number(after.subtotal)).toBeCloseTo(Number(before.subtotal) - lineTotal, 2);
+      expect(Number(after.total)).toBeLessThan(Number(before.total));
     });
 
     it('refuses an unknown reason', async () => {
@@ -113,6 +120,19 @@ describe('a guest refusing a dish', () => {
       const { id, items } = await orderWithKitchen();
       await requestCancel(id, items[0]).expect(201);
       await requestCancel(id, items[0]).expect(400);
+    });
+
+    it('the bill the guest is shown leaves the line out', async () => {
+      const { id, items } = await orderWithKitchen();
+      await requestCancel(id, items[0]).expect(201);
+
+      const res = await request(server())
+        .get(`/orders/${id}`)
+        .set('Authorization', `Bearer ${cashierToken}`)
+        .expect(200);
+      const line = res.body.items.find((i: { id: string }) => i.id === items[0]);
+      expect(line.billed).toBe(false);
+      expect(line.status).toBe('CANCELLED');
     });
 
     it('a waiter cannot touch a table that is not theirs', async () => {
@@ -145,8 +165,8 @@ describe('a guest refusing a dish', () => {
       );
     });
 
-    it('charging for it leaves the bill alone', async () => {
-      // A dish that was made and then refused is not automatically free.
+    it('charging for it puts the line back on the bill', async () => {
+      // «Всё равно взять» за приготовленное — явное действие кассира.
       const { id, items } = await orderWithKitchen();
       const before = await reload(id);
 
@@ -166,7 +186,9 @@ describe('a guest refusing a dish', () => {
       const order = await reload(id);
       expect(order.items).toHaveLength(2);
       expect(order.items[0].cancelledAt).not.toBeNull();
-      expect(order.items[0].cancelledBy).toBe(world.cashierCtx.userId);
+      // Снял официант — его и записано; кассир лишь подтвердил «не брать».
+      expect(order.items[0].cancelledBy).toBe(world.waiterCtx.userId);
+      expect(order.items[0].cancelRequestedBy).toBe(world.waiterCtx.userId);
     });
 
     it('can take a line off without a waiter having asked', async () => {
@@ -204,7 +226,7 @@ describe('a guest refusing a dish', () => {
     // asserted here: this fixture deliberately grants both roles every
     // permission so the specs can test the rules layered on top of RBAC.
 
-    it('turning the request down leaves the line live and billed', async () => {
+    it('turning the request down puts the line back, live and billed', async () => {
       const { id, items } = await orderWithKitchen();
       const before = await reload(id);
 
@@ -269,8 +291,8 @@ describe('a guest refusing a dish', () => {
       const line = order.items.find((i: { id: string }) => i.id === items[0]);
       const other = order.items.find((i: { id: string }) => i.id === items[1]);
 
-      expect(line.status).toBe('CANCEL_REQUESTED');
-      expect(line.billed).toBe(true);
+      expect(line.status).toBe('CANCELLED');
+      expect(line.billed).toBe(false);
       expect(other.status).toBe('SENT');
     });
 
