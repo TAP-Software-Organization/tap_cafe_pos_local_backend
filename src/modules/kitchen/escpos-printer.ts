@@ -96,6 +96,8 @@ const ALIGN_CENTER = `${ESC}a1`;
 const SIZE_NORMAL = `${GS}!\x00`;
 const SIZE_TALL = `${GS}!\x01`;
 const SIZE_BIG = `${GS}!\x11`;
+// Triple width and height: the kitchen ticket's order number only.
+const SIZE_HUGE = `${GS}!\x22`;
 
 /// Line spacing in dots. The default leaves a gap between rows, which breaks
 /// every vertical of a ruled table into dashes; 24 is the height of a
@@ -1185,12 +1187,14 @@ export function buildTicket(params: {
   // номер, куда (стол / с собой / доставка), когда, что и сколько, и
   // пожелания. Без названия станции (принтер и так стоит на ней), без даты
   // (тикет живёт полчаса), без рамки таблицы — она съедала ширину у названий.
-  // Шапка слева, высокими буквами обычной ширины (Lounge Bar, 6 дек 2026):
-  // номер, стол — без зала — или тип заказа, если стола нет, и время.
-  const tall = (text: string) =>
-    wrap(text, L.width).map((chunk) => SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
+  // Шапка слева (Lounge Bar, 6 дек 2026): номер втрое крупнее и жирный,
+  // стол — без зала — или тип заказа и время крупно и жирно, блюда ниже
+  // высокими буквами без жирного.
+  const half = Math.floor(L.width / 2);
+  const big = (text: string) =>
+    wrap(text, half).map((chunk) => SIZE_BIG + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
   const lines: string[] = [
-    START + ALIGN_LEFT + SIZE_TALL + BOLD_ON +
+    START + ALIGN_LEFT + SIZE_HUGE + BOLD_ON +
       `#${publicOrderNumber(params.orderNumber)}` +
       BOLD_OFF + SIZE_NORMAL,
   ];
@@ -1198,23 +1202,21 @@ export function buildTicket(params: {
     // The service passes "Hall / Table" when the branch has several halls;
     // the kitchen wants the table only.
     const parts = sanitize(params.tableLabel).split(' / ');
-    lines.push(...tall(`${word('tableLabel', lang)}: ${parts[parts.length - 1]}`));
+    lines.push(...big(`${word('tableLabel', lang)}: ${parts[parts.length - 1]}`));
   } else if (params.orderType) {
-    lines.push(...tall(orderTypeWord(params.orderType, lang)));
+    lines.push(...big(orderTypeWord(params.orderType, lang)));
   }
-  lines.push(...tall(`${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
+  lines.push(...big(`${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
 
-  // Dishes double in both directions, not bold (Lounge Bar, 6 Dec 2026): the
-  // cooks read the list from a step back. Double width halves the line, so
-  // names wrap at half the columns.
-  const wide = Math.floor(L.width / 2);
+  // Dishes double height, normal width, not bold (Lounge Bar, 6 Dec 2026):
+  // smaller than the header, still readable from a step back.
   params.items.forEach((item) => {
-    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, wide)) {
-      lines.push(SIZE_BIG + chunk + SIZE_NORMAL);
+    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
+      lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
     }
     const under = (text: string, bold = false) => {
-      for (const chunk of wrap(sanitize(text), wide - 2)) {
-        lines.push(SIZE_BIG + (bold ? BOLD_ON + '  ' + chunk + BOLD_OFF : '  ' + chunk) + SIZE_NORMAL);
+      for (const chunk of wrap(sanitize(text), L.width - 2)) {
+        lines.push(SIZE_TALL + (bold ? BOLD_ON + '  ' + chunk + BOLD_OFF : '  ' + chunk) + SIZE_NORMAL);
       }
     };
     if (item.context != null) under(`(${item.context})`);
