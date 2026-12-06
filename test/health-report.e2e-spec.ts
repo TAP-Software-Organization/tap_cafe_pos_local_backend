@@ -37,7 +37,7 @@ describe('the health report a box sends', () => {
     try {
       const ours = require('../package.json') as { version: string };
       expect((await report()).appVersion).toBe(ours.version);
-      expect(ours.version).toBe('1.1.9');
+      expect(ours.version).toBe('1.1.10');
     } finally {
       if (saved !== undefined) process.env.npm_package_version = saved;
     }
