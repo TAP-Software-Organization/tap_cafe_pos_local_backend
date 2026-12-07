@@ -182,6 +182,7 @@ model Tenant {
   userRoles UserRole[]
 
   warehouses      Warehouse[]
+  stockCategories StockCategory[]
 
   @@map("tenants")
 }
@@ -362,6 +363,7 @@ model Branch {
   stockCountLines         StockCountLine[]
 
   warehouses      Warehouse[]
+  stockCategories StockCategory[]
   warehouseAccess WarehouseAccess[]
 
   pageSettings BranchPageSettings?
@@ -2156,6 +2158,38 @@ model StoragePlace {
   @@map("storage_places")
 }
 
+/// Группа, в которую кафе складывает позиции склада: «Виски», «Молочные
+/// изделия», «Приправы».
+///
+/// Своя у каждого филиала — боксу отдаются только строки его филиала, так что
+/// сетевую категорию он бы никогда не увидел. Сеть связывает `tenantId`: по
+/// нему отчёты складывают филиалы вместе.
+///
+/// Позиция без категории живёт в «Остальных». Это не строка таблицы, а то, как
+/// списки показывают пустой `categoryId`: строкой её не делаем, потому что
+/// такую строку можно переименовать или удалить — и остальные перестанут быть
+/// остальными в тот же день.
+model StockCategory {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId  String   @map("tenant_id") @db.Uuid
+  branchId  String   @map("branch_id") @db.Uuid
+  nameEn    String   @map("name_en") @db.VarChar(120)
+  nameRu    String?  @map("name_ru") @db.VarChar(120)
+  nameTm    String?  @map("name_tm") @db.VarChar(120)
+  /// Порядок в списке — тот, в котором кафе привыкло читать свои группы.
+  sortOrder Int      @default(0) @map("sort_order")
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId], map: "stock_categories_branch_idx")
+  @@index([tenantId], map: "stock_categories_tenant_idx")
+  @@map("stock_categories")
+}
+
 /// One catalogue for everything the kitchen holds: raw ingredients and the
 /// semi-finished goods made from them.
 ///
@@ -2185,6 +2219,10 @@ model StockProduct {
   nameRu       String?   @map("name_ru") @db.VarChar(120)
   nameTm       String?   @map("name_tm") @db.VarChar(120)
   baseUnit     StockUnit @map("base_unit")
+  /// Группа в справочнике. Пусто — позиция в «Остальных», и ссылка на
+  /// исчезнувшую категорию читается так же. Внешнего ключа нет намеренно: на
+  /// бокс позиция может приехать раньше своей категории (R3).
+  categoryId   String?   @map("category_id") @db.Uuid
   /// Below this the branch is warned. Null: no warning.
   minQty       Decimal?  @map("min_qty") @db.Decimal(18, 6)
   /// What a single run of this product's recipe is expected to yield — «3 kg
@@ -2206,6 +2244,7 @@ model StockProduct {
   productionActs ProductionAct[]
   countLines     StockCountLine[]
 
+  @@index([categoryId], map: "stock_products_category_idx")
   @@map("stock_products")
 }
 

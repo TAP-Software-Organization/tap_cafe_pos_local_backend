@@ -8,6 +8,7 @@ import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import {
   CreateProductDto,
+  CreateStockCategoryDto,
   CreateProductUnitDto,
   CreateStoragePlaceDto,
   CreateSupplierDto,
@@ -31,6 +32,40 @@ import { StockCatalogService } from './stock-catalog.service';
 @ApiBearerAuth()
 export class StockCatalogController {
   constructor(private readonly catalog: StockCatalogService) {}
+
+  // ----- categories -----
+
+  @Get('categories')
+  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @ApiOperation({ summary: 'The groups the catalogue is sorted into' })
+  categories(@CurrentContext() ctx: RequestContext, @Query('includeInactive') includeInactive?: string) {
+    return this.catalog.listCategories(ctx.branchId, includeInactive === 'true');
+  }
+
+  @Post('categories')
+  @RequirePermission('stock.manage', 'menu.manage')
+  @ApiOperation({ summary: 'Name a new group' })
+  createCategory(@CurrentContext() ctx: RequestContext, @Body() dto: CreateStockCategoryDto) {
+    return this.catalog.createCategory(ctx.branchId, ctx.tenantId, dto);
+  }
+
+  @Patch('categories/:id')
+  @RequirePermission('stock.manage', 'menu.manage')
+  @ApiOperation({ summary: 'Rename a group or move it in the list' })
+  updateCategory(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: CreateStockCategoryDto,
+  ) {
+    return this.catalog.updateCategory(ctx.branchId, id, dto);
+  }
+
+  @Delete('categories/:id')
+  @RequirePermission('stock.manage', 'menu.manage')
+  @ApiOperation({ summary: 'Retire a group — its products move to «Остальные» and keep their place in it' })
+  retireCategory(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.catalog.retireCategory(ctx.branchId, id);
+  }
 
   // ----- products -----
 

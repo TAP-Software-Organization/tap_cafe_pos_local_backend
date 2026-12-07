@@ -4,6 +4,7 @@ import { $Enums, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import {
   CreateProductDto,
+  CreateStockCategoryDto,
   CreateProductUnitDto,
   CreateStoragePlaceDto,
   CreateSupplierDto,
@@ -65,7 +66,7 @@ export class StockCatalogService {
     }));
   }
 
-  createProduct(branchId: string, tenantId: string, dto: CreateProductDto) {
+  async createProduct(branchId: string, tenantId: string, dto: CreateProductDto) {
     return this.prisma.stockProduct.create({
       data: {
         branchId,
@@ -74,6 +75,7 @@ export class StockCatalogService {
         nameRu: dto.nameRu?.trim() || null,
         nameTm: dto.nameTm?.trim() || null,
         baseUnit: dto.baseUnit,
+        categoryId: await this.ownedCategory(branchId, dto.categoryId),
         minQty: dto.minQty ?? null,
         plannedYield: dto.plannedYield ?? null,
         wastePercent: dto.wastePercent ?? null,
@@ -95,6 +97,10 @@ export class StockCatalogService {
         plannedYield: dto.plannedYield ?? null,
         // An older screen does not send it — leave the typical waste alone.
         ...(dto.wastePercent === undefined ? {} : { wastePercent: dto.wastePercent }),
+        // То же и с группой: не передал — значит «оставь как было».
+        ...(dto.categoryId === undefined
+          ? {}
+          : { categoryId: await this.ownedCategory(branchId, dto.categoryId) }),
         ...(dto.isActive === undefined ? {} : { isActive: dto.isActive }),
       },
       include: { units: true },
@@ -443,6 +449,73 @@ export class StockCatalogService {
       _sum: { qtyDelta: true },
     });
     return new Map(rows.map((r) => [r.productId, r._sum.qtyDelta ?? ZERO]));
+  }
+
+  // ----- categories -----
+
+  /**
+   * Группы справочника филиала, в порядке, который поставило кафе.
+   *
+   * «Остальных» среди них нет: это не строка, а то, как списки читают
+   * позицию с пустой группой.
+   */
+  listCategories(branchId: string, includeInactive = false) {
+    return this.prisma.stockCategory.findMany({
+      where: { branchId, ...(includeInactive ? {} : { isActive: true }) },
+      orderBy: [{ sortOrder: 'asc' }, { nameEn: 'asc' }],
+    });
+  }
+
+  createCategory(branchId: string, tenantId: string, dto: CreateStockCategoryDto) {
+    return this.prisma.stockCategory.create({
+      data: {
+        branchId,
+        tenantId,
+        nameEn: dto.nameEn.trim(),
+        nameRu: dto.nameRu?.trim() || null,
+        nameTm: dto.nameTm?.trim() || null,
+        sortOrder: dto.sortOrder ?? 0,
+        ...(dto.isActive === undefined ? {} : { isActive: dto.isActive }),
+      },
+    });
+  }
+
+  async updateCategory(branchId: string, id: string, dto: CreateStockCategoryDto) {
+    await this.ownedCategoryOrThrow(branchId, id);
+    return this.prisma.stockCategory.update({
+      where: { id },
+      data: {
+        nameEn: dto.nameEn.trim(),
+        nameRu: dto.nameRu?.trim() || null,
+        nameTm: dto.nameTm?.trim() || null,
+        ...(dto.sortOrder === undefined ? {} : { sortOrder: dto.sortOrder }),
+        ...(dto.isActive === undefined ? {} : { isActive: dto.isActive }),
+      },
+    });
+  }
+
+  /**
+   * Группу выключают, а не удаляют, и позиции из неё не трогают: они остаются
+   * при своём `category_id` и показываются в «Остальных», пока кафе не
+   * разложит их заново. Включили группу обратно — позиции вернулись в неё все
+   * сразу, чего не было бы, вычисти мы ссылки.
+   */
+  async retireCategory(branchId: string, id: string) {
+    await this.ownedCategoryOrThrow(branchId, id);
+    return this.prisma.stockCategory.update({ where: { id }, data: { isActive: false } });
+  }
+
+  private async ownedCategoryOrThrow(branchId: string, id: string) {
+    const found = await this.prisma.stockCategory.findFirst({ where: { id, branchId } });
+    if (!found) throw new NotFoundException('Category not found');
+    return found;
+  }
+
+  /** Чужая группа на позиции — чужой склад в своём списке. Пусто — «Остальные». */
+  private async ownedCategory(branchId: string, id?: string | null): Promise<string | null> {
+    if (!id) return null;
+    await this.ownedCategoryOrThrow(branchId, id);
+    return id;
   }
 
   private async ownedProduct(branchId: string, id: string) {
