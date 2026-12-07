@@ -76,6 +76,7 @@ export class StockCatalogService {
         nameTm: dto.nameTm?.trim() || null,
         baseUnit: dto.baseUnit,
         categoryId: await this.ownedCategory(branchId, dto.categoryId),
+        storagePlaceId: await this.ownedPlace(branchId, dto.storagePlaceId),
         minQty: dto.minQty ?? null,
         plannedYield: dto.plannedYield ?? null,
         wastePercent: dto.wastePercent ?? null,
@@ -101,6 +102,10 @@ export class StockCatalogService {
         ...(dto.categoryId === undefined
           ? {}
           : { categoryId: await this.ownedCategory(branchId, dto.categoryId) }),
+        // И с домом: не передал — «оставь как было».
+        ...(dto.storagePlaceId === undefined
+          ? {}
+          : { storagePlaceId: await this.ownedPlace(branchId, dto.storagePlaceId) }),
         ...(dto.isActive === undefined ? {} : { isActive: dto.isActive }),
       },
       include: { units: true },
@@ -515,6 +520,20 @@ export class StockCatalogService {
   private async ownedCategory(branchId: string, id?: string | null): Promise<string | null> {
     if (!id) return null;
     await this.ownedCategoryOrThrow(branchId, id);
+    return id;
+  }
+
+  /**
+   * Дом позиции — место этого же филиала. Пусто — «Без места».
+   *
+   * Права на место здесь не спрашиваем: это не операция, а карточка, и
+   * назвать дом вправе тот же, кто ведёт справочник. Двигать товар — другой
+   * ключ, и его проверяет сама операция.
+   */
+  private async ownedPlace(branchId: string, id?: string | null): Promise<string | null> {
+    if (!id) return null;
+    const found = await this.prisma.storagePlace.findFirst({ where: { id, branchId } });
+    if (!found) throw new NotFoundException('Storage place not found');
     return id;
   }
 
