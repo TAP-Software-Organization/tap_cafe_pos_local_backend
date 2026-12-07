@@ -1143,7 +1143,7 @@ export class KitchenService {
   /// print: a station with no printer, or one that is unplugged, must not stop
   /// a waiter from taking a dish off the order.
   async printCancelTicket(
-    order: { orderNumber: number; tableId: string | null },
+    order: { orderNumber: number; tableId: string | null; orderType?: TicketOrderType },
     item: {
       kitchenStationId: string | null;
       /// The dish whose extra stations (card #176) are told as well.
@@ -1162,7 +1162,7 @@ export class KitchenService {
 
   private async printCancelAt(
     stationId: string,
-    order: { orderNumber: number; tableId: string | null },
+    order: { orderNumber: number; tableId: string | null; orderType?: TicketOrderType },
     item: { nameSnapshot: string; quantity: number },
     reason: string,
     note?: string | null,
@@ -1201,6 +1201,7 @@ export class KitchenService {
         orderNumber: order.orderNumber,
         lang: this.langOf(station),
         tableLabel: where,
+        orderType: order.orderType,
         itemName: named(item, this.langOf(station)),
         quantity: item.quantity,
         reason,
@@ -1303,7 +1304,7 @@ export class KitchenService {
   /// Reprints one line at a station because it changed after the original
   /// ticket went out. Best effort, like every other print.
   async printAmendTicket(
-    order: { orderNumber: number; tableId: string | null },
+    order: { orderNumber: number; tableId: string | null; orderType?: TicketOrderType },
     before: {
       kitchenStationId: string | null;
       /// The dish whose extra stations (card #176) get the change as well.
@@ -1320,7 +1321,7 @@ export class KitchenService {
 
   private async printAmendAt(
     stationId: string,
-    order: { orderNumber: number; tableId: string | null },
+    order: { orderNumber: number; tableId: string | null; orderType?: TicketOrderType },
     before: { quantity: number },
     after: AmendedLine,
   ): Promise<void> {
