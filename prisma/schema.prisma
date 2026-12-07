@@ -996,6 +996,10 @@ model Order {
   /// away or for delivery; null = as soon as
   /// possible. The kitchen hears 30 minutes before it, not when it is taken.
   scheduledFor     DateTime?     @map("scheduled_for") @db.Timestamptz(6)
+  /// The bill this one was split off (#split, 7 Dec 2026). A split-off bill
+  /// stays at the same table beside the main one; only main bills (null here)
+  /// hold the table's one-open-order slot.
+  splitFromOrderId String?       @map("split_from_order_id") @db.Uuid
   /// An order-level discount, distinct from discountTotal, which is the money
   /// that promotions and this discount together took off.
   discountType     DiscountType? @map("discount_type")

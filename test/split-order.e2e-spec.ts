@@ -67,7 +67,7 @@ describe('splitting an order in two', () => {
       include: { items: true, serviceCharges: true },
     });
 
-  it('takes a whole round out into a new order without a table', async () => {
+  it('takes a whole round out into a new bill at the same table', async () => {
     const { order, old } = await twoParties();
 
     const res = await split(order.id, {
@@ -78,7 +78,11 @@ describe('splitting an order in two', () => {
     const created = await load(res.body.split.id);
     expect(created.id).not.toBe(order.id);
     expect(created.orderNumber).not.toBe(order.orderNumber);
-    expect(created.tableId).toBeNull();
+    // Lounge Bar, 7 Dec 2026: the split-off bill stays at the table, beside
+    // the main one, marked as split off it.
+    expect(created.tableId).toBe(world.assignedTableId);
+    expect(created.splitFromOrderId).toBe(order.id);
+    expect(created.note).not.toContain('Без стола');
     expect(created.orderType).toBe('DINE_IN');
     expect(created.note).toContain(`№${order.orderNumber}`);
     // The line itself moved, with its id.
@@ -92,6 +96,51 @@ describe('splitting an order in two', () => {
       (await fixture.prisma.diningTable.findUniqueOrThrow({ where: { id: world.assignedTableId } }))
         .status,
     ).toBe('OCCUPIED');
+  });
+
+  it('keeps sending the next round to the main bill, not the split-off one', async () => {
+    const { order, old } = await twoParties();
+    const res = await split(order.id, { lines: [{ itemId: old.id, quantity: 2 }] }).expect(201);
+
+    // A waiter sends another basket to the table.
+    const next = await auth(request(server()).post('/orders'))
+      .send({
+        orderType: 'DINE_IN',
+        tableId: world.assignedTableId,
+        items: [{ itemType: 'DISH', dishId: world.altDishId, quantity: 1 }],
+      })
+      .expect(201);
+    expect(next.body.id).toBe(order.id);
+    expect((await load(res.body.split.id)).items).toHaveLength(1);
+
+    // The table answers with its main bill.
+    const active = await auth(
+      request(server()).get(`/orders/active?tableId=${world.assignedTableId}`),
+    ).expect(200);
+    expect(active.body.order.id).toBe(order.id);
+
+    // Both bills are open at the table; the cashier's table list shows both.
+    const open = await fixture.prisma.order.findMany({
+      where: { tableId: world.assignedTableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
+    });
+    expect(open.map((o) => o.id).sort()).toEqual([order.id, res.body.split.id].sort());
+  });
+
+  it('still refuses a second main bill at a table', async () => {
+    const { order } = await twoParties();
+    await expect(
+      fixture.prisma.order.create({
+        data: {
+          tenantId: order.tenantId,
+          branchId: order.branchId,
+          shiftId: order.shiftId,
+          orderNumber: 9999,
+          orderType: 'DINE_IN',
+          tableId: world.assignedTableId,
+          orderStatus: 'OPEN',
+        },
+      }),
+    ).rejects.toThrow();
   });
 
   it('splits part of a line, keeping its extras on both halves', async () => {

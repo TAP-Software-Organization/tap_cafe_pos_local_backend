@@ -1776,9 +1776,11 @@ export class OrdersService {
       select: { name: true },
     });
 
+    // За свободным столом отделённый счёт становится основным: туда теперь
+    // и дописывают.
     await this.prisma.order.update({
       where: { id: order.id },
-      data: { tableId: target!.id },
+      data: { tableId: target!.id, splitFromOrderId: null },
     });
 
     // Paper cannot be recalled: the ticket on the rail names the table the
@@ -1814,11 +1816,13 @@ export class OrdersService {
    * (целые или частью количества) уходят в новый заказ, и у каждой компании
    * свой счёт.
    *
-   * Новый заказ не может сесть за тот же стол: на столе живёт один заказ
-   * (`orders_one_active_per_table`, одинаковый на боксе и в облаке). Поэтому
-   * он встаёт за свободный стол, если кассир его назвал, или остаётся без
-   * стола — с пометкой, откуда он взят, и с автоуслугами того стола, за
-   * которым гости сидели (10% кабины не теряются оттого, что строка
+   * Новый заказ встаёт за свободный стол, если кассир его назвал, а иначе
+   * остаётся за тем же столом как отделённый счёт (`split_from_order_id`).
+   * Правило «один открытый заказ на стол» (`orders_one_active_per_table`,
+   * одинаковое на боксе и в облаке) касается только основных счетов, поэтому
+   * отделённый стоит рядом с основным, а дозаказы идут в основной. Без стола
+   * остаётся только заказ, у которого стола не было. Автоуслуги — того стола,
+   * за которым гости сидели (10% кабины не теряются оттого, что строка
    * переехала).
    *
    * Кухне ничего не печатается заново: строки переезжают со своими
@@ -1857,7 +1861,7 @@ export class OrdersService {
       httpFail(400, 'Nothing would be left on this order — move the table instead');
     }
 
-    // Куда: свободный стол или без стола.
+    // Куда: свободный стол, если назван.
     let target: { id: string; name: string } | null = null;
     if (dto.tableId) {
       if (order.orderType !== 'DINE_IN') httpFail(400, 'Only a dine-in order goes to a table');
@@ -1875,6 +1879,12 @@ export class OrdersService {
       if (busy > 0) httpFail(400, `"${table!.name}" already has an open bill`);
       target = { id: table!.id, name: table!.name };
     }
+
+    // Без другого стола — за тем же столом, рядом с исходным (Lounge Bar,
+    // 7 дек 2026: отделённый счёт «пропадал» со стола). Он помечен как
+    // отделённый и не занимает место основного счёта стола: дозаказы
+    // официанта и планшета по-прежнему идут в основной.
+    const sameTable = !target && order.orderType === 'DINE_IN' && !!order.tableId;
 
     const shift = await this.prisma.shift.findFirst({
       where: { branchId: ctx.branchId, status: 'OPEN' },
@@ -1902,7 +1912,8 @@ export class OrdersService {
             shiftId: shift!.id,
             orderNumber,
             orderType: order.orderType,
-            tableId: target?.id ?? null,
+            tableId: target?.id ?? (sameTable ? order.tableId : null),
+            splitFromOrderId: sameTable ? order.id : null,
             // Заказ живёт там же, где жил исходный: кухня его уже знает.
             orderStatus: order.orderStatus,
             sentAt: order.sentAt,
@@ -1910,7 +1921,7 @@ export class OrdersService {
             servedAt: order.servedAt,
             customerName: order.customerName,
             customerPhone: order.customerPhone,
-            note: target ? origin : `${origin}. Без стола`,
+            note: target || sameTable ? origin : `${origin}. Без стола`,
             createdBy: ctx.userId,
             servedBy: order.servedBy,
           },
@@ -4477,20 +4488,29 @@ export class OrdersService {
   /// included, because whoever is building a response decides what to do with
   /// it. [findActiveOrderForTable] hands back the mapped version every app
   /// expects; the guest tablet's own response builds its own shape.
+  /// «The» order of a table — the one dishes sent to the table go onto. A
+  /// table may also hold bills split off its main one (split_from_order_id);
+  /// those are the cashier's, and a waiter's or guest's next round must not
+  /// land on them. So the main bill answers first, and a split-off one only
+  /// when the main bill is already closed and guests are still sitting.
   private async activeOrderRowForTable(tableId: string) {
-    return this.prisma.order.findFirst({
-      where: { tableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
-      include: ORDER_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    });
+    const live = { tableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] as OrderStatus[] } };
+    return (
+      (await this.prisma.order.findFirst({
+        where: { ...live, splitFromOrderId: null },
+        include: ORDER_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+      })) ??
+      (await this.prisma.order.findFirst({
+        where: live,
+        include: ORDER_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+      }))
+    );
   }
 
   private async findActiveOrderForTable(tableId: string) {
-    const order = await this.prisma.order.findFirst({
-      where: { tableId, orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
-      include: ORDER_INCLUDE,
-      orderBy: { createdAt: 'desc' },
-    });
+    const order = await this.activeOrderRowForTable(tableId);
     // The derived per-line fields, same as every other order response. Without
     // them the waiter app read every line as PENDING and could not tell a
     // refused dish from a waiting one — this was the only endpoint returning

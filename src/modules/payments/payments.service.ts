@@ -416,15 +416,20 @@ export class PaymentsService {
     // за столом уже новый заказ, второй живой туда не встанет
     // (orders_one_active_per_table) — говорим об этом до того, как что-то
     // поменяли, а не падаем на середине.
+    // Отделённый счёт (split_from_order_id) места основного не занимает —
+    // он вернётся за стол рядом с любым другим; основной сталкивается только
+    // с другим основным.
     if (
       order.orderStatus === 'CLOSED' &&
       order.tableId &&
+      order.splitFromOrderId === null &&
       money(order.amountPaid).sub(payment.amount).lt(order.total)
     ) {
       const other = await this.prisma.order.findFirst({
         where: {
           tableId: order.tableId,
           id: { not: order.id },
+          splitFromOrderId: null,
           orderStatus: { notIn: ['CLOSED', 'CANCELLED', 'PENDING'] },
         },
         select: { orderNumber: true },
