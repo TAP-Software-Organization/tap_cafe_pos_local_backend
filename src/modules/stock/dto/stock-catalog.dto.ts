@@ -56,6 +56,17 @@ export class CreateProductDto {
   @IsUUID()
   categoryId?: string | null;
 
+  @ApiPropertyOptional({
+    description:
+      'Место хранения, где позиция живёт. Null — кафе его не назвало. Не передано — остаётся ' +
+      'то, что было: старый экран кассы шлёт карточку целиком и про дома ещё не знает. ' +
+      'Остаток по-прежнему считается по движениям во всех местах, а не по этому полю.',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsUUID()
+  storagePlaceId?: string | null;
+
   @ApiPropertyOptional({ description: 'Warn below this. Null: no warning.' })
   @IsOptional()
   @IsNumber()

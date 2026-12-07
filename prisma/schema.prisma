@@ -2227,6 +2227,11 @@ model StockProduct {
   /// исчезнувшую категорию читается так же. Внешнего ключа нет намеренно: на
   /// бокс позиция может приехать раньше своей категории (R3).
   categoryId   String?   @map("category_id") @db.Uuid
+  /// Где кафе эту позицию держит. Не остаток и не ограничение: остаток
+  /// по-прежнему сумма движений, и позиция, пришедшая не в своё место, лежит
+  /// не дома, а не пропадает. Пусто — «кафе не сказало». Внешнего ключа нет
+  /// по той же причине, что и у categoryId (R3).
+  storagePlaceId String? @map("storage_place_id") @db.Uuid
   /// Below this the branch is warned. Null: no warning.
   minQty       Decimal?  @map("min_qty") @db.Decimal(18, 6)
   /// What a single run of this product's recipe is expected to yield — «3 kg
