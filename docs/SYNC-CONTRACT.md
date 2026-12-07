@@ -48,6 +48,18 @@ apply failure on the side that is stricter, later, or older.
 - **Register every new synced column in `box-schema.ts` (`HELD_COLUMNS`)** with the migration
   that adds it. The server then holds it back from boxes that have not reached that migration,
   so the server can always ship first.
+- **Holding is not postponing: what was held is sent again.** The pull skips a held table's rows
+  in SQL and strips a held column from the payload, and the box's cursor moves on past them (R4),
+  so they never come back by themselves. The first pull in which a box reports a higher schema
+  therefore runs a catch-up (`held-catchup.ts`, `SyncEngineService.catchUpHeld`): for every
+  migration the box has just crossed, the current rows of each table held at it, and the rows
+  whose held column had a value, get a fresh outbox entry — a version bump through
+  `sync_row_state`, with `updated_at` on the row itself untouched. The last schema seen per box
+  lives in `sync_box_schema` (server-only, no capture trigger), keyed by the box's **branch
+  token** — the node id is almost always `local`, which tells two boxes of one branch apart no
+  better than nothing; a box's first sighting records the schema and sends nothing. Without this
+  a box that migrates an hour after a load stays empty for good — Crystal's box missed 31 stock
+  categories that way on 7 Dec 2026.
 - **Prisma schema in step**: the four fields land in `schema.prisma` in the same PR.
 
 ### R2 — Constraints and enums are identical on both sides
@@ -256,6 +268,8 @@ capture trigger on one side only fails the PR. Known drift is listed in
 - [ ] No new enum value written before boxes report the migration.
 - [ ] No FK that can be violated by arrival order.
 - [ ] Old box: what does a box at the previous released schema receive? Checked how.
+- [ ] New held table or column: the catch-up plan covers its migration, so the box gets the
+      rows when it upgrades (`held-catchup.spec.ts` fails on a migration it misses).
 - [ ] Data fixes: scripted, through capture, reviewed — no raw SQL on prod or boxes.
 - [ ] Stock movements: INSERT only, id derived from the event, no FK to the source, no
       `CHECK (quantity >= 0)`, no balance stored in the row.
