@@ -291,7 +291,7 @@ export class SalesReportsService {
    * else whoever opened it; a payment is the cashier's who rang it up.
    */
   async staff(branchId: string, p: Period) {
-    const [waiters, cashiers] = await Promise.all([
+    const [waiters, cashiers, repaid] = await Promise.all([
       this.prisma.$queryRaw<{ userId: string | null; name: string | null; phone: string | null; orders: number; revenue: number; guests: number; cancelled: number; discounts: number }[]>`
         SELECT u.id::text AS "userId", MAX(u.username) AS name, MAX(u.phone) AS phone,
                COUNT(*) FILTER (WHERE o.order_status <> 'CANCELLED')::int AS orders,
@@ -315,12 +315,34 @@ export class SalesReportsService {
         FROM pn op
         LEFT JOIN users u ON u.id = op.created_by
         GROUP BY u.id ORDER BY amount DESC`,
+      // Debts paid back at the till count for the cashier who took the money.
+      this.prisma.$queryRaw<{ userId: string | null; name: string | null; phone: string | null; count: number; amount: number }[]>`
+        SELECT u.id::text AS "userId", MAX(u.username) AS name, MAX(u.phone) AS phone,
+               COUNT(*)::int AS count, COALESCE(SUM(dp.amount), 0)::float AS amount
+        FROM debt_payments dp
+        LEFT JOIN users u ON u.id = dp.created_by
+        WHERE dp.branch_id = ${branchId}::uuid AND dp.created_at >= ${p.start} AND dp.created_at < ${p.end}
+        GROUP BY u.id`,
     ]);
+    const rows = new Map<string, any>();
+    const key = (id: string | null) => id ?? '';
+    for (const c of cashiers) {
+      rows.set(key(c.userId), { ...c, amount: num(c.amount), cash: num(c.cash), card: num(c.card), giftCard: num(c.giftCard), refunds: num(c.refunds), debtsRepaid: 0, debtsRepaidCount: 0 });
+    }
+    for (const r of repaid) {
+      const row = rows.get(key(r.userId)) ?? { userId: r.userId, name: r.name, phone: r.phone, payments: 0, amount: 0, cash: 0, card: 0, giftCard: 0, refunds: 0, debtsRepaid: 0, debtsRepaidCount: 0 };
+      row.debtsRepaid = num(r.amount);
+      row.debtsRepaidCount = r.count;
+      rows.set(key(r.userId), row);
+    }
+    const cashierRows = [...rows.values()]
+      .map((c) => ({ ...c, received: c.amount - c.refunds + c.debtsRepaid }))
+      .sort((a, b) => b.received - a.received);
     return {
       period: periodOut(p),
       currency: 'TMT',
       waiters: waiters.map((w) => ({ ...w, revenue: num(w.revenue), discounts: num(w.discounts), avgCheck: w.orders ? num(w.revenue) / w.orders : 0 })),
-      cashiers: cashiers.map((c) => ({ ...c, amount: num(c.amount), cash: num(c.cash), card: num(c.card), giftCard: num(c.giftCard), refunds: num(c.refunds) })),
+      cashiers: cashierRows,
     };
   }
 

@@ -99,7 +99,7 @@ describe('offline reports (the cabinet reports on the box)', () => {
     const debt = await prisma.debt.create({
       data: { branchId, orderId: randomUUID(), orderNumber: 77, debtorKind: 'STAFF', debtorName: 'Waiter Aman', debtorPhone: '+99361000000', amount: 7, repaidAmount: 3, createdAt: new Date('2026-11-10T09:00:00Z') },
     });
-    await prisma.debtPayment.create({ data: { branchId, debtId: debt.id, type: 'CASH', amount: 3, createdAt: new Date('2026-11-11T09:00:00Z') } });
+    await prisma.debtPayment.create({ data: { branchId, debtId: debt.id, type: 'CASH', amount: 3, createdBy: user.cashier, createdAt: new Date('2026-11-11T09:00:00Z') } });
     await prisma.debt.create({
       data: { branchId, orderId: randomUUID(), debtorKind: 'CUSTOMER', debtorName: 'Merdan', amount: 50, createdAt: new Date('2026-11-01T09:00:00Z') },
     });
@@ -208,7 +208,7 @@ describe('offline reports (the cabinet reports on the box)', () => {
     const { body: r } = await get(`/reports/staff${PERIOD}`).expect(200);
     const w = Object.fromEntries(r.waiters.map((x: any) => [x.name ?? '-', [x.orders, x.revenue, x.cancelled]]));
     expect(w).toEqual({ waiterA: [1, 100, 1], waiterB: [2, 40, 0], '-': [1, 20, 0] });
-    expect(r.cashiers).toEqual([expect.objectContaining({ name: 'cashier', payments: 2, amount: 140, cash: 100, card: 40, refunds: 5 })]);
+    expect(r.cashiers).toEqual([expect.objectContaining({ name: 'cashier', payments: 2, amount: 140, cash: 100, card: 40, refunds: 5, debtsRepaid: 3, debtsRepaidCount: 1, received: 138 })]);
   });
 
   it('cancellations: the order, the sent-back line by reason, the write-off', async () => {
