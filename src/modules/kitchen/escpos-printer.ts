@@ -1163,6 +1163,56 @@ function calloutLines(L: Layout, item: KitchenLine): string[] {
   return lines;
 }
 
+/// Lines in tall bold letters, the size the kitchen ticket's head uses.
+function tallLines(L: Layout, text: string): string[] {
+  return wrap(text, L.width).map((chunk) => SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
+}
+
+/// The kitchen ticket's head (Lounge Bar, 6 Dec 2026), shared by the order
+/// ticket and the cancel tickets so a cook reads them the same way: the
+/// number big and bold on the left, then the table — without the hall — or
+/// the kind of order, and the time, in tall bold letters, then a rule.
+function kitchenHead(
+  L: Layout,
+  lang: TicketLang,
+  orderNumber: number,
+  tableLabel?: string,
+  orderType?: TicketOrderType,
+): string[] {
+  const lines = [SIZE_BIG + BOLD_ON + `#${publicOrderNumber(orderNumber)}` + BOLD_OFF + SIZE_NORMAL];
+  if (tableLabel) {
+    // The service passes "Hall / Table" when the branch has several halls;
+    // the kitchen wants the table only.
+    const parts = sanitize(tableLabel).split(' / ');
+    lines.push(...tallLines(L, `${word('tableLabel', lang)}: ${parts[parts.length - 1]}`));
+  } else if (orderType) {
+    lines.push(...tallLines(L, orderTypeWord(orderType, lang)));
+  }
+  lines.push(...tallLines(L, `${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
+  return lines;
+}
+
+/// One dish the way the kitchen ticket prints it: "2 Plov" in the normal
+/// font, what it was made with and its context indented under it, the
+/// guest's wish bold, and an empty line after so the next dish stands apart.
+function kitchenDish(L: Layout, item: KitchenLine): string[] {
+  const lines: string[] = [];
+  for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
+    lines.push(chunk);
+  }
+  const under = (text: string, bold = false) => {
+    for (const chunk of wrap(sanitize(text), L.width - 2)) {
+      lines.push(bold ? BOLD_ON + '  ' + chunk + BOLD_OFF : '  ' + chunk);
+    }
+  };
+  if (item.context != null) under(`(${item.context})`);
+  for (const detail of item.details) under(detail);
+  // A guest's wish stays bold: it is the one thing a cook must not miss.
+  if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`, true);
+  lines.push('');
+  return lines;
+}
+
 export function buildTicket(params: {
   stationName: string;
   orderNumber: number;
@@ -1188,40 +1238,10 @@ export function buildTicket(params: {
   // Шапка слева (Lounge Bar, 6 дек 2026): номер крупно и жирно, стол — без
   // зала — или тип заказа и время высокими жирными буквами; блюда ниже
   // обычным шрифтом.
-  const tall = (text: string) =>
-    wrap(text, L.width).map((chunk) => SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
-  const lines: string[] = [
-    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON +
-      `#${publicOrderNumber(params.orderNumber)}` +
-      BOLD_OFF + SIZE_NORMAL,
-  ];
-  if (params.tableLabel) {
-    // The service passes "Hall / Table" when the branch has several halls;
-    // the kitchen wants the table only.
-    const parts = sanitize(params.tableLabel).split(' / ');
-    lines.push(...tall(`${word('tableLabel', lang)}: ${parts[parts.length - 1]}`));
-  } else if (params.orderType) {
-    lines.push(...tall(orderTypeWord(params.orderType, lang)));
-  }
-  lines.push(...tall(`${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
-
+  const lines = kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType);
+  lines[0] = START + ALIGN_LEFT + lines[0];
   // Dishes in the normal font, not bold (Lounge Bar, 6 Dec 2026).
-  params.items.forEach((item) => {
-    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
-      lines.push(chunk);
-    }
-    const under = (text: string, bold = false) => {
-      for (const chunk of wrap(sanitize(text), L.width - 2)) {
-        lines.push(bold ? BOLD_ON + '  ' + chunk + BOLD_OFF : '  ' + chunk);
-      }
-    };
-    if (item.context != null) under(`(${item.context})`);
-    for (const detail of item.details) under(detail);
-    // A guest's wish stays bold: it is the one thing a cook must not miss.
-    if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`, true);
-    // An empty line under every dish, so the eye finds where the next begins.
-    lines.push('');
-  });
+  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
 
   const note = params.orderNote?.trim();
   if (note != null && note.length > 0) {
@@ -1346,6 +1366,8 @@ export function buildCancelTicket(params: {
   stationName: string;
   orderNumber: number;
   tableLabel?: string;
+  /// Hall, counter or courier — printed in the head when there is no table.
+  orderType?: TicketOrderType;
   itemName: string;
   quantity: number;
   reason: string;
@@ -1357,21 +1379,21 @@ export function buildCancelTicket(params: {
 }): string {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
+  // The order ticket's layout (8 Dec 2026), with a loud "** ОТМЕНА **" on
+  // top and "НЕ ГОТОВИТЬ" under the dish, so it still tells itself apart
+  // from an order on the rail at a glance.
   const lines = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
-    orderLine(params.orderNumber, lang, params.tableLabel),
-    stamp(),
-    ALIGN_LEFT + rule('=', L),
-    ...calloutLines(L, {
+    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
+    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
+    ...kitchenDish(L, {
       name: params.itemName,
       quantity: params.quantity,
       note: params.note,
       details: [],
     }),
-    rule('-', L),
     ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
     rule('=', L),
-    ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
+    ...tallLines(L, word('doNotMake', lang)),
     KITCHEN_END,
   ];
   return lines.join('\n');
@@ -1397,27 +1419,15 @@ export function buildOrderCancelTicket(params: {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
   const lines = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
-    SIZE_TALL + BOLD_ON + word('orderCancelled', lang) + BOLD_OFF + SIZE_NORMAL,
-    orderLine(params.orderNumber, lang, params.tableLabel),
-    ...(params.orderType ? [`** ${orderTypeWord(params.orderType, lang)} **`] : []),
-    stamp(),
-    ALIGN_LEFT + rule('=', L),
+    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
+    ...tallLines(L, word('orderCancelled', lang)),
+    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
   ];
-  params.items.forEach((item, index) => {
-    if (index > 0) lines.push('');
-    lines.push(...calloutLines(L, item));
-    if (item.context != null) {
-      for (const chunk of wrap(`(${sanitize(item.context)})`, L.width - 3)) {
-        lines.push('   ' + chunk);
-      }
-    }
-  });
+  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
   lines.push(
-    rule('-', L),
     ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
     rule('=', L),
-    ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('doNotMake', lang) + BOLD_OFF + SIZE_NORMAL + ALIGN_LEFT,
+    ...tallLines(L, word('doNotMake', lang)),
     KITCHEN_END,
   );
   return lines.join('\n');
