@@ -5,6 +5,7 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsInt,
   IsNumber,
   IsOptional,
   IsString,
@@ -45,6 +46,16 @@ export class CreateProductDto {
   @IsEnum(StockUnitDto)
   baseUnit!: StockUnitDto;
 
+  @ApiPropertyOptional({
+    description:
+      'Группа справочника. Null — позиция в «Остальных». Не передана — остаётся та, что была: ' +
+      'старый экран кассы шлёт карточку целиком и про категории ещё не знает.',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsUUID()
+  categoryId?: string | null;
+
   @ApiPropertyOptional({ description: 'Warn below this. Null: no warning.' })
   @IsOptional()
   @IsNumber()
@@ -76,6 +87,31 @@ export class UpdateProductDto extends CreateProductDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+}
+
+/**
+ * Группа справочника: «Виски», «Молочные изделия», «Приправы».
+ *
+ * Поле в поле то же, что кафе-админ шлёт в облако (`stock-admin.dto.ts` там):
+ * обе стороны пишут одни и те же синхронизируемые строки, так что группа,
+ * заведённая на кассе, и группа, заведённая в браузере, обязаны получиться
+ * одинаковыми.
+ *
+ * «Остальные» сюда не попадают: это не строка таблицы, а то, как списки
+ * читают пустой `categoryId` у позиции.
+ */
+export class CreateStockCategoryDto {
+  @ApiProperty() @IsString() @MaxLength(120) nameEn!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) nameRu?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) nameTm?: string;
+
+  @ApiPropertyOptional({ description: 'Порядок в списке. Одинаковый — по имени.' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  sortOrder?: number;
+
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() isActive?: boolean;
 }
 
 export class CreateProductUnitDto {
