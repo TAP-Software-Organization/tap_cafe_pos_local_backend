@@ -265,6 +265,23 @@ describe('по закупочной и в долг', () => {
       expect(found.body.totalOwed).toBe('12.00');
     });
 
+    it('доставка уходит в долг без платы за доставку — она курьеру', async () => {
+      await grant('orders.debt');
+      const order = await twoLattes();
+      // Two lattes for 20 plus a 5 delivery fee: the guest owes the cafe 20.
+      await fixture.prisma.order.update({
+        where: { id: order.body.id },
+        data: { orderType: 'DELIVERY', tableId: null, deliveryFee: 5, total: 25 },
+      });
+      const res = await request(server())
+        .post(`/orders/${order.body.id}/debt`)
+        .set(as())
+        .send({ debtorKind: 'CUSTOMER', newCustomer: { fullName: 'Довлет', phone: '+99365000002' } })
+        .expect(201);
+      expect(res.body.order.orderStatus).toBe('CLOSED');
+      expect(res.body.debt.amount).toBe('20.00');
+    });
+
     it('погашение без открытой смены — 400', async () => {
       await grant('orders.debt');
       const order = await twoLattes();

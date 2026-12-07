@@ -74,11 +74,15 @@ export class DebtsService {
     if (TERMINAL_STATUSES.includes(order.orderStatus)) {
       httpFail(400, 'Order is already closed or cancelled');
     }
-    // A delivery is settled by its courier at pickup; a debt there would
-    // leave the courier holding food nobody paid for.
-    if (order.orderType === 'DELIVERY') httpFail(400, 'A delivery cannot be put on a tab');
-
-    const owed = round2(money(order.total).sub(order.amountPaid));
+    // A delivery can go on a tab too (Rasul, 8 Dec 2026): the guest owes the
+    // cafe the bill without the delivery fee — the fee is the courier's, the
+    // same split as courierDue — and once on the tab the courier owes the
+    // cafe nothing for it.
+    const cafeShare =
+      order.orderType === 'DELIVERY'
+        ? money(order.total).sub(order.deliveryFee ?? 0)
+        : money(order.total);
+    const owed = round2(cafeShare.sub(order.amountPaid));
     if (owed.lte(0)) httpFail(400, 'This bill is paid in full — there is nothing to owe');
 
     const debtor = await this.resolveDebtor(ctx, dto);
