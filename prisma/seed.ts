@@ -152,10 +152,8 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'shifts.close',
     'menu.view',
     'menu.set_active',
-    // Sees what is on the shelf — a dish goes off the menu when an ingredient
-    // runs out, and the person at the till is the one asked why. Moving it or
-    // naming new ingredients is the branch admin's (Rasul, 23 Oct 2026).
-    'stock.view',
+    // No stock.view: the cashier sees neither the stock nor its reports
+    // (Rasul, 8 Dec 2026 — removed from the role on prod the same day).
     // The orders tab opens on the floor grid, so a cashier has to be able to
     // see the tables before they can see any bills. Waiters already had this.
     'tables.view',
