@@ -38,6 +38,14 @@ import {
   sendTicket,
 } from './escpos-printer';
 import type { TicketOrderType } from './escpos-printer';
+import { ticketOrderTypeWord } from './escpos-printer';
+
+/// Where a moved order was or is going: a table by name, or a kind of order.
+export type MovePlace = string | { orderType: TicketOrderType };
+
+function placeLabel(place: MovePlace, lang: TicketLang): string {
+  return typeof place === 'string' ? place : ticketOrderTypeWord(place.orderType, lang);
+}
 import { courierTarget } from '../settings/receipt-printer-target';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -405,11 +413,15 @@ export class KitchenService {
   /// kitchen that finished its part half an hour ago has nothing left to
   /// carry anywhere. A screen station is told by its queue, which re-reads
   /// the table with everything else.
+  ///
+  /// A place is a table's name, or an order kind (`{ orderType }`) when the
+  /// order left the tables for «С собой», «Доставка» or «Персонал», or came
+  /// from one — that one is written in each station's own language.
   async printMoveNotice(
     order: { orderNumber: number },
     stationIds: string[],
-    fromLabel: string,
-    toLabel: string,
+    fromLabel: MovePlace,
+    toLabel: MovePlace,
   ): Promise<void> {
     const cooking = await this.prisma.kitchenStation.findMany({
       where: { id: { in: [...new Set(stationIds)] } },
@@ -433,8 +445,8 @@ export class KitchenService {
       const result = await this.printTo(station, buildMoveTicket({
           stationName: station.name,
           orderNumber: order.orderNumber,
-          fromLabel,
-          toLabel,
+          fromLabel: placeLabel(fromLabel, this.langOf(station)),
+          toLabel: placeLabel(toLabel, this.langOf(station)),
           lang: this.langOf(station),
           paperWidth: station.paperWidth,
         }),

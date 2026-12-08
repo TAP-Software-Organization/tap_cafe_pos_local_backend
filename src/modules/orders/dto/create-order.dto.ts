@@ -52,9 +52,11 @@ export class CreateOrderDto {
   @IsBoolean()
   overrideBookingHold?: boolean;
 
-  @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY'] })
-  @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])
-  orderType!: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+  /// STAFF — «Персонал»: сотрудникам и знакомым, без стола; платится как
+  /// обычный заказ (8 дек 2026).
+  @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'] })
+  @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'])
+  orderType!: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'STAFF';
 
   @ApiPropertyOptional({ description: 'Required for DINE_IN' })
   @IsOptional()

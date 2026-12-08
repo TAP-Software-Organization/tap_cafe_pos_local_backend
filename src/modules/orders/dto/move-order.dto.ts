@@ -3,7 +3,11 @@ import { IsBoolean, IsOptional, IsUUID } from 'class-validator';
 
 /// Where the guests have moved to.
 export class MoveOrderDto {
-  @ApiProperty({ description: 'The table the order is moving to. Must be free.' })
+  @ApiProperty({
+    description:
+      'The table the order is moving to. A busy table takes it as a separate bill ' +
+      '(split_from_order_id → the bill already there).',
+  })
   @IsUUID()
   tableId!: string;
 

@@ -151,6 +151,7 @@ const WORDS = {
   deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
   dineIn: { en: 'DINE-IN', ru: 'В ЗАЛ', tm: 'ZALDA' },
   takeaway: { en: 'TAKEAWAY', ru: 'С СОБОЙ', tm: 'ÖZI BILEN' },
+  staff: { en: 'STAFF', ru: 'ПЕРСОНАЛ', tm: 'IŞGÄRLER' },
   tableLabel: { en: 'Table', ru: 'Стол', tm: 'Stol' },
   timeLabel: { en: 'Time', ru: 'Время', tm: 'Wagt' },
   phone: { en: 'Phone', ru: 'Телефон', tm: 'Telefon' },
@@ -959,10 +960,23 @@ function stamp(at: Date = new Date()): string {
 /// Where the order is going. A cook reads the rail in seconds and has to tell
 /// a table from a courier bag without hunting for the table number — and an
 /// order with no table is not automatically a delivery, it can be takeaway.
-export type TicketOrderType = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+export type TicketOrderType = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'STAFF';
 
 const orderTypeWord = (type: TicketOrderType, lang: TicketLang) =>
-  word(type === 'DELIVERY' ? 'deliveryTo' : type === 'TAKEAWAY' ? 'takeaway' : 'dineIn', lang);
+  word(
+    type === 'DELIVERY'
+      ? 'deliveryTo'
+      : type === 'TAKEAWAY'
+        ? 'takeaway'
+        : type === 'STAFF'
+          ? 'staff'
+          : 'dineIn',
+    lang,
+  );
+
+/// The word for an order kind on paper, for notices that name where an order
+/// went (a move off a table to «С собой»). Exported for the move notice.
+export const ticketOrderTypeWord = orderTypeWord;
 
 /// `Order #12` and the table it belongs to, as one line the eye can scan.
 ///

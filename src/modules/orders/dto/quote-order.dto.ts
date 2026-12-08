@@ -33,13 +33,13 @@ export class QuoteOrderDto {
   items!: AddItemDto[];
 
   @ApiProperty({
-    enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY'],
+    enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'],
     required: false,
     description: 'Only delivery adds a fee; anything else prices the food alone',
   })
   @IsOptional()
-  @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY'])
-  orderType?: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY';
+  @IsIn(['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'])
+  orderType?: 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'STAFF';
 
   /// Цена поездки, поставленная руками. Та же, что уйдёт с заказом: счёт на
   /// экране кассы должен называть ту цифру, которую заплатят, иначе квота
