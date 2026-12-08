@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
-import type { Period } from './sales-reports.service';
+import { inHours, localDay, periodOut, type Period } from './sales-reports.service';
 
 /**
  * «Отчёты → Доставка»: what guests paid for delivery and what of it the
@@ -39,15 +40,17 @@ export class DeliveryReportsService {
   constructor(private readonly prisma: PrismaService) {}
 
   async delivery(branchId: string, p: Period) {
-    const { tz, start, end, prevStart } = p;
+    const { start, end, prevStart } = p;
+    const C = Prisma.sql`created_at`;
+    const OC = Prisma.sql`o.created_at`;
     const [cur, prev, cancelled, byDay, byCourier, byFee] = await Promise.all([
-      this.totals(branchId, start, end),
-      this.totals(branchId, prevStart, start),
+      this.totals(branchId, start, end, inHours(p, OC)),
+      this.totals(branchId, prevStart, start, inHours(p, OC)),
       this.prisma.$queryRaw<{ orders: number; fees: number }[]>`
         SELECT COUNT(*)::int AS orders, COALESCE(SUM(delivery_fee), 0)::float AS fees
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_type = 'DELIVERY' AND order_status = 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}`,
+          AND created_at >= ${start} AND created_at < ${end} ${inHours(p, C)}`,
       this.prisma.$queryRaw<{ date: string; orders: number; fees: number; courierFees: number }[]>`
         SELECT to_char(d.day, 'YYYY-MM-DD') AS date,
                COUNT(o.id)::int AS orders,
@@ -56,8 +59,8 @@ export class DeliveryReportsService {
         FROM generate_series(${p.from}::date, ${p.to}::date, '1 day') d(day)
         LEFT JOIN orders o ON o.branch_id = ${branchId}::uuid
           AND o.order_type = 'DELIVERY' AND o.order_status <> 'CANCELLED'
-          AND o.created_at >= ${start} AND o.created_at < ${end}
-          AND (o.created_at AT TIME ZONE ${tz})::date = d.day
+          AND o.created_at >= ${start} AND o.created_at < ${end} ${inHours(p, OC)}
+          AND ${localDay(p, OC)} = d.day
         LEFT JOIN deliveries dl ON dl.order_id = o.id
         GROUP BY d.day ORDER BY d.day`,
       this.prisma.$queryRaw<
@@ -75,19 +78,19 @@ export class DeliveryReportsService {
         LEFT JOIN couriers c ON c.id = dl.courier_id
         LEFT JOIN users u ON u.id = c.user_id
         WHERE o.branch_id = ${branchId}::uuid AND o.order_type = 'DELIVERY' AND o.order_status <> 'CANCELLED'
-          AND o.created_at >= ${start} AND o.created_at < ${end}
+          AND o.created_at >= ${start} AND o.created_at < ${end} ${inHours(p, OC)}
         GROUP BY c.id ORDER BY fees DESC`,
       // How the money splits by price: 10 m. × 40, 20 m. × 12, free × 3.
       this.prisma.$queryRaw<{ fee: number; orders: number; amount: number }[]>`
         SELECT delivery_fee::float AS fee, COUNT(*)::int AS orders, COALESCE(SUM(delivery_fee), 0)::float AS amount
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_type = 'DELIVERY' AND order_status <> 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}
+          AND created_at >= ${start} AND created_at < ${end} ${inHours(p, C)}
         GROUP BY delivery_fee ORDER BY delivery_fee DESC`,
     ]);
 
     return {
-      period: { from: p.from, to: p.to, days: p.days, timezone: p.tz },
+      period: periodOut(p),
       currency: 'TMT',
       summary: {
         ...summarize(cur),
@@ -109,7 +112,7 @@ export class DeliveryReportsService {
     };
   }
 
-  private async totals(branchId: string, from: Date, to: Date): Promise<DeliveryTotals> {
+  private async totals(branchId: string, from: Date, to: Date, h: Prisma.Sql = Prisma.empty): Promise<DeliveryTotals> {
     const [r] = await this.prisma.$queryRaw<DeliveryTotals[]>`
       SELECT COUNT(o.id)::int AS orders,
              COALESCE(SUM(o.delivery_fee), 0)::float AS fees,
@@ -122,7 +125,7 @@ export class DeliveryReportsService {
       FROM orders o
       LEFT JOIN deliveries dl ON dl.order_id = o.id
       WHERE o.branch_id = ${branchId}::uuid AND o.order_type = 'DELIVERY' AND o.order_status <> 'CANCELLED'
-        AND o.created_at >= ${from} AND o.created_at < ${to}`;
+        AND o.created_at >= ${from} AND o.created_at < ${to} ${h}`;
     return {
       orders: r?.orders ?? 0,
       fees: num(r?.fees),

@@ -181,7 +181,8 @@ describe('offline reports (the cabinet reports on the box)', () => {
 
   it('sales: totals by the branch day, cancelled left out, money from the till, delivery fee left to the courier', async () => {
     const { body: r } = await get(`/reports/sales${PERIOD}`).expect(200);
-    expect(r.period).toEqual({ from: '2026-11-10', to: '2026-11-11', days: 2, timezone: 'Asia/Ashgabat' });
+    // The time keys are always there — null for whole days — so the till can tell a box that knows hours.
+    expect(r.period).toEqual({ from: '2026-11-10', to: '2026-11-11', days: 2, timezone: 'Asia/Ashgabat', timeFrom: null, timeTo: null, timeMode: null });
     expect(r.summary).toMatchObject({ revenue: 160, orders: 4, guests: 2, discounts: 10, deliveryFees: 10, writeOffs: 25, cancelledOrders: 1, cancelledAmount: 45, paid: 140, refunds: 5, onTab: 7, onTabOrders: 1, debtsRepaid: 3, debtsRepaidCount: 1, moneyIn: 138 });
     expect(r.summary.avgCheck).toBeCloseTo(40);
     expect(r.previous).toMatchObject({ revenue: 70, orders: 1 });
@@ -251,6 +252,54 @@ describe('offline reports (the cabinet reports on the box)', () => {
       { fee: 20, orders: 1, amount: 20 },
       { fee: 10, orders: 3, amount: 30 },
       { fee: 0, orders: 1, amount: 0 },
+    ]);
+  });
+
+  // Hours of the day — the cloud's sales-reports.db.spec.ts cases, through HTTP.
+  // Ashgabat: o1 09:00, o2 23:30 and the takeaway 00:30 on the 10th, the
+  // previous period's order 23:30 on the 9th, the cancelled one 12:00 and the
+  // write-off 13:00 on the 11th.
+  it('hours: daily 09:00–12:00 keeps the mornings, money and the previous period too', async () => {
+    const q = `${PERIOD}&timeFrom=09:00&timeTo=12:00`;
+    const { body: r } = await get(`/reports/sales${q}`).expect(200);
+    expect(r.period).toMatchObject({ timeFrom: '09:00', timeTo: '12:00', timeMode: 'daily' });
+    expect(r.summary).toMatchObject({ revenue: 100, orders: 1, cancelledOrders: 0, writeOffs: 0, paid: 100, refunds: 5, onTab: 0, debtsRepaid: 0 });
+    expect(r.previous).toMatchObject({ revenue: 0, orders: 0 });
+    expect(r.byHour.map((h: any) => [h.hour, h.orders])).toEqual([[9, 1]]);
+    expect((await get(`/reports/dishes${q}`).expect(200)).body.totals).toMatchObject({ revenue: 100, qty: 3 });
+    expect((await get(`/reports/staff${q}`).expect(200)).body.waiters.map((w: any) => w.name)).toEqual(['waiterA']);
+    expect((await get(`/reports/cancellations${q}`).expect(200)).body.totals).toEqual({ orders: 0, ordersAmount: 0, lines: 1, linesAmount: 15, writeOffs: 0, writeOffsAmount: 0 });
+    const { body: e } = await get(`/reports/events${PERIOD}&timeFrom=09:00&timeTo=10:00`).expect(200);
+    expect(e.events.map((x: any) => x.action)).toEqual(['order.opened']);
+    expect(e.staff).toEqual([{ id: user.waiterA, name: 'waiterA' }]);
+  });
+
+  it('hours: daily 23:00–01:00 runs past midnight; the night of the 9th is the previous period', async () => {
+    const { body: r } = await get(`/reports/sales${PERIOD}&timeFrom=23:00&timeTo=01:00`).expect(200);
+    expect(r.summary).toMatchObject({ revenue: 40, orders: 1, paid: 40 });
+    expect(r.previous).toMatchObject({ revenue: 90, orders: 2 });
+    expect(r.byDay.map((d: any) => [d.date, d.revenue, d.orders])).toEqual([['2026-11-10', 40, 1], ['2026-11-11', 0, 0]]);
+    const { body: n } = await get('/reports/sales?from=2026-11-09&to=2026-11-10&timeFrom=22:00&timeTo=03:00').expect(200);
+    expect(n.byDay.map((d: any) => [d.date, d.revenue, d.orders])).toEqual([['2026-11-09', 90, 2], ['2026-11-10', 40, 1]]);
+  });
+
+  it('hours: span 10th 10:00 → 11th 12:30 is one stretch; bad times refused', async () => {
+    const { body: r } = await get(`/reports/sales${PERIOD}&timeFrom=10:00&timeTo=12:30&timeMode=span`).expect(200);
+    expect(r.period).toMatchObject({ timeFrom: '10:00', timeTo: '12:30', timeMode: 'span' });
+    expect(r.summary).toMatchObject({ revenue: 40, orders: 1, cancelledOrders: 1, writeOffs: 0, debtsRepaid: 0, onTab: 7 });
+    await get(`/reports/sales${PERIOD}&timeFrom=25:00`).expect(400);
+    await get(`/reports/sales${PERIOD}&timeFrom=10:00&timeMode=weekly`).expect(400);
+    await get('/reports/sales?from=2026-11-10&to=2026-11-10&timeFrom=22:00&timeTo=03:00&timeMode=span').expect(400);
+  });
+
+  it('hours: delivery 22:00–02:00, the small hours on the evening before', async () => {
+    const { body: r } = await get('/reports/delivery?from=2026-10-10&to=2026-10-11&timeFrom=22:00&timeTo=02:00').expect(200);
+    expect(r.period).toMatchObject({ timeFrom: '22:00', timeTo: '02:00', timeMode: 'daily' });
+    expect(r.summary).toMatchObject({ orders: 1, fees: 10, courierFees: 5, cancelledOrders: 0 });
+    expect(r.previous).toMatchObject({ orders: 1, fees: 10 });
+    expect(r.byDay.map((d: any) => [d.date, d.orders, d.fees, d.courierFees])).toEqual([
+      ['2026-10-10', 1, 10, 5],
+      ['2026-10-11', 0, 0, 0],
     ]);
   });
 

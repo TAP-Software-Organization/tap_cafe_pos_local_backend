@@ -2,7 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
-import { startOfDayIn } from './zoned-day';
+import { startOfDayIn, zoneOffsetMs } from './zoned-day';
 
 /**
  * The cabinet's «Отчёты» (sales, dishes, staff, cancellations), on the box.
@@ -16,9 +16,34 @@ import { startOfDayIn } from './zoned-day';
  * created, by the branch's own calendar, and a cancelled order earns
  * nothing. Days are the branch's (`zoned-day.ts`) — the server runs on UTC.
  */
-export type Period = { tz: string; from: string; to: string; start: Date; end: Date; prevStart: Date; days: number };
+export type Period = {
+  tz: string;
+  from: string;
+  to: string;
+  start: Date;
+  end: Date;
+  prevStart: Date;
+  days: number;
+  /** The hours of the day the report keeps; null — whole days. */
+  hours?: HourWindow | null;
+};
+
+/**
+ * Hours on top of the dates (Rasul, 8 Dec 2026: «фильтр по дате и времени»).
+ * Optional query params `timeFrom` / `timeTo` (HH:MM, the branch's clock;
+ * `timeTo` may be 24:00) and `timeMode`:
+ *  - `daily` (default): on every day of the period, only what happened
+ *    between the two times. 18:00–23:00 is the evenings; 22:00–03:00 runs
+ *    past midnight, and the small hours count on the evening they belong to.
+ *  - `span`: one stretch, from `timeFrom` on the first day to `timeTo` on the
+ *    last (00:00 as the end means the end of that day).
+ * Old clients send neither and get whole days, as before.
+ */
+export type TimeQuery = { timeFrom?: string; timeTo?: string; timeMode?: string };
+export type HourWindow = { from: string; to: string; mode: 'daily' | 'span'; fromMin: number; toMin: number };
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 const MAX_DAYS = 366;
 /** An order line the guest is not paying for: taken off the bill, not charged. */
 const LINE_LIVE = Prisma.sql`(oi.cancelled_at IS NULL OR oi.charge_guest)`;
@@ -40,13 +65,14 @@ export const NET_TOTAL_O = Prisma.sql`(o.total - COALESCE(o.delivery_fee, 0))`;
  * only as much of it as was really paid (a courier who hands over the order
  * price alone paid no fee through the till).
  */
-export function tillPayments(branchId: string, from: Date, to: Date) {
+export function tillPayments(branchId: string, from: Date, to: Date, p?: Period) {
   return Prisma.sql`
     pw AS (
       SELECT op.* FROM order_payments op
       WHERE op.branch_id = ${branchId}::uuid
         AND (op.status = 'CAPTURED' OR op.refund_of IS NOT NULL)
         AND COALESCE(op.captured_at, op.created_at) >= ${from} AND COALESCE(op.captured_at, op.created_at) < ${to}
+        ${p ? inHours(p, Prisma.sql`COALESCE(op.captured_at, op.created_at)`) : Prisma.empty}
     ),
     paid AS (
       SELECT p.order_id, SUM(p.amount) AS cap,
@@ -75,20 +101,21 @@ export class SalesReportsService {
    * `from`/`to` are the branch's calendar dates, both included. Missing ones
    * give the last 7 days; the previous period is the same length right before.
    */
-  async period(branchId: string, from?: string, to?: string, now = new Date()): Promise<Period> {
+  async period(branchId: string, from?: string, to?: string, time?: TimeQuery, now = new Date()): Promise<Period> {
     const tz =
       (await this.prisma.branch.findUnique({ where: { id: branchId }, select: { timezone: true } }))?.timezone ??
       'Asia/Ashgabat';
-    return periodOf(tz, from, to, now);
+    return periodOf(tz, from, to, now, time);
   }
 
   // ---------------------------------------------------------------- sales
 
   async sales(branchId: string, p: Period) {
     const { tz, start, end, prevStart } = p;
+    const h = inHours(p, C);
     const [cur, prev, byDay, byHour, byWeekday, channels, payments, plannedPay, cancelled, tabs] = await Promise.all([
-      this.totals(branchId, start, end),
-      this.totals(branchId, prevStart, start),
+      this.totals(branchId, start, end, h),
+      this.totals(branchId, prevStart, start, h),
       this.prisma.$queryRaw<{ date: string; revenue: number; orders: number; guests: number; discounts: number }[]>`
         SELECT to_char(d.day, 'YYYY-MM-DD') AS date,
                COALESCE(SUM(${NET_TOTAL_O}), 0)::float AS revenue,
@@ -98,34 +125,34 @@ export class SalesReportsService {
         FROM generate_series(${p.from}::date, ${p.to}::date, '1 day') d(day)
         LEFT JOIN orders o ON o.branch_id = ${branchId}::uuid
           AND o.order_status <> 'CANCELLED'
-          AND o.created_at >= ${start} AND o.created_at < ${end}
-          AND (o.created_at AT TIME ZONE ${tz})::date = d.day
+          AND o.created_at >= ${start} AND o.created_at < ${end} ${inHours(p, OC)}
+          AND ${localDay(p, OC)} = d.day
         GROUP BY d.day ORDER BY d.day`,
       this.prisma.$queryRaw<{ hour: number; orders: number; revenue: number }[]>`
         SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE ${tz})::int AS hour,
                COUNT(*)::int AS orders, COALESCE(SUM(${NET_TOTAL}), 0)::float AS revenue
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}
+          AND created_at >= ${start} AND created_at < ${end} ${h}
         GROUP BY 1 ORDER BY 1`,
       this.prisma.$queryRaw<{ weekday: number; orders: number; revenue: number }[]>`
-        SELECT EXTRACT(ISODOW FROM created_at AT TIME ZONE ${tz})::int AS weekday,
+        SELECT EXTRACT(ISODOW FROM ${localDay(p, C)})::int AS weekday,
                COUNT(*)::int AS orders, COALESCE(SUM(${NET_TOTAL}), 0)::float AS revenue
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}
+          AND created_at >= ${start} AND created_at < ${end} ${h}
         GROUP BY 1 ORDER BY 1`,
       this.prisma.$queryRaw<{ type: string; orders: number; revenue: number; guests: number }[]>`
         SELECT order_type::text AS type, COUNT(*)::int AS orders,
                COALESCE(SUM(${NET_TOTAL}), 0)::float AS revenue, COALESCE(SUM(guests_count), 0)::int AS guests
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}
+          AND created_at >= ${start} AND created_at < ${end} ${h}
         GROUP BY 1 ORDER BY revenue DESC`,
       // Money the till actually took, by when it was taken. A refund is its own
       // row pointing at the payment it returns.
       this.prisma.$queryRaw<{ method: string; payments: number; amount: number; refunds: number }[]>`
-        WITH ${tillPayments(branchId, start, end)}
+        WITH ${tillPayments(branchId, start, end, p)}
         SELECT type::text AS method,
                COUNT(*) FILTER (WHERE refund_of IS NULL)::int AS payments,
                COALESCE(SUM(net) FILTER (WHERE refund_of IS NULL), 0)::float AS amount,
@@ -139,24 +166,24 @@ export class SalesReportsService {
                COALESCE(SUM(${NET_TOTAL}), 0)::float AS revenue
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}
+          AND created_at >= ${start} AND created_at < ${end} ${h}
         GROUP BY 1 ORDER BY revenue DESC`,
       this.prisma.$queryRaw<{ orders: number; amount: number }[]>`
         SELECT COUNT(*)::int AS orders, COALESCE(SUM(total), 0)::float AS amount
         FROM orders
         WHERE branch_id = ${branchId}::uuid AND order_status = 'CANCELLED'
-          AND created_at >= ${start} AND created_at < ${end}`,
+          AND created_at >= ${start} AND created_at < ${end} ${h}`,
       // Bills put on a tab in the period, and debts paid back in it — by when
       // each happened (Rasul, 8 Dec 2026: «оплаченные и в долг»).
       this.prisma.$queryRaw<{ onTab: number; onTabOrders: number; repaid: number; repaidCount: number }[]>`
         SELECT (SELECT COALESCE(SUM(amount), 0) FROM debts
-                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end})::float AS "onTab",
+                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end} ${h})::float AS "onTab",
                (SELECT COUNT(*) FROM debts
-                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end})::int AS "onTabOrders",
+                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end} ${h})::int AS "onTabOrders",
                (SELECT COALESCE(SUM(amount), 0) FROM debt_payments
-                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end})::float AS repaid,
+                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end} ${h})::float AS repaid,
                (SELECT COUNT(*) FROM debt_payments
-                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end})::int AS "repaidCount"`,
+                 WHERE branch_id = ${branchId}::uuid AND created_at >= ${start} AND created_at < ${end} ${h})::int AS "repaidCount"`,
     ]);
     const paid = payments.reduce((s, r) => s + r.amount, 0);
     const refunds = payments.reduce((s, r) => s + r.refunds, 0);
@@ -189,7 +216,7 @@ export class SalesReportsService {
     };
   }
 
-  private async totals(branchId: string, from: Date, to: Date) {
+  private async totals(branchId: string, from: Date, to: Date, h: Prisma.Sql = Prisma.empty) {
     const [r] = await this.prisma.$queryRaw<
       { revenue: number; orders: number; guests: number; subtotal: number; discounts: number; deliveryFees: number; bookingFees: number; tax: number; writeOffs: number }[]
     >`
@@ -204,7 +231,7 @@ export class SalesReportsService {
              COALESCE(SUM(write_off_amount), 0)::float AS "writeOffs"
       FROM orders
       WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED'
-        AND created_at >= ${from} AND created_at < ${to}`;
+        AND created_at >= ${from} AND created_at < ${to} ${h}`;
     const orders = r?.orders ?? 0;
     return {
       revenue: num(r?.revenue),
@@ -245,7 +272,7 @@ export class SalesReportsService {
       LEFT JOIN dishes d ON d.id = oi.dish_id
       LEFT JOIN categories c ON c.id = d.category_id
       WHERE o.branch_id = ${branchId}::uuid AND o.order_status <> 'CANCELLED'
-        AND o.created_at >= ${p.start} AND o.created_at < ${p.end}
+        AND o.created_at >= ${p.start} AND o.created_at < ${p.end} ${inHours(p, OC)}
         AND ${LINE_LIVE}
       GROUP BY 1`;
 
@@ -301,10 +328,10 @@ export class SalesReportsService {
                COALESCE(SUM(o.discount_total) FILTER (WHERE o.order_status <> 'CANCELLED'), 0)::float AS discounts
         FROM orders o
         LEFT JOIN users u ON u.id = COALESCE(o.served_by, o.created_by)
-        WHERE o.branch_id = ${branchId}::uuid AND o.created_at >= ${p.start} AND o.created_at < ${p.end}
+        WHERE o.branch_id = ${branchId}::uuid AND o.created_at >= ${p.start} AND o.created_at < ${p.end} ${inHours(p, OC)}
         GROUP BY u.id ORDER BY revenue DESC`,
       this.prisma.$queryRaw<{ userId: string | null; name: string | null; phone: string | null; payments: number; amount: number; cash: number; card: number; giftCard: number; refunds: number }[]>`
-        WITH ${tillPayments(branchId, p.start, p.end)}
+        WITH ${tillPayments(branchId, p.start, p.end, p)}
         SELECT u.id::text AS "userId", MAX(u.username) AS name, MAX(u.phone) AS phone,
                COUNT(*) FILTER (WHERE op.refund_of IS NULL)::int AS payments,
                COALESCE(SUM(op.net) FILTER (WHERE op.refund_of IS NULL), 0)::float AS amount,
@@ -322,6 +349,7 @@ export class SalesReportsService {
         FROM debt_payments dp
         LEFT JOIN users u ON u.id = dp.created_by
         WHERE dp.branch_id = ${branchId}::uuid AND dp.created_at >= ${p.start} AND dp.created_at < ${p.end}
+          ${inHours(p, Prisma.sql`dp.created_at`)}
         GROUP BY u.id`,
     ]);
     const rows = new Map<string, any>();
@@ -360,7 +388,7 @@ export class SalesReportsService {
                o.cancelled_reason AS reason, COALESCE(u.username, u.phone) AS by
         FROM orders o LEFT JOIN users u ON u.id = o.cancelled_by
         WHERE o.branch_id = ${branchId}::uuid AND o.order_status = 'CANCELLED'
-          AND o.created_at >= ${p.start} AND o.created_at < ${p.end}
+          AND o.created_at >= ${p.start} AND o.created_at < ${p.end} ${inHours(p, OC)}
         ORDER BY o.created_at DESC LIMIT 300`,
       this.prisma.$queryRaw<{ reason: string | null; lines: number; qty: number; amount: number }[]>`
         SELECT oi.cancel_reason::text AS reason, COUNT(*)::int AS lines, SUM(oi.quantity)::int AS qty,
@@ -368,7 +396,7 @@ export class SalesReportsService {
         FROM order_items oi JOIN orders o ON o.id = oi.order_id
         WHERE o.branch_id = ${branchId}::uuid AND o.created_at >= ${opened} AND o.created_at < ${p.end}
           AND oi.cancelled_at IS NOT NULL AND NOT oi.charge_guest
-          AND oi.cancelled_at >= ${p.start} AND oi.cancelled_at < ${p.end}
+          AND oi.cancelled_at >= ${p.start} AND oi.cancelled_at < ${p.end} ${inHours(p, Prisma.sql`oi.cancelled_at`)}
         GROUP BY 1 ORDER BY amount DESC`,
       this.prisma.$queryRaw<{ id: string; orderNumber: number; publicNumber: number | null; name: string; nameRu: string | null; nameTm: string | null; qty: number; amount: number; reason: string | null; note: string | null; at: Date; by: string | null }[]>`
         SELECT oi.id::text AS id, o.order_number AS "orderNumber", o.public_number AS "publicNumber",
@@ -378,7 +406,7 @@ export class SalesReportsService {
         FROM order_items oi JOIN orders o ON o.id = oi.order_id LEFT JOIN users u ON u.id = oi.cancelled_by
         WHERE o.branch_id = ${branchId}::uuid AND o.created_at >= ${opened} AND o.created_at < ${p.end}
           AND oi.cancelled_at IS NOT NULL AND NOT oi.charge_guest
-          AND oi.cancelled_at >= ${p.start} AND oi.cancelled_at < ${p.end}
+          AND oi.cancelled_at >= ${p.start} AND oi.cancelled_at < ${p.end} ${inHours(p, Prisma.sql`oi.cancelled_at`)}
         ORDER BY oi.cancelled_at DESC LIMIT 300`,
       this.prisma.$queryRaw<{ id: string; number: number; publicNumber: number | null; total: number; amount: number; reason: string | null; at: Date | null; by: string | null }[]>`
         SELECT o.id::text AS id, o.order_number AS number, o.public_number AS "publicNumber", o.total::float AS total,
@@ -386,7 +414,7 @@ export class SalesReportsService {
                COALESCE(u.username, u.phone) AS by
         FROM orders o LEFT JOIN users u ON u.id = o.write_off_by
         WHERE o.branch_id = ${branchId}::uuid AND o.write_off_amount > 0
-          AND o.created_at >= ${p.start} AND o.created_at < ${p.end}
+          AND o.created_at >= ${p.start} AND o.created_at < ${p.end} ${inHours(p, OC)}
         ORDER BY o.created_at DESC LIMIT 300`,
       // The lists stop at 300 rows; the totals are counted, not added up from them.
       this.prisma.$queryRaw<{ orders: number; ordersAmount: number; writeOffs: number; writeOffsAmount: number }[]>`
@@ -395,7 +423,7 @@ export class SalesReportsService {
                COUNT(*) FILTER (WHERE write_off_amount > 0)::int AS "writeOffs",
                COALESCE(SUM(write_off_amount) FILTER (WHERE write_off_amount > 0), 0)::float AS "writeOffsAmount"
         FROM orders
-        WHERE branch_id = ${branchId}::uuid AND created_at >= ${p.start} AND created_at < ${p.end}`,
+        WHERE branch_id = ${branchId}::uuid AND created_at >= ${p.start} AND created_at < ${p.end} ${inHours(p, C)}`,
     ]);
     const t = totals[0];
     return {
@@ -429,8 +457,14 @@ export class SalesReportsService {
     f: { userId?: string; action?: string; orderNumber?: number; orderId?: string; limit?: number },
   ) {
     const where: Prisma.OrderEventWhereInput = { branchId };
+    // Hours of each day as their own ranges: the journal is read through
+    // Prisma, and a handful of ranges stay on the (branch, occurred_at) index.
+    const hours = dailyRanges(p).map((r) => ({ occurredAt: { gte: r.start, lt: r.end } }));
     if (f.orderId) where.orderId = f.orderId;
-    else where.occurredAt = { gte: p.start, lt: p.end };
+    else {
+      where.occurredAt = { gte: p.start, lt: p.end };
+      if (hours.length) where.OR = hours;
+    }
     if (f.userId) where.actorUserId = f.userId;
     if (f.action) where.action = { startsWith: f.action };
     if (f.orderNumber) where.orderNumber = f.orderNumber;
@@ -442,7 +476,7 @@ export class SalesReportsService {
         ? Promise.resolve([] as { actorUserId: string | null; actorName: string | null }[])
         : this.prisma.orderEvent.groupBy({
             by: ['actorUserId', 'actorName'],
-            where: { branchId, occurredAt: { gte: p.start, lt: p.end }, actorUserId: { not: null } },
+            where: { branchId, occurredAt: { gte: p.start, lt: p.end }, actorUserId: { not: null }, ...(hours.length ? { OR: hours } : {}) },
           }),
     ]);
     return {
@@ -470,17 +504,99 @@ export class SalesReportsService {
 }
 
 /** The period for a zone; pure, so the date rules are tested without a database. */
-export function periodOf(tz: string, from?: string, to?: string, now = new Date()): Period {
+export function periodOf(tz: string, from?: string, to?: string, now = new Date(), time?: TimeQuery): Period {
   if ((from && !realDate(from)) || (to && !realDate(to))) throw new BadRequestException('Dates are YYYY-MM-DD');
   const toD = to || ymdIn(tz, now);
   const fromD = from || addDays(toD, -6);
   if (fromD > toD) throw new BadRequestException('The period starts after it ends');
   const days = Math.round((Date.parse(`${toD}T00:00:00Z`) - Date.parse(`${fromD}T00:00:00Z`)) / 86_400_000) + 1;
   if (days > MAX_DAYS) throw new BadRequestException(`A report covers at most ${MAX_DAYS} days`);
-  const start = midnight(tz, fromD);
-  const end = midnight(tz, addDays(toD, 1));
-  const prevStart = midnight(tz, addDays(fromD, -days));
-  return { tz, from: fromD, to: toD, start, end, prevStart, days };
+  const hours = hourWindow(time);
+  let start = midnight(tz, fromD);
+  let end = midnight(tz, addDays(toD, 1));
+  let prevStart = midnight(tz, addDays(fromD, -days));
+  if (hours?.mode === 'daily') {
+    // From the first evening's start to the last evening's end — the next
+    // morning when the window runs past midnight. The hours in between are
+    // cut by `inHours`, after this range has picked the rows off the index.
+    const overnight = hours.toMin <= hours.fromMin;
+    start = wallAt(tz, fromD, hours.fromMin);
+    end = wallAt(tz, overnight ? addDays(toD, 1) : toD, hours.toMin);
+    prevStart = wallAt(tz, addDays(fromD, -days), hours.fromMin);
+  } else if (hours?.mode === 'span') {
+    start = wallAt(tz, fromD, hours.fromMin);
+    end = wallAt(tz, toD, hours.toMin || 1440);
+    if (end <= start) throw new BadRequestException('The period starts after it ends');
+    prevStart = new Date(start.getTime() - (end.getTime() - start.getTime()));
+  }
+  return { tz, from: fromD, to: toD, start, end, prevStart, days, hours };
+}
+
+/** The hour window asked for, or null for whole days. */
+export function hourWindow(t?: TimeQuery): HourWindow | null {
+  if (!t || (!t.timeFrom && !t.timeTo && !t.timeMode)) return null;
+  const from = t.timeFrom || '00:00';
+  const to = t.timeTo || '24:00';
+  if (!HHMM.test(from) || !(HHMM.test(to) || to === '24:00')) throw new BadRequestException('Times are HH:MM');
+  if (t.timeMode && t.timeMode !== 'daily' && t.timeMode !== 'span') throw new BadRequestException('timeMode is daily or span');
+  const fromMin = minutes(from);
+  const toMin = minutes(to);
+  // Midnight to midnight is every hour there is: whole days, as without it.
+  if (fromMin === 0 && (toMin === 0 || toMin === 1440)) return null;
+  return { from, to, mode: t.timeMode === 'span' ? 'span' : 'daily', fromMin, toMin };
+}
+
+const minutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+
+const C = Prisma.sql`created_at`;
+const OC = Prisma.sql`o.created_at`;
+
+/**
+ * `AND` the instant in `col` falls in the daily hours, by the branch's clock —
+ * or nothing. It goes after the `>= start AND < end` bound, so the rows still
+ * come off the (branch_id, created_at) index and only those are checked.
+ */
+export function inHours(p: Period, col: Prisma.Sql): Prisma.Sql {
+  const w = p.hours;
+  if (!w || w.mode !== 'daily' || w.fromMin === w.toMin) return Prisma.empty;
+  const tod = Prisma.sql`(${col} AT TIME ZONE ${p.tz})::time`;
+  return w.toMin > w.fromMin
+    ? Prisma.sql`AND ${tod} >= ${w.from}::time AND ${tod} < ${w.to}::time`
+    : Prisma.sql`AND (${tod} >= ${w.from}::time OR ${tod} < ${w.to}::time)`;
+}
+
+/**
+ * The branch's local date `col` counts on. With daily hours past midnight
+ * (22:00–03:00) the small hours belong to the evening before, so the night of
+ * the 7th is one day in «by day», not two halves.
+ */
+export function localDay(p: Period, col: Prisma.Sql): Prisma.Sql {
+  const w = p.hours;
+  const shift = w?.mode === 'daily' && w.toMin <= w.fromMin ? w.toMin : 0;
+  return shift
+    ? Prisma.sql`((${col} AT TIME ZONE ${p.tz}) - make_interval(mins => ${shift}::int))::date`
+    : Prisma.sql`(${col} AT TIME ZONE ${p.tz})::date`;
+}
+
+/** Each day's hours as an instant range, for queries that cannot say `::time`. Empty without daily hours. */
+export function dailyRanges(p: Period): { start: Date; end: Date }[] {
+  const w = p.hours;
+  if (!w || w.mode !== 'daily' || w.fromMin === w.toMin) return [];
+  const overnight = w.toMin < w.fromMin;
+  return Array.from({ length: p.days }, (_, i) => {
+    const day = addDays(p.from, i);
+    return { start: wallAt(p.tz, day, w.fromMin), end: wallAt(p.tz, overnight ? addDays(day, 1) : day, w.toMin) };
+  });
+}
+
+/** That wall-clock minute of that date in the zone (1440 is the next midnight). */
+function wallAt(tz: string, ymd: string, min: number): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const wall = Date.UTC(y, m - 1, d, 0, min);
+  // Two passes, as startOfDayIn: the offset at the guess can differ from the offset at the wall time.
+  let guess = wall - zoneOffsetMs(new Date(wall), tz);
+  guess = wall - zoneOffsetMs(new Date(guess), tz);
+  return new Date(guess);
 }
 
 /** YYYY-MM-DD and a day the calendar has: 2026-02-30 passes the pattern but not this. */
@@ -490,7 +606,16 @@ const realDate = (ymd: string) => {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === ymd;
 };
 
-const periodOut = (p: Period) => ({ from: p.from, to: p.to, days: p.days, timezone: p.tz });
+/** The period as the reports send it back; the time keys are always there (null — whole days), so a client can tell a box that knows hours. */
+export const periodOut = (p: Period) => ({
+  from: p.from,
+  to: p.to,
+  days: p.days,
+  timezone: p.tz,
+  timeFrom: p.hours?.from ?? null,
+  timeTo: p.hours?.to ?? null,
+  timeMode: p.hours?.mode ?? null,
+});
 
 function ymdIn(tz: string, at: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
