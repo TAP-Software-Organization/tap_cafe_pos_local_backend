@@ -168,12 +168,17 @@ describe('moving an order between takeaway and delivery', () => {
     expect(res.body.message).toContain('closed');
   });
 
-  it('leaves a dine-in order alone — it holds a table', async () => {
+  it('takes a dine-in order off its table (8 Dec 2026) and frees the table', async () => {
     const order = await open('DINE_IN', { tableId: world.assignedTableId });
 
-    const res = await change(order.id, { orderType: 'TAKEAWAY' }).expect(400);
+    const res = await change(order.id, { orderType: 'TAKEAWAY' }).expect(200);
 
-    expect(res.body.message).toContain('table');
+    expect(res.body.orderType).toBe('TAKEAWAY');
+    expect(res.body.tableId).toBeNull();
+    const table = await fixture.prisma.diningTable.findUniqueOrThrow({
+      where: { id: world.assignedTableId },
+    });
+    expect(table.status).toBe('FREE');
   });
 
   it('says so when the order is already of that kind', async () => {

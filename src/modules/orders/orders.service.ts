@@ -40,6 +40,7 @@ import {
   sendTicket,
   type ReceiptDesign,
   type TicketLang,
+  type TicketOrderType,
 } from '../kitchen/escpos-printer';
 import { KitchenService } from '../kitchen/kitchen.service';
 import {
@@ -68,6 +69,7 @@ import { PublicCreateOrderDto } from './dto/public-create-order.dto';
 import { StockLedgerService } from '../stock/stock-ledger.service';
 import { OrderJournalService } from '../order-journal/order-journal.service';
 import { menuBaseUrl } from '../../common/utils/menu-base-url';
+import { Placement, placementWhere, serviceFits, servicesLeaving } from './service-placement';
 import {
   deliveryFeeFor,
   pausedUntil,
@@ -1317,9 +1319,15 @@ export class OrdersService {
   /// рядом с расчётом услуг и своя строка в чеке. Теперь это обычная
   /// услуга с флагом, и кафе заводит её себе само, как VIP-комнату.
   ///
-  /// Только за столом: навынос и на доставку никто не ухаживал, и
-  /// пятнадцать процентов «за обслуживание» там брать не за что. Услуга с
-  /// залом встаёт лишь на заказы этого зала; без зала — на все.
+  /// За столом — услуги столов: ничейная на все, с залом — на заказы этого
+  /// зала, со столом — на него. Без стола — только услуги, заведённые ровно
+  /// для этого вида заказа («С собой», «Доставка», «Персонал», 8 дек 2026):
+  /// пятнадцать процентов «за обслуживание» навынос брать не за что, а вот
+  /// упаковку — есть за что.
+  ///
+  /// [unlessFits] — место, где заказ стоял до пересадки: услуги, которые
+  /// подходили и ему, уже стояли (или кассир их снял), и второй раз их не
+  /// ставим.
   ///
   /// Снимок берётся тот же, что у услуги, поставленной руками: подорожавшая
   /// завтра услуга не должна переписать сегодняшний счёт.
@@ -1331,19 +1339,11 @@ export class OrdersService {
       tableId: string | null;
     },
     db: Prisma.TransactionClient | PrismaService = this.prisma,
+    unlessFits?: Placement,
   ): Promise<void> {
-    if (order.orderType !== 'DINE_IN') return;
+    const place = await this.placementOf(order, db);
 
-    const hallId = order.tableId
-      ? (
-          await db.diningTable.findUnique({
-            where: { id: order.tableId },
-            select: { hallId: true },
-          })
-        )?.hallId ?? null
-      : null;
-
-    const services = await db.serviceCharge.findMany({
+    let services = await db.serviceCharge.findMany({
       where: {
         branchId: order.branchId,
         isAuto: true,
@@ -1351,16 +1351,11 @@ export class OrdersService {
         deletedAt: null,
         // «По закупочной» сама не встаёт никогда: её ставит админ руками.
         atCost: false,
-        // Ничейная — на все столы; залу — на столы этого зала; столу — на
-        // него одного.
-        OR: [
-          { hallId: null, tableId: null },
-          ...(hallId ? [{ hallId, tableId: null }] : []),
-          ...(order.tableId ? [{ tableId: order.tableId }] : []),
-        ],
+        ...placementWhere(place),
       },
       orderBy: { sortOrder: 'asc' },
     });
+    if (unlessFits) services = services.filter((s) => !serviceFits(s, unlessFits));
     if (services.length === 0) return;
 
     // Повторно не ставим: заказ за столом дозаказывают, и второй заход не
@@ -1404,15 +1399,7 @@ export class OrdersService {
     orderType: string,
     tableId: string | null | undefined,
   ): Promise<AppliedService[]> {
-    if (orderType !== 'DINE_IN') return [];
-    const hallId = tableId
-      ? (
-          await this.prisma.diningTable.findUnique({
-            where: { id: tableId },
-            select: { hallId: true },
-          })
-        )?.hallId ?? null
-      : null;
+    const place = await this.placementOf({ orderType, tableId: tableId ?? null });
     const services = await this.prisma.serviceCharge.findMany({
       where: {
         branchId,
@@ -1421,11 +1408,7 @@ export class OrdersService {
         deletedAt: null,
         // «По закупочной» сама не встаёт никогда: её ставит админ руками.
         atCost: false,
-        OR: [
-          { hallId: null, tableId: null },
-          ...(hallId ? [{ hallId, tableId: null }] : []),
-          ...(tableId ? [{ tableId }] : []),
-        ],
+        ...placementWhere(place),
       },
       orderBy: { sortOrder: 'asc' },
     });
@@ -1440,6 +1423,55 @@ export class OrdersService {
       nameTm: s.nameTm,
       nameTr: s.nameTr,
     }));
+  }
+
+  /// Где стоит заказ: вид, стол и зал этого стола. Стол — только у заказа в
+  /// зале: у остальных он не читается.
+  private async placementOf(
+    order: { orderType: string; tableId: string | null },
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<Placement> {
+    const tableId = order.orderType === 'DINE_IN' ? order.tableId : null;
+    const hallId = tableId
+      ? (
+          await db.diningTable.findUnique({
+            where: { id: tableId },
+            select: { hallId: true },
+          })
+        )?.hallId ?? null
+      : null;
+    return { orderType: order.orderType, tableId, hallId };
+  }
+
+  /// Заказ переехал — стол на стол, со стола в «С собой», из «Доставки» за
+  /// стол: автоуслуги старого места, которые новому не подходят, уходят, а
+  /// услуги нового места встают (см. [servicesLeaving]). Поставленное
+  /// кассиром руками остаётся.
+  private async reseatAutoServices(
+    tx: Prisma.TransactionClient,
+    order: { id: string; branchId: string },
+    from: Placement,
+    to: Placement,
+  ): Promise<void> {
+    const rows = await tx.orderServiceCharge.findMany({
+      where: { orderId: order.id },
+      select: {
+        id: true,
+        createdBy: true,
+        serviceCharge: {
+          select: { isAuto: true, hallId: true, tableId: true, orderType: true },
+        },
+      },
+    });
+    const leaving = servicesLeaving(rows, from, to);
+    if (leaving.length > 0) {
+      await tx.orderServiceCharge.deleteMany({ where: { id: { in: leaving.map((r) => r.id) } } });
+    }
+    await this.attachAutoServices(
+      { id: order.id, branchId: order.branchId, orderType: to.orderType, tableId: to.tableId },
+      tx,
+      from,
+    );
   }
 
   /// Снять автоуслугу может не всякий.
@@ -1729,16 +1761,32 @@ export class OrdersService {
   }
 
   /// kitchen is halfway through and give the guests a second bill.
+  ///
+  /// 8 дек 2026: и заказ без стола — «С собой», «Доставка», «Персонал» —
+  /// садится за стол этим же путём (становится заказом в зале), а занятый
+  /// стол больше не отказ: переехавший заказ встаёт рядом с его счётом
+  /// отделённым (`split_from_order_id`), как при делении. Автоуслуги — нового
+  /// места (см. [reseatAutoServices]).
   async moveToTable(ctx: RequestContext, orderId: string, dto: MoveOrderDto) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed');
-    if (order.orderType !== 'DINE_IN' || !order.tableId) {
-      httpFail(400, 'Only a dine-in order sits at a table');
-    }
+    const fromTable = order.orderType === 'DINE_IN' && !!order.tableId;
     // A waiter may move their own tables' guests; where those guests end up
     // may well be another waiter's section, which is what actually happens
-    // when a party moves.
-    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+    // when a party moves. An order with no table is the cashier's to seat.
+    await this.assertWaiterAssignedToOrderTable(ctx, fromTable ? order.tableId : null);
+
+    if (!fromTable) {
+      // Заказ без стола садится за стол: доставка уходит из счёта, услуги
+      // меняются. Деньги, уже взятые против старой суммы, — сперва вернуть.
+      if (money(order.amountPaid).gt(0)) {
+        httpFail(
+          400,
+          'This order has been paid for — give the money back first; the total is about to change',
+        );
+      }
+      await this.assertNoCourierRun(order);
+    }
 
     const target = await this.prisma.diningTable.findUnique({
       where: { id: dto.tableId },
@@ -1747,7 +1795,7 @@ export class OrdersService {
     if (!target || target.hall.branchId !== ctx.branchId) {
       httpFail(400, 'tableId does not belong to this branch');
     }
-    if (target!.id === order.tableId) {
+    if (fromTable && target!.id === order.tableId) {
       httpFail(400, 'The order is already at that table');
     }
     // Moving onto a table that has been pushed into a banquet would put this
@@ -1756,56 +1804,113 @@ export class OrdersService {
     if (target!.parentTableId) {
       httpFail(400, 'That table is joined to another one');
     }
-    const busy = await this.prisma.order.count({
+    // За столом уже есть счёт — переехавший встаёт рядом отделённым: правило
+    // «один открытый заказ на стол» касается только основных, и дозаказы
+    // официанта и планшета по-прежнему идут в тот, что там был.
+    const main = await this.prisma.order.findFirst({
       where: {
         tableId: target!.id,
+        id: { not: order.id },
+        splitFromOrderId: null,
         orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
       },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, orderNumber: true },
     });
-    if (busy > 0) {
-      httpFail(400, `"${target!.name}" already has an open bill`);
-    }
-    const hold = await this.assertBookable(
-      ctx,
-      target!.id,
-      dto.overrideBookingHold === true,
-    );
+    // Бронь держит свободный стол. За занятым гости уже сидят, и второй счёт
+    // к ним ничего у брони не отнимает.
+    const hold = main
+      ? null
+      : await this.assertBookable(ctx, target!.id, dto.overrideBookingHold === true);
 
-    const from = await this.prisma.diningTable.findUniqueOrThrow({
-      where: { id: order.tableId },
-      select: { name: true },
-    });
+    const fromName = fromTable
+      ? (
+          await this.prisma.diningTable.findUniqueOrThrow({
+            where: { id: order.tableId! },
+            select: { name: true },
+          })
+        ).name
+      : null;
+    const from = await this.placementOf(order);
+    const to: Placement = { orderType: 'DINE_IN', tableId: target!.id, hallId: target!.hallId };
 
-    // За свободным столом отделённый счёт становится основным: туда теперь
-    // и дописывают.
-    await this.prisma.order.update({
-      where: { id: order.id },
-      data: { tableId: target!.id, splitFromOrderId: null },
+    await this.prisma.$transaction(async (tx) => {
+      // За свободным столом отделённый счёт становится основным: туда теперь
+      // и дописывают.
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          orderType: 'DINE_IN',
+          tableId: target!.id,
+          splitFromOrderId: main?.id ?? null,
+        },
+      });
+      await this.reseatAutoServices(tx, order, from, to);
     });
+    // Доставка уходит из счёта, услуги нового места встают, напечатанный
+    // счёт гасится, если сумма поехала.
+    await this.recomputeTotals(order.id);
 
     // Paper cannot be recalled: the ticket on the rail names the table the
     // guests just left, so the stations still working on this order are told
     // where the food goes now.
-    const stationIds = order.items
-      .filter((i) => i.printedAt && !i.cancelledAt && i.kitchenStatus !== 'CANCELLED')
-      .map((i) => i.kitchenStationId)
-      .filter((id): id is string => id !== null);
+    const stationIds = this.stationsCooking(order);
     if (stationIds.length > 0) {
-      await this.kitchen.printMoveNotice(order, stationIds, from.name, target!.name);
+      await this.kitchen.printMoveNotice(
+        order,
+        stationIds,
+        fromName ?? { orderType: order.orderType as TicketOrderType },
+        target!.name,
+      );
     }
 
     await this.tables.markOccupied(target!.id);
-    await this.tables.releaseIfNoActiveOrders(order.tableId);
+    if (fromTable) await this.tables.releaseIfNoActiveOrders(order.tableId!);
 
     const moved = await this.findOwned(order.id, ctx.branchId);
     await this.journal.recordAfter(ctx, {
       action: 'order.moved',
       order: { id: moved.id, orderNumber: moved.orderNumber },
-      details: { from: from.name, to: target!.name },
+      details: {
+        from: fromName ?? order.orderType,
+        to: target!.name,
+        ...(main ? { besideOrder: main.orderNumber } : {}),
+      },
     });
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
     if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
+  }
+
+  /// Станции, у которых строки этого заказа уже на бумаге: им и говорить,
+  /// куда теперь нести.
+  private stationsCooking(order: {
+    items: {
+      printedAt: Date | null;
+      cancelledAt: Date | null;
+      kitchenStatus: string;
+      kitchenStationId: string | null;
+    }[];
+  }): string[] {
+    return order.items
+      .filter((i) => i.printedAt && !i.cancelledAt && i.kitchenStatus !== 'CANCELLED')
+      .map((i) => i.kitchenStationId)
+      .filter((id): id is string => id !== null);
+  }
+
+  /// Курьеру уже отдали заказ. Перевести его в «с собой» или посадить за
+  /// стол значит сказать кассе, что гость заберёт сам, пока еда едет по
+  /// городу.
+  private async assertNoCourierRun(order: { id: string; orderType: string }): Promise<void> {
+    if (order.orderType !== 'DELIVERY') return;
+    const run = await this.prisma.delivery.findUnique({ where: { orderId: order.id } });
+    if (run && !['REJECTED', 'FAILED'].includes(run.status)) {
+      httpFail(
+        400,
+        'A courier is already carrying this order — cancel the run first ' +
+          '(POST /orders/:id/courier-returned)',
+      );
+    }
   }
 
   /**
@@ -2089,7 +2194,8 @@ export class OrdersService {
   }
 
   /**
-   * Перевести заказ между «с собой» и доставкой.
+   * Перевести заказ между «с собой», доставкой и «Персоналом» — или со стола
+   * в любой из них.
    *
    * Гость передумал забирать сам, или наоборот — приехал за тем, что просил
    * привезти. Тип заказа писался один раз, при создании, и поменять его было
@@ -2107,20 +2213,18 @@ export class OrdersService {
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed');
     await this.assertCanEditOrder(ctx, order);
 
-    if (order.orderType === 'DINE_IN') {
-      httpFail(
-        400,
-        'A dine-in order holds a table — free the table first (POST /orders/:id/cancel ' +
-          'or finish the bill); this route moves an order between takeaway and delivery',
-      );
-    }
+    // Со стола — тоже (8 дек 2026): гости решили забрать с собой, или
+    // оказалось, что это свои. Стол освобождается; отделённые счета, если
+    // они были, остаются за ним.
+    const fromTable = order.orderType === 'DINE_IN' && !!order.tableId;
+    if (fromTable) await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
     if (order.orderType === dto.orderType) {
       httpFail(400, 'The order is already of that kind');
     }
 
     // Деньги уже лежат против суммы, которая сейчас изменится: доставка либо
-    // уйдёт из счёта, либо в него придёт. Разбираться с этим надо до смены
-    // типа — вернуть курьерские или провести возврат.
+    // уйдёт из счёта, либо в него придёт, услуги места сменятся. Разбираться
+    // с этим надо до смены типа — вернуть курьерские или провести возврат.
     if (money(order.amountPaid).gt(0)) {
       httpFail(
         400,
@@ -2128,45 +2232,63 @@ export class OrdersService {
       );
     }
 
-    // Курьеру уже отдали заказ. Перевести его в «с собой» значит сказать
-    // кассе, что гость заберёт сам, пока еда едет по городу.
-    const run = await this.prisma.delivery.findUnique({ where: { orderId: order.id } });
-    if (run && !['REJECTED', 'FAILED'].includes(run.status)) {
-      httpFail(
-        400,
-        'A courier is already carrying this order — cancel the run first ' +
-          '(POST /orders/:id/courier-returned)',
-      );
-    }
+    await this.assertNoCourierRun(order);
 
     const address = (dto.deliveryAddress ?? order.deliveryAddress ?? '').trim();
     if (dto.orderType === 'DELIVERY' && address.length === 0) {
       httpFail(400, 'A delivery needs an address');
     }
 
-    await this.prisma.order.update({
-      where: { id: order.id },
-      data: {
-        orderType: dto.orderType,
-        // Адрес остаётся при заказе, даже когда его забирают сами: это то,
-        // что гость продиктовал, и обратный перевод не должен спрашивать его
-        // заново. На тикете и в чеке адрес печатается по типу заказа.
-        //
-        // Цена поездки, поставленная руками, остаётся тем же порядком: на
-        // «с собой» пересчёт её просто не считает, а вернувшаяся доставка
-        // едет по тому же адресу за ту же цену, которую кассир уже назвал.
-        deliveryAddress: address.length > 0 ? address : null,
-      },
+    const fromName = fromTable
+      ? (
+          await this.prisma.diningTable.findUnique({
+            where: { id: order.tableId! },
+            select: { name: true },
+          })
+        )?.name ?? null
+      : null;
+    const from = await this.placementOf(order);
+    const to: Placement = { orderType: dto.orderType, tableId: null, hallId: null };
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          orderType: dto.orderType,
+          // Адрес остаётся при заказе, даже когда его забирают сами: это то,
+          // что гость продиктовал, и обратный перевод не должен спрашивать его
+          // заново. На тикете и в чеке адрес печатается по типу заказа.
+          //
+          // Цена поездки, поставленная руками, остаётся тем же порядком: на
+          // «с собой» пересчёт её просто не считает, а вернувшаяся доставка
+          // едет по тому же адресу за ту же цену, которую кассир уже назвал.
+          deliveryAddress: address.length > 0 ? address : null,
+          // Заказ без стола стола не держит.
+          ...(order.tableId ? { tableId: null, splitFromOrderId: null } : {}),
+        },
+      });
+      await this.reseatAutoServices(tx, order, from, to);
     });
     // Снимает или начисляет доставку и гасит отпечатанный счёт, если сумма
     // поехала.
     await this.recomputeTotals(order.id);
 
+    if (fromTable) {
+      // Кухня несла это на стол — теперь в пакет или сотрудникам.
+      const stationIds = this.stationsCooking(order);
+      if (stationIds.length > 0 && fromName) {
+        await this.kitchen.printMoveNotice(order, stationIds, fromName, {
+          orderType: dto.orderType,
+        });
+      }
+      await this.tables.releaseIfNoActiveOrders(order.tableId!);
+    }
+
     const changed = await this.findOwned(order.id, ctx.branchId);
     await this.journal.recordAfter(ctx, {
       action: 'order.type_changed',
       order: { id: changed.id, orderNumber: changed.orderNumber },
-      details: { from: order.orderType, to: dto.orderType },
+      details: { from: order.orderType, to: dto.orderType, ...(fromName ? { table: fromName } : {}) },
     });
     await this.notifyOrderChanged(changed, 'ORDER_UPDATED', changed);
     return changed;

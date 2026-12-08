@@ -27,7 +27,7 @@ const ORDER_STATUSES = [
   'CANCELLED',
 ] as const;
 
-export const ORDER_TYPES = ['DINE_IN', 'TAKEAWAY', 'DELIVERY'] as const;
+export const ORDER_TYPES = ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'] as const;
 
 export const DEFAULT_ORDER_PAGE_SIZE = 25;
 export const MAX_ORDER_PAGE_SIZE = 100;

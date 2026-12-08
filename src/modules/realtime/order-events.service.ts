@@ -15,6 +15,8 @@ import { RealtimeGateway } from './realtime.gateway';
 export interface TableLessCounts {
   DELIVERY: { active: number; pending: number };
   TAKEAWAY: { active: number; pending: number };
+  /// «Персонал» (8 дек 2026). Старая касса лишний ключ не читает.
+  STAFF: { active: number; pending: number };
 }
 
 /// The dish an event is about, named in every language the order captured.
@@ -222,7 +224,7 @@ export class OrderEventsService {
   async tableLessCounts(branchId: string): Promise<TableLessCounts> {
     const onTheGo: Prisma.OrderWhereInput = {
       branchId,
-      orderType: { in: ['DELIVERY', 'TAKEAWAY'] },
+      orderType: { in: ['DELIVERY', 'TAKEAWAY', 'STAFF'] },
       orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
     };
 
@@ -248,6 +250,7 @@ export class OrderEventsService {
     const counts: TableLessCounts = {
       DELIVERY: { active: 0, pending: 0 },
       TAKEAWAY: { active: 0, pending: 0 },
+      STAFF: { active: 0, pending: 0 },
     };
     for (const row of active) {
       const bucket = counts[row.orderType as keyof TableLessCounts];

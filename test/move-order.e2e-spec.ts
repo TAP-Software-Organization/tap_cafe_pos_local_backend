@@ -75,12 +75,22 @@ describe('moving an order to another table', () => {
     expect((await table(world.otherTableId)).status).toBe('OCCUPIED');
   });
 
-  it('will not move onto a table that already has a bill', async () => {
+  it('onto a table that already has a bill, sits beside it as a separate bill', async () => {
+    // 8 Dec 2026: a busy table is no longer a refusal. The bill already there
+    // stays the table's main one — the waiter's next round goes onto it.
     const order = await open(world.assignedTableId);
-    await open(world.otherTableId);
+    const there = await open(world.otherTableId);
 
-    const res = await move(order.id, world.otherTableId).expect(400);
-    expect(res.body.message).toContain('already has an open bill');
+    const res = await move(order.id, world.otherTableId).expect(200);
+
+    expect(res.body.tableId).toBe(world.otherTableId);
+    expect(res.body.splitFromOrderId).toBe(there.id);
+    const active = await request(server())
+      .get(`/orders/active?tableId=${world.otherTableId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    expect(active.body.order.id).toBe(there.id);
+    expect((await table(world.assignedTableId)).status).toBe('FREE');
   });
 
   it('will not move an order onto its own table', async () => {
@@ -109,7 +119,7 @@ describe('moving an order to another table', () => {
     expect(res.body.message).toContain('joined');
   });
 
-  it('will not move a takeaway order, which sits at no table', async () => {
+  it('seats a takeaway order at a table: it becomes a dine-in order there', async () => {
     const res = await request(server())
       .post('/orders')
       .set('Authorization', `Bearer ${token}`)
@@ -119,7 +129,12 @@ describe('moving an order to another table', () => {
       })
       .expect(201);
 
-    await move(res.body.id, world.otherTableId).expect(400);
+    const moved = await move(res.body.id, world.otherTableId).expect(200);
+
+    expect(moved.body.orderType).toBe('DINE_IN');
+    expect(moved.body.tableId).toBe(world.otherTableId);
+    expect(moved.body.splitFromOrderId).toBeNull();
+    expect((await table(world.otherTableId)).status).toBe('OCCUPIED');
   });
 
   it('will not move a bill that is already settled', async () => {

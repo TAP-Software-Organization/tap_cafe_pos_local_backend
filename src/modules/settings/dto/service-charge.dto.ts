@@ -81,6 +81,13 @@ export class CreateServiceChargeDto {
   @IsUUID()
   tableId?: string;
 
+  /// Заказ без стола, на который встаёт услуга (8 дек 2026). Пусто — за
+  /// столом, и тогда действуют зал и стол.
+  @ApiPropertyOptional({ enum: ['TAKEAWAY', 'DELIVERY', 'STAFF'] })
+  @IsOptional()
+  @IsIn(['TAKEAWAY', 'DELIVERY', 'STAFF'])
+  orderType?: string;
+
   /// Ставится на заказ сама, без кассира. Так в справочник переехало
   /// обслуживание: с залом — на заказы этого зала, без зала — на все заказы
   /// за столом.
@@ -165,6 +172,13 @@ export class UpdateServiceChargeDto {
   @ValidateIf((_, value) => value !== null)
   @IsUUID()
   tableId?: string | null;
+
+  /// Заказ без стола, на который встаёт услуга. `null` — снова за столом.
+  @ApiPropertyOptional({ enum: ['TAKEAWAY', 'DELIVERY', 'STAFF'], nullable: true })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsIn(['TAKEAWAY', 'DELIVERY', 'STAFF'])
+  orderType?: string | null;
 
   /// Ставится на заказ сама, без кассира. Так в справочник переехало
   /// обслуживание: с залом — на заказы этого зала, без зала — на все заказы

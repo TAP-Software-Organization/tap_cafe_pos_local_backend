@@ -3,16 +3,16 @@ import { IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validato
 
 /**
  * Куда переводят заказ: гость передумал забирать сам, или наоборот —
- * приехал за тем, что просил привезти.
+ * приехал за тем, что просил привезти; или это еда для своих («Персонал»).
  *
- * Только между «с собой» и доставкой. Заказ в зале держит стол, и перевод
- * его куда-либо — это ещё и освобождение стола: другая операция, с другими
- * вопросами, и делать её заодно значило бы отпустить стол молча.
+ * Только в заказ без стола. Заказ из зала сюда тоже можно перевести (8 дек
+ * 2026) — стол при этом освобождается; обратно за стол — `PATCH
+ * /orders/:id/table`.
  */
 export class ChangeOrderTypeDto {
-  @ApiProperty({ enum: ['TAKEAWAY', 'DELIVERY'] })
-  @IsIn(['TAKEAWAY', 'DELIVERY'])
-  orderType!: 'TAKEAWAY' | 'DELIVERY';
+  @ApiProperty({ enum: ['TAKEAWAY', 'DELIVERY', 'STAFF'] })
+  @IsIn(['TAKEAWAY', 'DELIVERY', 'STAFF'])
+  orderType!: 'TAKEAWAY' | 'DELIVERY' | 'STAFF';
 
   @ApiPropertyOptional({
     description:
