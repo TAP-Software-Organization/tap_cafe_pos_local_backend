@@ -11,5 +11,7 @@ import { DebtsService } from './debts.service';
   imports: [OrdersModule, TablesModule, StockModule],
   controllers: [PaymentsController, DebtsController],
   providers: [PaymentsService, DebtsService],
+  // Команды кабинета (remote-commands) закрывают и аннулируют тем же кодом.
+  exports: [PaymentsService, DebtsService],
 })
 export class PaymentsModule {}

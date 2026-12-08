@@ -26,6 +26,7 @@ import { SyncModule } from './modules/sync/sync.module';
 import { LicenceModule } from './modules/licence/licence.module';
 import { StaffPresenceModule } from './modules/staff-presence/staff-presence.module';
 import { OrderJournalModule } from './modules/order-journal/order-journal.module';
+import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.module';
 
 @Module({
   imports: [
@@ -53,6 +54,7 @@ import { OrderJournalModule } from './modules/order-journal/order-journal.module
     PublicModule,
     PromotionsModule,
     SyncModule,
+    RemoteCommandsModule,
   ],
   controllers: [AppController],
   providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],

@@ -26,6 +26,7 @@ export class SocketSyncTransport implements SyncTransport {
   private socket?: Socket;
   private changeHandler?: (res: PullResponse) => void | Promise<void>;
   private reconnectHandler?: () => void;
+  private commandHandler?: () => void;
   private everConnected = false;
 
   constructor(private readonly cfg: SyncConfig) {}
@@ -67,6 +68,9 @@ export class SocketSyncTransport implements SyncTransport {
     socket.on('sync:changes', (res: PullResponse) => {
       detached(this.log, 'peer push handler', this.changeHandler?.(res));
     });
+
+    // A command from the cabinet is waiting (a nudge; the box fetches it).
+    socket.on('sync:command', () => this.commandHandler?.());
 
     // Resolve on the first connection, but never reject: the transport retries
     // forever on its own, and a cafe that boots with no internet must still
@@ -118,6 +122,10 @@ export class SocketSyncTransport implements SyncTransport {
 
   onReconnect(handler: () => void): void {
     this.reconnectHandler = handler;
+  }
+
+  onCommand(handler: () => void): void {
+    this.commandHandler = handler;
   }
 
   /**

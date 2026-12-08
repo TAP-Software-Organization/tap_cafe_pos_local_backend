@@ -140,8 +140,10 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       : new SocketSyncTransport(this.cfg);
 
     this.transport.onChanges((res) => this.enqueueApply(res));
+    this.transport.onCommand?.(() => this.nudgeCommands());
     this.transport.onReconnect(() => {
       this.kick();
+      this.nudgeCommands();
       detached(this.log, 'reconnect catch-up', this.catchUp());
       // A row that would not land may be landable now: the peer it needed may
       // be reachable again, which is often why it failed in the first place.
@@ -165,6 +167,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
       `sync client → ${this.cfg.remoteUrl} via ${this.transport.name} (node=${this.cfg.selfNode}, branch=${this.cfg.branchId})`,
     );
 
+    this.nudgeCommands();
     detached(this.log, 'push loop', this.pushLoop());
     detached(this.log, 'pull loop', this.pullLoop());
 
@@ -610,6 +613,42 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // that is simply down, costs that log line and nothing else — this is the
     // least important thing the box is doing.
     await send.call(this.transport, await this.engine.healthReport());
+  }
+
+  /**
+   * Commands from the cabinet (docs/ONLINE-ORDER-COMMANDS.md in the cloud
+   * repo). The remote-commands module listens; this class only knows when to
+   * say «go and look» — on start, on reconnect, when the cloud nudges — and
+   * how to reach the cloud. Kept as a listener rather than an injected
+   * service so the sync module does not depend on orders.
+   */
+  onCommandNudge(fn: () => void): void {
+    this.commandListeners.push(fn);
+  }
+
+  private nudgeCommands(): void {
+    for (const fn of this.commandListeners) {
+      try {
+        fn();
+      } catch (e) {
+        this.log.warn(`command nudge failed: ${(e as Error).message}`);
+      }
+    }
+  }
+
+  private readonly commandListeners: (() => void)[] = [];
+
+  /** Where to fetch commands: null while this box is not syncing. */
+  commandEndpoint(): { remoteUrl: string; branchToken: string; selfNode: string; schema: string | null; branchId?: string } | null {
+    if (this.cfg.role !== 'client' || !this.cfg.enabled || this.stopped || !this.transport) return null;
+    if (!this.cfg.remoteUrl || !this.cfg.branchToken || this.suspendedReason()) return null;
+    return {
+      remoteUrl: this.cfg.remoteUrl,
+      branchToken: this.cfg.branchToken,
+      selfNode: this.cfg.selfNode,
+      schema: this.cfg.schema ?? null,
+      branchId: this.cfg.branchId,
+    };
   }
 
   private lastHealthAt = 0;

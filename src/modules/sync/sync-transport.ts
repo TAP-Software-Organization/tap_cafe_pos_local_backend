@@ -58,4 +58,12 @@ export interface SyncTransport {
    * answer — this is the box talking about itself, not asking for anything.
    */
   sendHealth?(report: HealthReport): Promise<void>;
+
+  /**
+   * The cloud says a command from the cabinet is waiting for this box
+   * (docs/ONLINE-ORDER-COMMANDS.md in the cloud repo). Only a nudge: the box
+   * fetches commands over HTTP. Optional — HTTP has no way to be told, and the
+   * box polls instead.
+   */
+  onCommand?(handler: () => void): void;
 }

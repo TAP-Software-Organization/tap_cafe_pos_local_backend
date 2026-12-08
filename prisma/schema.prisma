@@ -267,6 +267,10 @@ model Branch {
   /// «клиент не взял заказ» выясняется через час, а не через пять минут.
   /// Парная миграция 20261204130000_kitchen_cancel_window в облаке.
   kitchenCancelMinutes Int @default(5) @map("kitchen_cancel_minutes")
+  /// «На проверке»: скидки от этой суммы видит администратор; пусто — каждую
+  /// ручную. Пишет кабинет, читают бокс и кабинет. Парная миграция
+  /// 20261208120000_review_discount_from (облако держит её в HELD_COLUMNS).
+  reviewDiscountFrom   Decimal? @map("review_discount_from") @db.Decimal(10, 2)
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
