@@ -17,6 +17,53 @@ import { StockAvailabilityService } from './stock-availability.service';
 
 const ZERO = new Prisma.Decimal(0);
 
+/// Где позиция стоит: блюда, добавки, комбо-позиции и заготовки.
+type Usage = { dishes: number; extras: number; combos: number; products: number };
+
+const EMPTY_USAGE: Usage = { dishes: 0, extras: 0, combos: 0, products: 0 };
+
+type OwnerLine = { ownerKind: $Enums.StockRecipeOwner; ownerId: string; productId: string };
+
+const ownerKey = (kind: $Enums.StockRecipeOwner, id: string) => `${kind}:${id}`;
+
+/// Что отдаётся по каждому владельцу карты: имя во всех языках, жив ли он,
+/// подпись (размер порции или блюдо внутри комбо) и граммовка на порцию.
+type Use = {
+  ownerKind: $Enums.StockRecipeOwner;
+  ownerId: string;
+  nameEn: string;
+  nameRu: string | null;
+  nameTm: string | null;
+  nameTr: string | null;
+  isActive: boolean;
+  note: string | null;
+  grossQty: Prisma.Decimal;
+  netQty: Prisma.Decimal | null;
+};
+
+const NAMES = {
+  id: true,
+  nameEn: true,
+  nameRu: true,
+  nameTm: true,
+  nameTr: true,
+  isActive: true,
+} as const;
+
+const named = (row: {
+  nameEn: string;
+  nameRu: string | null;
+  nameTm: string | null;
+  nameTr: string | null;
+  isActive: boolean;
+}) => ({
+  nameEn: row.nameEn,
+  nameRu: row.nameRu,
+  nameTm: row.nameTm,
+  nameTr: row.nameTr,
+  isActive: row.isActive,
+});
+
 /**
  * The warehouse catalogue, written from the till (card #134).
  *
@@ -48,11 +95,14 @@ export class StockCatalogService {
       orderBy: [{ nameEn: 'asc' }],
       include: { units: { orderBy: { code: 'asc' } } },
     });
-    const recipes = await this.prisma.stockRecipeLine.findMany({
-      where: { branchId, ownerKind: 'PRODUCT' },
-      select: { ownerId: true },
+    const lines = await this.prisma.stockRecipeLine.findMany({
+      where: { branchId },
+      select: { ownerKind: true, ownerId: true, productId: true },
     });
-    const withRecipe = new Set(recipes.map((r) => r.ownerId));
+    const withRecipe = new Set(
+      lines.filter((l) => l.ownerKind === 'PRODUCT').map((l) => l.ownerId),
+    );
+    const usage = await this.usageIndex(branchId, lines);
     const costs = await this.averageCosts(branchId);
     const onHand = await this.balances(branchId);
 
@@ -63,7 +113,222 @@ export class StockCatalogService {
       isSemiFinished: withRecipe.has(p.id),
       avgCost: costs.get(p.id) ?? ZERO,
       onHand: onHand.get(p.id) ?? ZERO,
+      usedIn: usage.get(p.id) ?? EMPTY_USAGE,
     }));
+  }
+
+  /**
+   * Во скольких блюдах стоит каждая позиция справочника.
+   *
+   * Зачем это на полке: позиция, которая не стоит ни в одном блюде, ничем
+   * себя не выдаёт — её так же принимают и считают, и узнать, что её
+   * перестали класть, можно было только открыв все карты подряд. И наоборот:
+   * прежде чем вывести позицию или сменить ей единицу, надо видеть, сколько
+   * блюд на ней висит.
+   *
+   * Одним проходом по строкам карт: на боксе филиала их тысячи, не больше,
+   * а запрос на каждую позицию превратил бы справочник в сотни запросов.
+   */
+  private async usageIndex(branchId: string, lines?: OwnerLine[]) {
+    const all =
+      lines ??
+      (await this.prisma.stockRecipeLine.findMany({
+        where: { branchId },
+        select: { ownerKind: true, ownerId: true, productId: true },
+      }));
+
+    const live = await this.liveOwners(branchId, all);
+
+    const index = new Map<string, Usage>();
+    const seen = new Set<string>();
+    const bump = (productId: string, kind: keyof Usage, ownerKey: string) => {
+      const key = `${productId}:${kind}:${ownerKey}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const counts = index.get(productId) ?? { ...EMPTY_USAGE };
+      counts[kind] += 1;
+      index.set(productId, counts);
+    };
+
+    for (const l of all) {
+      const owner = live.get(ownerKey(l.ownerKind, l.ownerId));
+      // Владельца нет — блюдо удалили, а строки карты остались (удаление
+      // блюда мягкое). Считать такую строку значит обещать повару блюдо,
+      // которого в меню уже нет.
+      if (!owner) continue;
+      bump(l.productId, owner.bucket, owner.countsAs);
+    }
+    return index;
+  }
+
+  /**
+   * Живые владельцы карт: что ещё существует и во что это попадает в счёте.
+   *
+   * Отдельным проходом по видам, потому что `owner_id` ни на что не
+   * ссылается — строка карты одинаково хранит блюдо, его размер, добавку,
+   * позицию комбо и заготовку, и проверить их можно только по таблицам.
+   */
+  private async liveOwners(branchId: string, lines: OwnerLine[]) {
+    const idsOf = (kind: $Enums.StockRecipeOwner) => [
+      ...new Set(lines.filter((l) => l.ownerKind === kind).map((l) => l.ownerId)),
+    ];
+    const owners = new Map<string, { bucket: keyof Usage; countsAs: string }>();
+
+    const dishIds = idsOf('DISH');
+    const sizeIds = idsOf('DISH_SIZE');
+    const extraIds = idsOf('EXTRA');
+    const optionIds = idsOf('COMBO_OPTION');
+    const productIds = idsOf('PRODUCT');
+
+    const [dishes, sizes, extras, options, products] = await Promise.all([
+      dishIds.length
+        ? this.prisma.dish.findMany({
+            where: { branchId, deletedAt: null, id: { in: dishIds } },
+            select: { id: true },
+          })
+        : [],
+      sizeIds.length
+        ? this.prisma.dishVariant.findMany({
+            where: { id: { in: sizeIds }, dish: { branchId, deletedAt: null } },
+            select: { id: true, dishId: true },
+          })
+        : [],
+      extraIds.length
+        ? this.prisma.extra.findMany({
+            where: { branchId, id: { in: extraIds } },
+            select: { id: true },
+          })
+        : [],
+      optionIds.length
+        ? this.prisma.comboSlotOption.findMany({
+            where: { id: { in: optionIds }, comboSlot: { combo: { branchId, deletedAt: null } } },
+            select: { id: true, comboSlot: { select: { comboId: true } } },
+          })
+        : [],
+      productIds.length
+        ? this.prisma.stockProduct.findMany({
+            where: { branchId, id: { in: productIds } },
+            select: { id: true },
+          })
+        : [],
+    ]);
+
+    for (const d of dishes) owners.set(ownerKey('DISH', d.id), { bucket: 'dishes', countsAs: d.id });
+    // Размер считается своим блюдом: «большая» и «маленькая» — одно блюдо.
+    for (const z of sizes) {
+      owners.set(ownerKey('DISH_SIZE', z.id), { bucket: 'dishes', countsAs: z.dishId });
+    }
+    for (const e of extras) owners.set(ownerKey('EXTRA', e.id), { bucket: 'extras', countsAs: e.id });
+    // Позиции комбо считаются по самому комбо, а не по каждому слоту.
+    for (const o of options) {
+      owners.set(ownerKey('COMBO_OPTION', o.id), {
+        bucket: 'combos',
+        countsAs: o.comboSlot.comboId,
+      });
+    }
+    for (const p of products) {
+      owners.set(ownerKey('PRODUCT', p.id), { bucket: 'products', countsAs: p.id });
+    }
+    return owners;
+  }
+
+  /**
+   * Где именно стоит одна позиция: блюда, добавки, комбо и заготовки
+   * поимённо, с граммовкой на порцию.
+   *
+   * Счёт в списке отвечает «сколько», эта ручка — «где». Без неё ответ на
+   * «во скольких блюдах арахис?» упирался в то, что искать его надо было
+   * руками по всем картам.
+   */
+  async productUsage(branchId: string, productId: string) {
+    await this.ownedProduct(branchId, productId);
+    const lines = await this.prisma.stockRecipeLine.findMany({
+      where: { branchId, productId },
+      select: { ownerKind: true, ownerId: true, grossQty: true, netQty: true },
+    });
+
+    const idsOf = (kind: $Enums.StockRecipeOwner) =>
+      lines.filter((l) => l.ownerKind === kind).map((l) => l.ownerId);
+
+    const [dishes, sizes, extras, options, products] = await Promise.all([
+      this.prisma.dish.findMany({
+        where: { branchId, deletedAt: null, id: { in: idsOf('DISH') } },
+        select: NAMES,
+      }),
+      this.prisma.dishVariant.findMany({
+        where: { id: { in: idsOf('DISH_SIZE') }, dish: { branchId, deletedAt: null } },
+        select: {
+          id: true,
+          nameEn: true,
+          nameRu: true,
+          nameTm: true,
+          nameTr: true,
+          dish: { select: NAMES },
+        },
+      }),
+      this.prisma.extra.findMany({
+        where: { branchId, id: { in: idsOf('EXTRA') } },
+        select: NAMES,
+      }),
+      this.prisma.comboSlotOption.findMany({
+        where: {
+          id: { in: idsOf('COMBO_OPTION') },
+          comboSlot: { combo: { branchId, deletedAt: null } },
+        },
+        select: {
+          id: true,
+          dish: { select: { nameEn: true, nameRu: true, nameTm: true, nameTr: true } },
+          comboSlot: { select: { combo: { select: NAMES } } },
+        },
+      }),
+      this.prisma.stockProduct.findMany({
+        where: { branchId, id: { in: idsOf('PRODUCT') } },
+        select: { id: true, nameEn: true, nameRu: true, nameTm: true, isActive: true },
+      }),
+    ]);
+
+    const owners = new Map<string, Omit<Use, 'ownerKind' | 'ownerId' | 'grossQty' | 'netQty'>>();
+    for (const d of dishes) owners.set(ownerKey('DISH', d.id), { ...named(d), note: null });
+    for (const z of sizes) {
+      // Размер подписью, а не отдельным именем: в меню это одно блюдо.
+      owners.set(ownerKey('DISH_SIZE', z.id), {
+        ...named(z.dish),
+        note: z.nameRu ?? z.nameEn ?? z.nameTm ?? z.nameTr ?? null,
+      });
+    }
+    for (const e of extras) owners.set(ownerKey('EXTRA', e.id), { ...named(e), note: null });
+    for (const o of options) {
+      owners.set(ownerKey('COMBO_OPTION', o.id), {
+        ...named(o.comboSlot.combo),
+        note: o.dish.nameRu ?? o.dish.nameEn ?? o.dish.nameTm ?? o.dish.nameTr ?? null,
+      });
+    }
+    for (const p of products) {
+      owners.set(ownerKey('PRODUCT', p.id), {
+        nameEn: p.nameEn,
+        nameRu: p.nameRu,
+        nameTm: p.nameTm,
+        nameTr: null,
+        isActive: p.isActive,
+        note: null,
+      });
+    }
+
+    const uses: Use[] = [];
+    for (const l of lines) {
+      const owner = owners.get(ownerKey(l.ownerKind, l.ownerId));
+      // Владельца нет — он удалён, а строка осталась. В счёте её тоже нет.
+      if (!owner) continue;
+      uses.push({
+        ownerKind: l.ownerKind,
+        ownerId: l.ownerId,
+        grossQty: l.grossQty,
+        netQty: l.netQty,
+        ...owner,
+      });
+    }
+    uses.sort((a, b) => (a.nameRu ?? a.nameEn).localeCompare(b.nameRu ?? b.nameEn, 'ru'));
+    return { productId, uses };
   }
 
   async createProduct(branchId: string, tenantId: string, dto: CreateProductDto) {
