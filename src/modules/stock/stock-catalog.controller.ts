@@ -76,6 +76,13 @@ export class StockCatalogController {
     return this.catalog.listProducts(ctx.branchId, includeInactive === 'true');
   }
 
+  @Get('products/:id/usage')
+  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @ApiOperation({ summary: 'Where this product stands: the dishes, extras, combos and batches that take it' })
+  productUsage(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.catalog.productUsage(ctx.branchId, id);
+  }
+
   @Post('products')
   @RequirePermission('stock.manage', 'menu.manage')
   @ApiOperation({ summary: 'Name a new ingredient or semi-finished good' })
