@@ -1312,7 +1312,9 @@ export function buildCourierTicket(params: {
     START + ALIGN_CENTER + SIZE_BIG + BOLD_ON +
       `${word('courier', lang)} #${publicOrderNumber(params.orderNumber)}` +
       BOLD_OFF + SIZE_NORMAL,
-    stamp(),
+    // Крупно (Расул, 8 Dec 2026): курьер и кассир сверяют чек по времени.
+    // «dd.MM.yyyy HH:mm» — 16 знаков, ровно влезает двойной шириной на 58 мм.
+    SIZE_BIG + BOLD_ON + stamp() + BOLD_OFF + SIZE_NORMAL,
     ALIGN_LEFT + rule('=', L),
   ];
 

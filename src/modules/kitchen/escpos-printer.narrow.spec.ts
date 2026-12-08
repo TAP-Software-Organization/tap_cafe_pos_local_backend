@@ -294,6 +294,12 @@ describe('the courier slip', () => {
     }
   });
 
+  it('prints the date and time large', () => {
+    const line = slip('ru', 58).split('\n').find((l) => /\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}/.test(l));
+    expect(line).toBeDefined();
+    expect(line).toContain('\x1d!\x11');
+  });
+
   it('keeps every word of the address', () => {
     const text = slip('ru', 58).split('\n').map(strip).join(' ');
     for (const w of ['Парахат', 'подъезд', 'кв.', '44']) expect(text).toContain(w);
