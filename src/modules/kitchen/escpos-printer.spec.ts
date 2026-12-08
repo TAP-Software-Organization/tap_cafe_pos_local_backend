@@ -338,9 +338,23 @@ describe('the kitchen ticket', () => {
     expect(lines[1]).toBe('Стол: Кабина 1');
   });
 
-  it('prints the time only, not the date', () => {
+  it('prints the time and then the date on one tall line', () => {
     const lines = visibleLines(ticket);
-    expect(lines[2]).toMatch(/^Time: \d{2}:\d{2}$/);
+    expect(lines[2]).toMatch(/^Time: \d{2}:\d{2} \d{2}\.\d{2}\.\d{4}$/);
+  });
+
+  it('prints the date as dd.MM.yyyy in local time, on cancel tickets too', () => {
+    jest.useFakeTimers({ now: new Date(2026, 11, 8, 9, 5) });
+    try {
+      const fresh = visibleLines(buildTicket({ stationName: 'Kitchen', orderNumber: 11, lang: 'en', items: [] }));
+      expect(fresh).toContain('Time: 09:05 08.12.2026');
+      const cancel = visibleLines(
+        buildCancelTicket({ stationName: 'Kitchen', orderNumber: 11, lang: 'en', itemName: 'Plov', quantity: 1, reason: 'x' }),
+      );
+      expect(cancel).toContain('Time: 09:05 08.12.2026');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('carries no prices — a cook has no use for them', () => {

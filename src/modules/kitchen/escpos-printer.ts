@@ -948,6 +948,12 @@ function clock(at: Date = new Date()): string {
   return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
 }
 
+/// The day as dd.MM.yyyy, in the same local time as `clock`.
+function day(at: Date = new Date()): string {
+  const pad = (n: number) => `${n}`.padStart(2, '0');
+  return `${pad(at.getDate())}.${pad(at.getMonth() + 1)}.${at.getFullYear()}`;
+}
+
 function stamp(at: Date = new Date()): string {
   const pad = (n: number) => `${n}`.padStart(2, '0');
   return (
@@ -1171,7 +1177,8 @@ function tallLines(L: Layout, text: string): string[] {
 /// The kitchen ticket's head (Lounge Bar, 6 Dec 2026), shared by the order
 /// ticket and the cancel tickets so a cook reads them the same way: the
 /// number big and bold on the left, then the table — without the hall — or
-/// the kind of order, and the time, in tall bold letters, then a rule.
+/// the kind of order, and the time with the date after it (8 Dec 2026), in
+/// tall bold letters, then a rule.
 function kitchenHead(
   L: Layout,
   lang: TicketLang,
@@ -1188,7 +1195,8 @@ function kitchenHead(
   } else if (orderType) {
     lines.push(...tallLines(L, orderTypeWord(orderType, lang)));
   }
-  lines.push(...tallLines(L, `${word('timeLabel', lang)}: ${clock()}`), rule('=', L));
+  const now = new Date();
+  lines.push(...tallLines(L, `${word('timeLabel', lang)}: ${clock(now)} ${day(now)}`), rule('=', L));
   return lines;
 }
 
