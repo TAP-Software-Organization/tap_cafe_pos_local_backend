@@ -9,7 +9,7 @@ import { StockAccessService } from '../stock/stock-access.service';
 import { DashboardReportService } from './dashboard-report.service';
 import { DebtsReportService } from './debts-report.service';
 import { DeliveryReportsService } from './delivery-reports.service';
-import { SalesReportsService } from './sales-reports.service';
+import { SalesReportsService, type TimeQuery } from './sales-reports.service';
 import { StockReportsService } from './stock-reports.service';
 
 /**
@@ -17,7 +17,10 @@ import { StockReportsService } from './stock-reports.service';
  * so the till shows them with the internet down (Rasul, 8 Dec 2026: «добавь
  * все отчеты которые в онлайн админке в локальную кассу»).
  *
- * Same query parameters and the same JSON as the cloud routes they copy:
+ * Same query parameters and the same JSON as the cloud routes they copy
+ * (box 1.1.16 on: the optional hours `timeFrom`/`timeTo`/`timeMode` too, and
+ * `period.timeFrom/timeTo/timeMode` in the answer — the till hides its hour
+ * filter from a box that does not send them back):
  *   /reports/{sales,dishes,staff,cancellations,events,delivery,debts}
  *     ← GET /restaurant/reports/… (sales-reports / delivery-reports controllers)
  *   /reports/stock/{balances,movements,waste,turnover}
@@ -47,29 +50,29 @@ export class OfflineReportsController {
   @Get('sales')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Продажи за период (from/to — даты филиала, YYYY-MM-DD, обе включены)' })
-  async salesReport(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.sales.sales(ctx.branchId, await this.sales.period(ctx.branchId, from, to));
+  async salesReport(@CurrentContext() ctx: RequestContext, @Query() time: TimeQuery, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.sales.sales(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time));
   }
 
   @Get('dishes')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Блюда за период, с ABC' })
-  async dishes(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.sales.dishes(ctx.branchId, await this.sales.period(ctx.branchId, from, to));
+  async dishes(@CurrentContext() ctx: RequestContext, @Query() time: TimeQuery, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.sales.dishes(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time));
   }
 
   @Get('staff')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Официанты и кассиры за период' })
-  async staff(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.sales.staff(ctx.branchId, await this.sales.period(ctx.branchId, from, to));
+  async staff(@CurrentContext() ctx: RequestContext, @Query() time: TimeQuery, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.sales.staff(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time));
   }
 
   @Get('cancellations')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Отмены заказов, снятые позиции, списания за счёт заведения' })
-  async cancellations(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.sales.cancellations(ctx.branchId, await this.sales.period(ctx.branchId, from, to));
+  async cancellations(@CurrentContext() ctx: RequestContext, @Query() time: TimeQuery, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.sales.cancellations(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time));
   }
 
   /** «Журнал действий» — кто открыл, принял оплату, закрыл, отменил. */
@@ -78,6 +81,7 @@ export class OfflineReportsController {
   @ApiOperation({ summary: 'Журнал действий (как в кабинете)' })
   async events(
     @CurrentContext() ctx: RequestContext,
+    @Query() time: TimeQuery,
     @Query('from') from?: string,
     @Query('to') to?: string,
     @Query('userId') userId?: string,
@@ -90,7 +94,7 @@ export class OfflineReportsController {
     if ((userId && !uuid.test(userId)) || (orderId && !uuid.test(orderId))) throw new BadRequestException('Bad id');
     const n = orderNumber ? Number(orderNumber) : undefined;
     if (n !== undefined && (!Number.isInteger(n) || n < 1)) throw new BadRequestException('Bad order number');
-    return this.sales.events(ctx.branchId, await this.sales.period(ctx.branchId, from, to), {
+    return this.sales.events(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time), {
       userId,
       action: action?.slice(0, 64) || undefined,
       orderNumber: n,
@@ -102,8 +106,8 @@ export class OfflineReportsController {
   @Get('delivery')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Доставка: что гости заплатили за доставку и что из этого заработали курьеры' })
-  async deliveryReport(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
-    return this.delivery.delivery(ctx.branchId, await this.sales.period(ctx.branchId, from, to));
+  async deliveryReport(@CurrentContext() ctx: RequestContext, @Query() time: TimeQuery, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.delivery.delivery(ctx.branchId, await this.sales.period(ctx.branchId, from, to, time));
   }
 
   /// «Отчёты → Долги»: заказы, закрытые на кассе в долг, и их погашения.
