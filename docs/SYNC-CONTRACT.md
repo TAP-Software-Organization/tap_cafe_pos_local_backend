@@ -198,6 +198,14 @@ apply failure on the side that is stricter, later, or older.
   - **Cafe admin** never moves an order out of CLOSED or CANCELLED, and never cancels a delivery
     the courier has paid for (`amount_paid` > 0): the money is returned on the till.
 - A new column with a single owner gets the same treatment on both sides, in the same PR.
+- **The shift reconciliation** (9 Dec 2026, `20261209130000_shift_reconciliation`):
+  `shifts.expected_cash / expected_card / counted_card / cash_difference / card_difference` are the
+  box's — written once, by the till, in the UPDATE that closes the shift; the cloud never writes
+  them, and for a shift closed by an older box it computes the expected figures in the report
+  instead. `shift_reconciliations` (an admin's explanation of a difference) is the cloud's —
+  `CLOUD_ONLY_TABLES` refuses it from a box — and append-only like R10: taken back by a reversing
+  row, never edited. Whatever stays unexplained counts as real money (profit line «Недостача /
+  излишек по кассе»).
 
 ### R10 — A stock movement is written once and never changed
 

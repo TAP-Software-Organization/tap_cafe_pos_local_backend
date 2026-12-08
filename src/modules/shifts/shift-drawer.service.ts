@@ -25,6 +25,18 @@ export interface ShiftDrawer {
   /// opening + payments − refunds + debts repaid + cash in − expenses −
   /// advances − cash out.
   expectedCash: string;
+  /// Card (terminal) money of the shift, the same way: payments − refunds +
+  /// debts repaid by card. What the terminal's end-of-day total should show
+  /// (сверка смены, 9 Dec 2026). Added fields — a till that does not know
+  /// them reads the drawer as before.
+  cardPayments: string;
+  cardRefunds: string;
+  debtRepaidCard: string;
+  expectedCard: string;
+  /// Everything else the till took (gift cards): not in the drawer, not on
+  /// the terminal, still the shift's money.
+  otherPayments: string;
+  otherRefunds: string;
 }
 
 /**
@@ -45,23 +57,27 @@ export class ShiftDrawerService {
   async drawer(shift: Shift, db: Db = this.prisma): Promise<ShiftDrawer> {
     const until = shift.closedAt ?? new Date();
     const window = { gte: shift.openedAt, lte: until };
+    // Four grouped queries for the whole drawer, whatever the methods —
+    // never one per method.
     const [payments, refunds, debts, moves] = await Promise.all([
-      db.orderPayment.aggregate({
-        where: { shiftId: shift.id, type: 'CASH', status: 'CAPTURED', refundOf: null },
+      db.orderPayment.groupBy({
+        by: ['type'],
+        where: { shiftId: shift.id, status: 'CAPTURED', refundOf: null },
         _sum: { amount: true },
       }),
-      db.orderPayment.aggregate({
+      db.orderPayment.groupBy({
+        by: ['type'],
         where: {
           branchId: shift.branchId,
-          type: 'CASH',
           status: 'REFUNDED',
           refundOf: { not: null },
           OR: [{ refundedAt: window }, { refundedAt: null, createdAt: window }],
         },
         _sum: { amount: true },
       }),
-      db.debtPayment.aggregate({
-        where: { shiftId: shift.id, type: 'CASH' },
+      db.debtPayment.groupBy({
+        by: ['type'],
+        where: { shiftId: shift.id },
         _sum: { amount: true },
       }),
       db.cashMovement.groupBy({
@@ -70,12 +86,19 @@ export class ShiftDrawerService {
         _sum: { amount: true },
       }),
     ]);
-    const kind = (type: string) => moves.find((m) => m.type === type)?._sum.amount ?? ZERO;
+    type Row = { type: string; _sum: { amount: Prisma.Decimal | null } };
+    const of = (rows: Row[], type: string) =>
+      rows.find((r) => String(r.type) === type)?._sum.amount ?? ZERO;
+    const rest = (rows: Row[]) =>
+      rows
+        .filter((r) => String(r.type) !== 'CASH' && String(r.type) !== 'CARD')
+        .reduce<Prisma.Decimal>((a, r) => a.add(r._sum.amount ?? ZERO), ZERO);
+    const kind = (type: string) => of(moves as Row[], type);
 
     const opening = new Prisma.Decimal(shift.openingCash);
-    const cashPayments = payments._sum.amount ?? ZERO;
-    const cashRefunds = refunds._sum.amount ?? ZERO;
-    const debtRepaidCash = debts._sum.amount ?? ZERO;
+    const cashPayments = of(payments as Row[], 'CASH');
+    const cashRefunds = of(refunds as Row[], 'CASH');
+    const debtRepaidCash = of(debts as Row[], 'CASH');
     const cashIn = kind('CASH_IN');
     const expenses = kind('EXPENSE');
     const salaryAdvances = kind('SALARY_ADVANCE');
@@ -88,6 +111,10 @@ export class ShiftDrawerService {
       .sub(expenses)
       .sub(salaryAdvances)
       .sub(cashOut);
+    const cardPayments = of(payments as Row[], 'CARD');
+    const cardRefunds = of(refunds as Row[], 'CARD');
+    const debtRepaidCard = of(debts as Row[], 'CARD');
+    const expectedCard = cardPayments.sub(cardRefunds).add(debtRepaidCard);
 
     return {
       openingCash: opening.toFixed(2),
@@ -99,6 +126,12 @@ export class ShiftDrawerService {
       salaryAdvances: salaryAdvances.toFixed(2),
       cashOut: cashOut.toFixed(2),
       expectedCash: expected.toFixed(2),
+      cardPayments: cardPayments.toFixed(2),
+      cardRefunds: cardRefunds.toFixed(2),
+      debtRepaidCard: debtRepaidCard.toFixed(2),
+      expectedCard: expectedCard.toFixed(2),
+      otherPayments: rest(payments as Row[]).toFixed(2),
+      otherRefunds: rest(refunds as Row[]).toFixed(2),
     };
   }
 }

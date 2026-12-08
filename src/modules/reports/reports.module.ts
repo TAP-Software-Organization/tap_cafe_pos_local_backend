@@ -8,6 +8,7 @@ import { ReportsController } from './reports.controller';
 import { ReportsService } from './reports.service';
 import { SalesReportsService } from './sales-reports.service';
 import { StockReportsService } from './stock-reports.service';
+import { ShiftCashService } from './shift-cash.service';
 
 @Module({
   controllers: [ReportsController, OfflineReportsController],
@@ -18,6 +19,7 @@ import { StockReportsService } from './stock-reports.service';
     DebtsReportService,
     StockReportsService,
     DashboardReportService,
+    ShiftCashService,
     // Stateless (one Prisma read): who may see which storage places, the
     // same rule the stock screens use.
     StockAccessService,

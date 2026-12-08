@@ -182,7 +182,8 @@ describe('offline reports (the cabinet reports on the box)', () => {
   it('sales: totals by the branch day, cancelled left out, money from the till, delivery fee left to the courier', async () => {
     const { body: r } = await get(`/reports/sales${PERIOD}`).expect(200);
     // The time keys are always there — null for whole days — so the till can tell a box that knows hours.
-    expect(r.period).toEqual({ from: '2026-11-10', to: '2026-11-11', days: 2, timezone: 'Asia/Ashgabat', timeFrom: null, timeTo: null, timeMode: null });
+    // Box 1.1.20 on: dayStart and shifts too (null — midnight, whole days).
+    expect(r.period).toEqual({ from: '2026-11-10', to: '2026-11-11', days: 2, timezone: 'Asia/Ashgabat', timeFrom: null, timeTo: null, timeMode: null, dayStart: null, shifts: null });
     expect(r.summary).toMatchObject({ revenue: 160, orders: 4, guests: 2, discounts: 10, deliveryFees: 10, writeOffs: 25, cancelledOrders: 1, cancelledAmount: 45, paid: 140, refunds: 5, onTab: 7, onTabOrders: 1, debtsRepaid: 3, debtsRepaidCount: 1, moneyIn: 138 });
     expect(r.summary.avgCheck).toBeCloseTo(40);
     expect(r.previous).toMatchObject({ revenue: 70, orders: 1 });
