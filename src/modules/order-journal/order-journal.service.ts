@@ -48,7 +48,10 @@ export type OrderEventAction =
   | 'tables.joined'
   | 'tables.split'
   | 'shift.opened'
-  | 'shift.closed';
+  | 'shift.closed'
+  // «На проверке»: админ отметил пункт (ключ пункта в details.key).
+  | 'review.checked'
+  | 'review.question';
 
 export interface OrderEventInput {
   action: OrderEventAction;

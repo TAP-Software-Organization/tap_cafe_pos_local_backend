@@ -1651,7 +1651,19 @@ export class OrdersService {
       await this.journal.record(tx, ctx, {
         action: 'order.services_set',
         order: { id: order.id, orderNumber: order.orderNumber },
-        details: { serviceChargeIds: [...wanted] },
+        // Что сняли — для «На проверке»: снятая услуга видна админу.
+        details: {
+          serviceChargeIds: [...wanted],
+          ...(gone.length > 0
+            ? {
+                removed: gone.map((r) => ({
+                  name: r.nameRuSnapshot ?? r.nameSnapshot,
+                  direction: r.direction,
+                  total: Number(r.total),
+                })),
+              }
+            : {}),
+        },
       });
       await tx.order.update({
         where: { id: order.id },
@@ -1674,7 +1686,7 @@ export class OrdersService {
 
     const row = await this.prisma.orderServiceCharge.findFirst({
       where: { id: rowId, orderId: order.id },
-      select: { id: true, serviceChargeId: true, total: true, nameSnapshot: true, nameRuSnapshot: true, atCost: true },
+      select: { id: true, serviceChargeId: true, total: true, nameSnapshot: true, nameRuSnapshot: true, atCost: true, direction: true },
     });
     if (!row) throw new NotFoundException('Service charge not on this order');
     await this.assertMayWaive(ctx, row.serviceChargeId);
@@ -1687,7 +1699,7 @@ export class OrdersService {
       action: 'order.service_removed',
       order: { id: updated.id, orderNumber: updated.orderNumber },
       amount: row.total,
-      details: { name: row.nameRuSnapshot ?? row.nameSnapshot },
+      details: { name: row.nameRuSnapshot ?? row.nameSnapshot, direction: row.direction },
     });
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
