@@ -613,8 +613,12 @@ export class SettingsService {
       dto.chargeType ?? current.chargeType,
       dto.amount ?? Number(current.amount),
     );
-    if ('hallId' in dto) await this.assertHallIsOurs(ctx, dto.hallId ?? null);
-    if ('tableId' in dto) await this.assertTableIsOurs(ctx, dto.tableId ?? null);
+    // Not `'tableId' in dto`: compiled for ES2023, the DTO class defines every
+    // field on the instance, sent or not (undefined). That made a plain price
+    // edit from the till wipe the table — «kabina» landed on every table (8 Dec).
+    // null still means «clear».
+    if (dto.hallId !== undefined) await this.assertHallIsOurs(ctx, dto.hallId ?? null);
+    if (dto.tableId !== undefined) await this.assertTableIsOurs(ctx, dto.tableId ?? null);
 
     await this.prisma.serviceCharge.update({
       where: { id },
@@ -626,8 +630,8 @@ export class SettingsService {
         ...(dto.direction !== undefined ? { direction: dto.direction } : {}),
         ...(dto.chargeType !== undefined ? { chargeType: dto.chargeType } : {}),
         ...(dto.amount !== undefined ? { amount: new Prisma.Decimal(dto.amount) } : {}),
-        ...('hallId' in dto ? { hallId: dto.hallId ?? null } : {}),
-        ...('tableId' in dto ? { tableId: dto.tableId ?? null } : {}),
+        ...(dto.hallId !== undefined ? { hallId: dto.hallId ?? null } : {}),
+        ...(dto.tableId !== undefined ? { tableId: dto.tableId ?? null } : {}),
         ...(dto.isAuto !== undefined ? { isAuto: dto.isAuto } : {}),
         ...(dto.atCost !== undefined ? { atCost: dto.atCost } : {}),
         ...(dto.atCost ? { direction: 'DISCOUNT' } : {}),

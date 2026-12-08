@@ -117,6 +117,31 @@ describe('обслуживание живёт в справочнике услу
     expect(res.body.serviceCharges[0].nameRuSnapshot).toBe('Кабинка');
   });
 
+  it('правка цены с кассы не снимает услугу со стола', async () => {
+    // 8 дек, Lounge Bar: касса правила «кабину» без места в запросе, а бокс
+    // принимал неприсланный tableId за null — услуга вставала на все столы.
+    const row = await serviceOf({ tableId: world.assignedTableId, nameRu: 'Кабинка' });
+
+    await request(server())
+      .patch(`/settings/service-charges/${row.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ name: 'Kabina', amount: 50, chargeType: 'FIXED', isAuto: false })
+      .expect(200);
+
+    const after = await fixture.prisma.serviceCharge.findUniqueOrThrow({ where: { id: row.id } });
+    expect(after.tableId).toBe(world.assignedTableId);
+    expect(after.name).toBe('Kabina');
+
+    // А явный null по-прежнему снимает место.
+    await request(server())
+      .patch(`/settings/service-charges/${row.id}`)
+      .set('Authorization', `Bearer ${cashier}`)
+      .send({ tableId: null })
+      .expect(200);
+    const cleared = await fixture.prisma.serviceCharge.findUniqueOrThrow({ where: { id: row.id } });
+    expect(cleared.tableId).toBeNull();
+  });
+
   it('котировка называет ту же сумму, что и заказ', async () => {
     await serviceOf();
 
