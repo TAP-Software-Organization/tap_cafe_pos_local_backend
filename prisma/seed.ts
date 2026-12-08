@@ -162,6 +162,57 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
   ],
   WAITER: ['orders.create', 'orders.view', 'menu.view', 'tables.view', 'tables.set_status'],
   KITCHEN: ['kitchen.view', 'kitchen.update_status', 'orders.view'],
+  // 8 Dec 2026 — the same sets as the cloud's seed and its migration
+  // 20261208150000_staff_roles. Sees orders, reports and stock; changes nothing.
+  ACCOUNTANT: ['orders.view', 'reports.view', 'stock.view'],
+  // The branch admin's day without the staff, the hall setup and the till
+  // settings.
+  ASSISTANT: [
+    'orders.view',
+    'orders.cancel',
+    'orders.waive_service',
+    'orders.cost_price',
+    'orders.debt',
+    'menu.view',
+    'menu.manage',
+    'menu.set_active',
+    'tables.view',
+    'tables.set_status',
+    'shifts.open',
+    'shifts.close',
+    'payments.refund',
+    'payments.void',
+    'kitchen.view',
+    'delivery.assign',
+    'customers.manage',
+    'reports.view',
+    'stock.view',
+    'stock.move',
+    'stock.manage',
+  ],
+  COOK: ['kitchen.view', 'kitchen.update_status', 'orders.view'],
+  CHEF: [
+    'kitchen.view',
+    'kitchen.update_status',
+    'orders.view',
+    'menu.view',
+    'menu.manage',
+    'menu.set_active',
+    'stock.view',
+    'stock.manage',
+  ],
+  STOREKEEPER: ['stock.view', 'stock.move', 'stock.manage'],
+};
+
+/// Roles sync down from the cloud, and UNIQUE(name) would park the cloud's
+/// copy if a seeded box made its own under another id — so the roles added on
+/// 8 Dec 2026 carry the cloud's fixed ids.
+const ROLE_IDS: Record<string, string> = {
+  ACCOUNTANT: '5afe0001-0000-4000-8000-000000000001',
+  ASSISTANT: '5afe0001-0000-4000-8000-000000000002',
+  COOK: '5afe0001-0000-4000-8000-000000000003',
+  CHEF: '5afe0001-0000-4000-8000-000000000004',
+  STOREKEEPER: '5afe0001-0000-4000-8000-000000000005',
 };
 
 const SEED_USERS = {
@@ -296,7 +347,12 @@ async function main() {
     const role = await prisma.role.upsert({
       where: { name: roleName },
       update: {},
-      create: { name: roleName, scope: RoleScope.BRANCH, isSystem: true },
+      create: {
+        ...(ROLE_IDS[roleName] ? { id: ROLE_IDS[roleName] } : {}),
+        name: roleName,
+        scope: RoleScope.BRANCH,
+        isSystem: true,
+      },
     });
     roleByName.set(roleName, role);
 

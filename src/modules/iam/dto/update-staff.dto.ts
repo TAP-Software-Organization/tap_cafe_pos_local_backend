@@ -42,4 +42,14 @@ export class UpdateStaffDto {
   @Length(4, 6)
   @Matches(/^[0-9]+$/, { message: 'newPin must be digits' })
   newPin?: string;
+
+  @ApiPropertyOptional({
+    minLength: 8,
+    maxLength: 72,
+    description: 'A new password, for the admin sign-in on the till and the cabinet',
+  })
+  @IsOptional()
+  @IsString()
+  @Length(8, 72)
+  newPassword?: string;
 }

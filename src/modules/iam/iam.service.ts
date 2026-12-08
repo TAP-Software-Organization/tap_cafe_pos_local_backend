@@ -1,13 +1,49 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { RequestContext } from '../../common/types/request-context';
+import { SyncClientService } from '../sync/sync-client.service';
+
+/** The staff-manager permission: a role carrying it can hand out roles. */
+export const STAFF_MANAGER_PERMISSION = 'iam.manage_users';
+
+/**
+ * What of `rolePermissions` the caller does not hold, when the role manages
+ * staff; [] for any other role (8 Dec 2026, the same rule as the cloud's).
+ *
+ * A role that manages staff is handed out only by someone who holds every
+ * permission it carries — otherwise a cashier given iam.manage_users mints a
+ * branch admin. Any other role, by anyone who manages staff: a branch admin
+ * hires cooks and cashiers without having to take orders themselves. Until
+ * then every role was held to the full rule, and a branch admin, who takes no
+ * payments, could not hire a cashier.
+ */
+export function permissionsBeyondCaller(rolePermissions: string[], callerPermissions: Set<string>): string[] {
+  if (!rolePermissions.includes(STAFF_MANAGER_PERMISSION)) return [];
+  return rolePermissions.filter((p) => !callerPermissions.has(p));
+}
 
 @Injectable()
 export class IamService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly syncClient?: SyncClientService,
+  ) {}
+
+  /// Phones are unique across every cafe. The box checks its own people, and
+  /// asks the cloud about everyone else when it can reach it (see
+  /// SyncClientService.phoneFreeInCloud).
+  private async assertPhoneFree(phone: string, userId?: string): Promise<void> {
+    const taken = await this.prisma.user.findUnique({ where: { phone }, select: { id: true } });
+    if (taken && taken.id !== userId) {
+      throw new ConflictException('Phone already belongs to an existing account');
+    }
+    if ((await this.syncClient?.phoneFreeInCloud(phone, userId)) === false) {
+      throw new ConflictException('Phone already belongs to an existing account');
+    }
+  }
 
   listPermissions() {
     return this.prisma.permission.findMany({
@@ -37,11 +73,6 @@ export class IamService {
     ctx: RequestContext,
     params: { phone: string; roleId: string; initialPin: string; username?: string },
   ) {
-    const existing = await this.prisma.user.findUnique({ where: { phone: params.phone } });
-    if (existing) {
-      throw new ConflictException('Phone already belongs to an existing account');
-    }
-
     const role = await this.prisma.role.findUnique({ where: { id: params.roleId } });
     if (!role || !role.isActive) {
       httpFail(404, 'Role not found');
@@ -54,6 +85,7 @@ export class IamService {
     // up with permissions the caller doesn't hold themselves (e.g. a cashier
     // who was granted iam.manage_users creating a full BRANCH_ADMIN).
     await this.assertNotEscalatingToRole(ctx, params.roleId);
+    await this.assertPhoneFree(params.phone);
 
     const pinHash = await bcrypt.hash(params.initialPin, 10);
 
@@ -98,6 +130,8 @@ export class IamService {
             isActive: true,
             mustChangePin: true,
             createdAt: true,
+            pinHash: true,
+            passwordHash: true,
           },
         },
         role: { select: { id: true, name: true } },
@@ -111,6 +145,9 @@ export class IamService {
       username: assignment.user.username,
       isActive: assignment.user.isActive && assignment.isActive,
       mustChangePin: assignment.user.mustChangePin,
+      // Whether each way in is set; the hashes themselves never leave the box.
+      hasPin: !!assignment.user.pinHash,
+      hasPassword: !!assignment.user.passwordHash,
       roleId: assignment.role.id,
       roleName: assignment.role.name,
       assignedAt: assignment.createdAt,
@@ -135,6 +172,7 @@ export class IamService {
       phone?: string;
       roleId?: string;
       newPin?: string;
+      newPassword?: string;
     },
   ) {
     const assignment = await this.prisma.userRole.findFirst({
@@ -155,6 +193,18 @@ export class IamService {
       httpFail(400, 'Cannot change your own role');
     }
 
+    // Whoever manages staff is managed only by someone who holds all they
+    // hold: a cashier given iam.manage_users must not reset the admin's PIN.
+    const touchesAccess =
+      params.isActive !== undefined ||
+      (params.roleId !== undefined && params.roleId !== assignment.roleId) ||
+      (params.phone !== undefined && params.phone !== assignment.user.phone) ||
+      params.newPin !== undefined ||
+      params.newPassword !== undefined;
+    if (touchesAccess && !isSelf) {
+      await this.assertNotEscalatingToRole(ctx, assignment.roleId);
+    }
+
     const userData: Prisma.UserUpdateInput = {};
 
     if (params.username !== undefined) {
@@ -163,14 +213,14 @@ export class IamService {
     }
 
     if (params.phone !== undefined && params.phone !== assignment.user.phone) {
-      const taken = await this.prisma.user.findUnique({
-        where: { phone: params.phone },
-        select: { id: true },
-      });
-      if (taken && taken.id !== userId) {
-        throw new ConflictException('Phone already belongs to an existing account');
-      }
+      await this.assertPhoneFree(params.phone, userId);
       userData.phone = params.phone;
+    }
+
+    if (params.newPassword !== undefined) {
+      // For the admin sign-in on the till and in the cabinet. The user row
+      // syncs, so the cloud takes the same password at the next push.
+      userData.passwordHash = await bcrypt.hash(params.newPassword, 10);
     }
 
     if (params.newPin !== undefined) {
@@ -216,6 +266,7 @@ export class IamService {
         // reason: whoever is signed in got there under the old ones.
         ...(params.isActive === false ||
         params.newPin !== undefined ||
+        params.newPassword !== undefined ||
         userData.phone !== undefined ||
         roleChanged
           ? [this.prisma.refreshToken.deleteMany({ where: { userId } })]
@@ -234,6 +285,8 @@ export class IamService {
             isActive: true,
             mustChangePin: true,
             createdAt: true,
+            pinHash: true,
+            passwordHash: true,
           },
         },
         role: { select: { id: true, name: true } },
@@ -246,6 +299,9 @@ export class IamService {
       username: updated.user.username,
       isActive: updated.user.isActive && updated.isActive,
       mustChangePin: updated.user.mustChangePin,
+      // Whether each way in is set; the hashes themselves never leave the box.
+      hasPin: !!updated.user.pinHash,
+      hasPassword: !!updated.user.passwordHash,
       roleId: updated.role.id,
       roleName: updated.role.name,
       assignedAt: updated.createdAt,
@@ -431,8 +487,8 @@ export class IamService {
     return granted;
   }
 
-  /// Refuse to assign a role whose default permission set isn't fully covered
-  /// by the caller's own effective permissions.
+  /// Refuse to assign (or touch someone holding) a staff-managing role whose
+  /// permissions the caller doesn't fully hold — see permissionsBeyondCaller.
   private async assertNotEscalatingToRole(ctx: RequestContext, roleId: string): Promise<void> {
     const callerPerms = await this.effectivePermissionNames(
       ctx.userId,
@@ -443,9 +499,10 @@ export class IamService {
       where: { roleId },
       include: { permission: true },
     });
-    const escalating = targetRolePerms
-      .map((rp) => rp.permission.name)
-      .filter((name) => !callerPerms.has(name));
+    const escalating = permissionsBeyondCaller(
+      targetRolePerms.map((rp) => rp.permission.name),
+      callerPerms,
+    );
     if (escalating.length > 0) {
       httpFail(
         403,

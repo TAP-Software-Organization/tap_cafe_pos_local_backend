@@ -654,6 +654,35 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Is this phone free in the cloud (8 Dec 2026)? Phones are unique across
+   * every cafe and this box holds only its own people, so a phone it thinks is
+   * free may belong to someone at another cafe — and the user row would then
+   * be parked in the cloud (23505): the person signs in on this till and
+   * nowhere else. Asked before a phone is given to staff.
+   *
+   * `true` or `false` when the cloud answered; `null` when it could not say —
+   * no binding, offline, or a cloud older than the question. The caller goes
+   * ahead on `null`: a till that cannot hire while the internet is down is
+   * worse than a clash super-admin shows as a parked row.
+   */
+  async phoneFreeInCloud(phone: string, userId?: string): Promise<boolean | null> {
+    if (this.cfg.role !== 'client' || !this.cfg.remoteUrl || !this.cfg.branchToken) return null;
+    try {
+      const query = new URLSearchParams({ phone, ...(userId ? { userId } : {}) });
+      const resp = await fetch(`${this.cfg.remoteUrl}/sync/phone?${query}`, {
+        headers: { authorization: `Bearer ${this.cfg.branchToken}` },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(4_000),
+      });
+      if (!resp.ok) return null;
+      const body = (await resp.json().catch(() => null)) as { free?: unknown } | null;
+      return typeof body?.free === 'boolean' ? body.free : null;
+    } catch {
+      return null;
+    }
+  }
+
   private licenceTimer?: ReturnType<typeof setInterval>;
   private fetchingLicence = false;
   private licenceAskedAt = -Infinity;
