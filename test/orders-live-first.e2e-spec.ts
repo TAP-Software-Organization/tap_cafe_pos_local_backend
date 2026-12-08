@@ -139,11 +139,29 @@ describe('the order list, live ones first', () => {
       return now.diff(now.startOf('day'), 'minute') + 1;
     };
 
-    it('вчерашний закрытый на экран не идёт, сегодняшний идёт', async () => {
+    it('вчерашний закрытый под «Закрытыми» не идёт, сегодняшний идёт', async () => {
       await order(1, 'CLOSED', sinceMidnight() + 60);
       await order(2, 'CLOSED', 10);
 
-      expect(await listed('?settledToday=true')).toEqual([2]);
+      expect(await listed('?settledToday=true&status=CLOSED')).toEqual([2]);
+    });
+
+    it('рабочий список доделанных не показывает вовсе (8 дек 2026)', async () => {
+      // Кассиры открывали закрытый счёт вместо живого.
+      await order(1, 'CLOSED', 5);
+      await order(2, 'CANCELLED', 3);
+      await order(3, 'OPEN', 10);
+      await order(4, 'DELIVERED', 7); // доставлен, но не оплачен — живой
+
+      expect(await listed('?settledToday=true')).toEqual([4, 3]);
+      expect(await listed('?settledToday=true&orderType=TAKEAWAY')).toEqual([4, 3]);
+    });
+
+    it('отменённые сегодня доступны под своим статусом', async () => {
+      await order(1, 'CANCELLED', 5);
+      await order(2, 'OPEN', 10);
+
+      expect(await listed('?settledToday=true&status=CANCELLED')).toEqual([1]);
     });
 
     it('вчерашний живой остаётся: за столом ещё сидят', async () => {
@@ -178,12 +196,12 @@ describe('the order list, live ones first', () => {
       expect(res.body.items).toHaveLength(1);
     });
 
-    it('порядок внутри сегодняшнего прежний: живые сверху', async () => {
+    it('с датами — это вопрос про историю, доделанные приходят', async () => {
       await order(1, 'CLOSED', 5);
       await order(2, 'OPEN', 120);
-      await order(3, 'CLOSED', sinceMidnight() + 30);
+      const from = new Date(Date.now() - 24 * 3600_000).toISOString();
 
-      expect(await listed('?settledToday=true')).toEqual([2, 1]);
+      expect(await listed(`?settledToday=true&dateFrom=${from}`)).toEqual([2, 1]);
     });
   });
 });

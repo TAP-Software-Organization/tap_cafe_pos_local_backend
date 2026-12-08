@@ -26,6 +26,8 @@ export type OrderEventAction =
   | 'order.served'
   | 'order.moved'
   | 'order.type_changed'
+  // Заказ без стола влит в другой того же вида (на обоих: from / into).
+  | 'order.merged'
   | 'order.details_changed'
   | 'order.service_added'
   | 'order.service_removed'

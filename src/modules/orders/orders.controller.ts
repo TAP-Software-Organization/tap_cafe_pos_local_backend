@@ -24,6 +24,7 @@ import { ChangeOrderTypeDto } from './dto/change-order-type.dto';
 import { UpdateOrderDetailsDto } from './dto/update-order-details.dto';
 import { SplitOrderDto } from './dto/split-order.dto';
 import { MoveOrderDto } from './dto/move-order.dto';
+import { MergeOrderDto } from './dto/merge-order.dto';
 import { RequestBillDto } from './dto/request-bill.dto';
 import { AddItemDto } from './dto/add-item.dto';
 import { AddOrderServiceChargeDto, SetServiceChargesDto } from './dto/order-service-charge.dto';
@@ -255,6 +256,25 @@ export class OrdersController {
     @Body() dto: MoveOrderDto,
   ) {
     return this.ordersService.moveToTable(ctx, id, dto);
+  }
+
+  @Post(':id/merge')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Pour a takeaway, delivery or staff order into another open one of the same kind',
+    description:
+      'Every line goes over with its kitchen state (nothing prints again; stations already ' +
+      'cooking get a "moved" note), services the target lacks go too, the target keeps its ' +
+      'number, address, courier and delivery price. This order is cancelled empty. Refused ' +
+      'when this order has money on it, a courier holds it, the kinds differ, or the target ' +
+      'is not live.',
+  })
+  mergeInto(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: MergeOrderDto,
+  ) {
+    return this.ordersService.mergeInto(ctx, id, dto);
   }
 
   @Post(':id/split')

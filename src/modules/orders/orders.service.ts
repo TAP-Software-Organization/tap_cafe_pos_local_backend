@@ -15,6 +15,7 @@ import { SetServiceChargesDto } from './dto/order-service-charge.dto';
 import { QuoteOrderDto } from './dto/quote-order.dto';
 import { SetBookingFeeDto } from './dto/booking-fee.dto';
 import { SplitOrderDto } from './dto/split-order.dto';
+import { MergeOrderDto } from './dto/merge-order.dto';
 import { PublicQuoteDto } from './dto/public-quote.dto';
 import {
   AppliedPromotion,
@@ -30,7 +31,7 @@ import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
 import { CourierDueSource, withCourierDue } from './courier-due';
-import { PUBLIC_ORDER_CYCLE } from '../../common/utils/public-order-number';
+import { PUBLIC_ORDER_CYCLE, publicOrderNumber } from '../../common/utils/public-order-number';
 import { receiptTarget } from '../settings/receipt-printer-target';
 import {
   buildReceipt,
@@ -102,6 +103,11 @@ const APPENDABLE_STATUSES = [
 /// PENDING is left out: a guest's order nobody has accepted is not the
 /// till's to cut up yet.
 const SPLITTABLE_STATUSES = ['OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY', 'SERVED'];
+/// Виды заказа без стола, которые вливаются друг в друга (8 дек 2026). Заказ
+/// в зале сюда не входит: его пересаживают за стол (`PATCH /orders/:id/table`).
+const MERGEABLE_TYPES = ['TAKEAWAY', 'DELIVERY', 'STAFF'];
+/// Курьер уже забрал еду: дописывать в эту поездку нечего — пакет уехал.
+const COURIER_GONE = ['PICKED_UP', 'ON_THE_ROAD', 'DELIVERED'];
 /// Items can be marked served once the order is live in service — not while
 /// it's still a draft/pending, cancelled, or closed.
 const SERVEABLE_STATUSES = [
@@ -444,10 +450,20 @@ export class OrdersService {
     const live: Prisma.OrderWhereInput = {
       AND: [where, { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] as const } }],
     };
+    // Рабочий список — стол, «Доставка», «С собой», «Персонал» — доделанных
+    // не показывает совсем (Расул, 8 дек 2026: «кассиры ошибаются»): кассир
+    // открывал закрытый счёт вместо живого. Они остаются там, где их
+    // спрашивают прямо: под названным статусом («Доставлены», «Отменённые»),
+    // за выбранные даты и в «Все заказы», который флага не шлёт. Форма
+    // ответа прежняя — меняется только, какие строки в нём, так что старая
+    // касса получает это без обновления.
+    const workingList =
+      query.settledToday === true && !query.status && !query.dateFrom && !query.dateTo;
     const settled: Prisma.OrderWhereInput = {
       AND: [
         where,
         { orderStatus: { in: ['CLOSED', 'CANCELLED'] as const } },
+        ...(workingList ? [{ id: { in: [] as string[] } }] : []),
         // Граница, которая режет только доделанные: экран стола показывает
         // сегодняшний день, но счёт, открытый вчера и живой до сих пор,
         // остаётся на нём — за столом сидят, и закрывать его будут отсюда.
@@ -1892,6 +1908,217 @@ export class OrdersService {
     await this.notifyOrderChanged(moved, 'ORDER_UPDATED', moved);
     if (hold) await this.announceOverride(ctx, hold, moved.orderNumber);
     return moved;
+  }
+
+  /**
+   * Влить заказ без стола в другой открытый заказ того же вида (8 дек 2026).
+   *
+   * Расул: «перенести заказ с собой в другой заказ с собой, и доставка тоже
+   * так же». Один гость позвонил дважды, или двое из одного офиса заказали
+   * порознь, и везти надо одним пакетом. Раньше кассиру оставалось отменить
+   * один заказ и набрать его заново поверх другого — с новым тикетом кухне.
+   *
+   * Что переезжает в целевой заказ:
+   * - все строки, целиком, со своими кухонными отметками — кухне ничего не
+   *   печатается заново, только записка «перенесён» тем станциям, у которых
+   *   строки уже на бумаге; круги встают после кругов целевого;
+   * - услуги и скидки-услуги, кроме тех, что у целевого уже есть с той же
+   *   услугой филиала (процентная и так считается со всей еды, а
+   *   фиксированная берётся с заказа один раз);
+   * - имя и телефон гостя, если у целевого их нет; заметка дописывается.
+   *
+   * Что остаётся у целевого: номер, адрес, курьер и цена доставки (своя,
+   * поставленная руками, или филиала — по новой сумме, с тем же порогом
+   * бесплатной доставки). Доставка не удваивается: она считается одна, с
+   * целевого.
+   *
+   * Исходный заказ отменяется пустым — сумма 0, причина «Объединён с №…» —
+   * чтобы номер, история и журнал остались, а в отчётах не появились чужие
+   * деньги. Деньги на нём — отказ: сперва вернуть (как при пересадке заказа
+   * без стола за стол). Курьер, уже взявший исходный, — тоже отказ; на
+   * целевой, пока курьер его не забрал, — можно.
+   *
+   * Всё — одна транзакция: строки, услуги, пересчёт целевого и отмена
+   * исходного.
+   */
+  async mergeInto(ctx: RequestContext, orderId: string, dto: MergeOrderDto) {
+    if (dto.targetOrderId === orderId) {
+      httpFail(400, 'An order cannot be merged into itself');
+    }
+    const source = await this.findOwned(orderId, ctx.branchId);
+    const target = await this.findOwned(dto.targetOrderId, ctx.branchId);
+    this.requireStatus(source, SPLITTABLE_STATUSES, 'Only a live order can be merged');
+    this.requireStatus(
+      target,
+      SPLITTABLE_STATUSES,
+      'The order to merge into is closed, cancelled or not accepted yet',
+    );
+    if (!MERGEABLE_TYPES.includes(source.orderType)) {
+      httpFail(
+        400,
+        'Only takeaway, delivery and staff orders are merged — a table order moves to a table',
+      );
+    }
+    if (source.orderType !== target.orderType) {
+      httpFail(400, 'Both orders must be of the same kind');
+    }
+    // Заказ без стола — кассира, не официанта: тот же отказ, что у пересадки.
+    await this.assertWaiterAssignedToOrderTable(ctx, null);
+    if (money(source.amountPaid).gt(0)) {
+      httpFail(
+        400,
+        'This order has been paid for — give the money back first, then merge it',
+      );
+    }
+    await this.assertNoCourierRun(source);
+    if (target.orderType === 'DELIVERY') {
+      const run = await this.prisma.delivery.findUnique({ where: { orderId: target.id } });
+      if (run && COURIER_GONE.includes(run.status)) {
+        httpFail(400, 'The courier has already taken the order to merge into');
+      }
+      // Деньги на доставке — это курьер заплатил на выдаче, то есть пакет уже
+      // у него.
+      if (money(target.amountPaid).gt(0)) {
+        httpFail(400, 'The courier has already paid for the order to merge into');
+      }
+    }
+
+    const intoLabel = `№${publicOrderNumber(target.orderNumber)}`;
+    const fromLabel = `№${publicOrderNumber(source.orderNumber)}`;
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        // Состояние читается заново в транзакции: между проверкой и записью
+        // кассир на другом планшете мог закрыть или оплатить любой из двух.
+        const [src, dst] = await Promise.all([
+          tx.order.findUniqueOrThrow({ where: { id: source.id } }),
+          tx.order.findUniqueOrThrow({ where: { id: target.id } }),
+        ]);
+        if (
+          !SPLITTABLE_STATUSES.includes(src.orderStatus) ||
+          !SPLITTABLE_STATUSES.includes(dst.orderStatus) ||
+          money(src.amountPaid).gt(0)
+        ) {
+          httpFail(409, 'One of the two orders changed meanwhile — look again and retry');
+        }
+
+        // Строки — после строк целевого, круги — после его кругов.
+        const [sortBase, roundAgg] = await Promise.all([
+          tx.orderItem.count({ where: { orderId: target.id } }),
+          tx.orderItem.aggregate({
+            where: { orderId: target.id },
+            _max: { roundNumber: true },
+          }),
+        ]);
+        const roundBase = roundAgg._max.roundNumber ?? 0;
+        for (const item of source.items) {
+          await tx.orderItem.update({
+            where: { id: item.id },
+            data: {
+              orderId: target.id,
+              sortOrder: sortBase + item.sortOrder,
+              roundNumber: roundBase + item.roundNumber,
+            },
+          });
+        }
+
+        // Услуги: та же услуга филиала на целевом уже есть — вторая не нужна.
+        const targetServices = new Set(
+          (
+            await tx.orderServiceCharge.findMany({
+              where: { orderId: target.id },
+              select: { serviceChargeId: true },
+            })
+          )
+            .map((s) => s.serviceChargeId)
+            .filter((id): id is string => id !== null),
+        );
+        const sourceServices = await tx.orderServiceCharge.findMany({
+          where: { orderId: source.id },
+        });
+        for (const s of sourceServices) {
+          if (s.serviceChargeId && targetServices.has(s.serviceChargeId)) {
+            await tx.orderServiceCharge.delete({ where: { id: s.id } });
+          } else {
+            await tx.orderServiceCharge.update({
+              where: { id: s.id },
+              data: { orderId: target.id },
+            });
+          }
+        }
+        // Акции считаются заново на целевом; исходный их больше не держит.
+        await tx.orderPromotion.deleteMany({ where: { orderId: source.id } });
+
+        const note = [dst.note, src.note ? `${fromLabel}: ${src.note}` : null]
+          .filter((n): n is string => !!n && n.trim().length > 0)
+          .join('\n');
+        await tx.order.update({
+          where: { id: target.id },
+          data: {
+            customerName: dst.customerName ?? src.customerName,
+            customerPhone: dst.customerPhone ?? src.customerPhone,
+            note: note.length > 0 ? note : null,
+            sentAt: dst.sentAt ?? src.sentAt,
+          },
+        });
+        await this.recomputeTotalsIn(tx, target.id);
+
+        await tx.order.update({
+          where: { id: source.id },
+          data: {
+            orderStatus: 'CANCELLED',
+            cancelledReason: `Объединён с ${intoLabel}`,
+            cancelledBy: ctx.userId,
+            cancelledAt: new Date(),
+            // Пустой заказ ничего не стоит: ни еды, ни доставки — в отчёте
+            // об отменах он не должен нести чужие деньги.
+            subtotal: 0,
+            discountTotal: 0,
+            taxTotal: 0,
+            deliveryFee: 0,
+            total: 0,
+            billRequestedAt: null,
+            billAmount: null,
+            updatedAt: new Date(),
+          },
+        });
+
+        await this.journal.record(tx, ctx, {
+          action: 'order.merged',
+          order: { id: target.id, orderNumber: target.orderNumber },
+          amount: source.total,
+          details: { from: source.orderNumber, orderType: source.orderType },
+        });
+        await this.journal.record(tx, ctx, {
+          action: 'order.merged',
+          order: { id: source.id, orderNumber: source.orderNumber },
+          amount: source.total,
+          details: { into: target.orderNumber, orderType: source.orderType },
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+
+    // Статус целевого — по его строкам: могли приехать ещё не отправленные.
+    await this.kitchen.syncOrderStatusFromItems(target.id);
+
+    // Бумагу не отозвать: на тикетах исходного стоит его номер, и станциям,
+    // которые его уже готовят, говорится, к какому заказу это нести.
+    const stationIds = this.stationsCooking(source);
+    if (stationIds.length > 0) {
+      await this.kitchen.printMoveNotice(
+        source,
+        stationIds,
+        { orderType: source.orderType as TicketOrderType },
+        intoLabel,
+      );
+    }
+
+    const merged = await this.findOwned(target.id, ctx.branchId);
+    const gone = await this.findOwned(source.id, ctx.branchId);
+    await this.notifyOrderChanged(gone, 'ORDER_UPDATED', gone);
+    await this.notifyOrderChanged(merged, 'ORDER_UPDATED', merged);
+    return merged;
   }
 
   /// Станции, у которых строки этого заказа уже на бумаге: им и говорить,

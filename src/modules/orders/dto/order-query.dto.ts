@@ -106,11 +106,15 @@ export class OrderQueryDto {
   /// Флаг, а не время: начало дня считает коробка, по часовому поясу
   /// филиала. Планшет считал бы по своим часам, а они врут — ровно про это
   /// заведён `/box-clock-check`.
+  ///
+  /// 8 дек 2026 (Расул: «кассиры ошибаются»): без названного статуса и без
+  /// дат это рабочий список, и доделанных в нём нет совсем — только живые.
+  /// С `status=CLOSED`/`CANCELLED` по-прежнему приходят сегодняшние такие.
   @ApiPropertyOptional({
     description:
-      'List closed and cancelled orders from the start of today in the ' +
-      "branch's timezone only. Live orders are listed however old they " +
-      'are: a bill opened yesterday is still being paid today.',
+      'The working list of a table or a table-less kind. With no status and no ' +
+      'dates: live orders only, however old. With a named status: closed or ' +
+      "cancelled ones from the start of today in the branch's timezone.",
   })
   @IsOptional()
   @Transform(({ value }) => value === true || value === 'true')
