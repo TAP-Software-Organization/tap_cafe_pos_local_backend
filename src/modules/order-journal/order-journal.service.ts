@@ -49,6 +49,9 @@ export type OrderEventAction =
   | 'tables.split'
   | 'shift.opened'
   | 'shift.closed'
+  // Деньги из кассы не за заказ (фаза 2 бухгалтерии) и их сторно.
+  | 'cash.movement'
+  | 'cash.reversed'
   // «На проверке»: админ отметил пункт (ключ пункта в details.key).
   | 'review.checked'
   | 'review.question';

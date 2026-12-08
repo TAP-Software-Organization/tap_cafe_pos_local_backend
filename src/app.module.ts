@@ -13,6 +13,7 @@ import { MenuModule } from './modules/menu/menu.module';
 import { TablesModule } from './modules/tables/tables.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { ShiftsModule } from './modules/shifts/shifts.module';
+import { CashMovementsModule } from './modules/cash-movements/cash-movements.module';
 import { OrdersModule } from './modules/orders/orders.module';
 import { CouriersModule } from './modules/couriers/couriers.module';
 import { ReportsModule } from './modules/reports/reports.module';
@@ -44,6 +45,7 @@ import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.
     TablesModule,
     SettingsModule,
     ShiftsModule,
+    CashMovementsModule,
     OrdersModule,
     CouriersModule,
     ReservationsModule,

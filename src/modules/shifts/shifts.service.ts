@@ -6,12 +6,14 @@ import { httpFail } from '../../common/utils/http-fail';
 import { RequestContext } from '../../common/types/request-context';
 import { OpenShiftDto } from './dto/open-shift.dto';
 import { CloseShiftDto } from './dto/close-shift.dto';
+import { ShiftDrawerService } from './shift-drawer.service';
 
 @Injectable()
 export class ShiftsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly journal: OrderJournalService,
+    private readonly drawers: ShiftDrawerService,
   ) {}
 
   async getCurrentShift(ctx: RequestContext) {
@@ -34,7 +36,16 @@ export class ShiftsService {
     });
     const sum = (type: string) =>
       (rows.find((r) => r.type === type)?._sum.amount ?? new Prisma.Decimal(0)).toFixed(2);
-    return { ...shift, debtRepaidCash: sum('CASH'), debtRepaidCard: sum('CARD') };
+    // Ожидаемые наличные (фаза 2 бухгалтерии): разбивка и итог, чтобы касса
+    // показала их при закрытии. Тоже только новые поля.
+    const drawer = await this.drawers.drawer(shift);
+    return {
+      ...shift,
+      debtRepaidCash: sum('CASH'),
+      debtRepaidCard: sum('CARD'),
+      expectedCash: drawer.expectedCash,
+      drawer,
+    };
   }
 
   async openShift(ctx: RequestContext, dto: OpenShiftDto) {
@@ -84,7 +95,7 @@ export class ShiftsService {
       httpFail(400, `${unfinishedOrders} order(s) in this shift are still open — pay/close or cancel them first`);
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const closed = await this.prisma.$transaction(async (tx) => {
       const closed = await tx.shift.update({
         where: { id: shift!.id },
         data: {
@@ -95,12 +106,22 @@ export class ShiftsService {
           status: 'CLOSED',
         },
       });
+      // Считается в той же транзакции, по закрытой строке: окно смены уже
+      // кончилось, и то, что записано в журнал, — ровно то, что вернётся.
+      const drawer = await this.drawers.drawer(closed, tx);
+      const cashDifference = new Prisma.Decimal(dto.closingCash).sub(drawer.expectedCash).toFixed(2);
       await this.journal.record(tx, ctx, {
         action: 'shift.closed',
         amount: dto.closingCash,
-        details: { shiftId: shift!.id, notes: dto.notes ?? null },
+        details: {
+          shiftId: shift!.id,
+          notes: dto.notes ?? null,
+          expectedCash: drawer.expectedCash,
+          cashDifference,
+        },
       });
-      return closed;
+      return { ...closed, drawer, expectedCash: drawer.expectedCash, cashDifference };
     });
+    return closed;
   }
 }

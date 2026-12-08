@@ -367,6 +367,7 @@ model Branch {
   staffPresence           StaffPresence[]
   debts                   Debt[]
   debtPayments            DebtPayment[]
+  cashMovements           CashMovement[]
   stockCountLines         StockCountLine[]
 
   warehouses      Warehouse[]
@@ -2623,6 +2624,36 @@ model DebtPayment {
   @@index([debtId], map: "debt_payments_debt_idx")
   @@index([shiftId], map: "debt_payments_shift_idx")
   @@map("debt_payments")
+}
+
+/// «Бухгалтерия», фаза 2: деньги из кассы и в кассу не за заказ — расход,
+/// аванс сотруднику, внесение, изъятие. Пишет бокс в открытую смену, облако
+/// читает. Только INSERT (R10): исправление — сторно (reversal_of, сумма с
+/// обратным знаком). Никаких FK, кроме филиала.
+model CashMovement {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String   @map("branch_id") @db.Uuid
+  shiftId    String?  @map("shift_id") @db.Uuid
+  /// EXPENSE | SALARY_ADVANCE | CASH_IN | CASH_OUT (CHECK в миграции)
+  type       String   @db.VarChar(16)
+  /// > 0; у сторно < 0 (CHECK в миграции)
+  amount     Decimal  @db.Decimal(10, 2)
+  comment    String   @db.VarChar(500)
+  /// Статья расхода из облачной бухгалтерии; без FK — справочник облачный.
+  categoryId String?  @map("category_id") @db.Uuid
+  /// Кому выдан аванс.
+  staffId    String?  @map("staff_id") @db.Uuid
+  /// Строка, которую эта сторнирует.
+  reversalOf String?  @unique(map: "cash_movements_reversal_of_key") @map("reversal_of") @db.Uuid
+  createdBy  String?  @map("created_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, createdAt], map: "cash_movements_branch_created_idx")
+  @@index([shiftId], map: "cash_movements_shift_idx")
+  @@map("cash_movements")
 }
 
 model StaffPresence {
