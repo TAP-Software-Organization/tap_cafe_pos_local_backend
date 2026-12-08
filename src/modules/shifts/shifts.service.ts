@@ -44,6 +44,7 @@ export class ShiftsService {
       debtRepaidCash: sum('CASH'),
       debtRepaidCard: sum('CARD'),
       expectedCash: drawer.expectedCash,
+      expectedCard: drawer.expectedCard,
       drawer,
     };
   }
@@ -96,20 +97,34 @@ export class ShiftsService {
     }
 
     const closed = await this.prisma.$transaction(async (tx) => {
+      // Сверка смены (Rasul, 8 Dec 2026): сколько должно быть по системе
+      // считается по окну смены, которое кончается сейчас, в той же
+      // транзакции, и пишется на смену одним UPDATE вместе с тем, что
+      // пересчитал кассир. Разница = пересчитано − ожидаемое: минус —
+      // недостача, плюс — излишек. Итог терминала необязателен (касса без
+      // карт его не вводит, старая касса не знает поля): без него разницы по
+      // карте нет, а не «ноль».
+      const closedAt = new Date();
+      const drawer = await this.drawers.drawer({ ...shift!, closedAt }, tx);
+      const cashDifference = new Prisma.Decimal(dto.closingCash).sub(drawer.expectedCash).toFixed(2);
+      const counted = dto.countedCard;
+      const cardDifference =
+        counted == null ? null : new Prisma.Decimal(counted).sub(drawer.expectedCard).toFixed(2);
       const closed = await tx.shift.update({
         where: { id: shift!.id },
         data: {
           closedBy: ctx.userId,
-          closedAt: new Date(),
+          closedAt,
           closingCash: dto.closingCash,
           notes: dto.notes,
           status: 'CLOSED',
+          expectedCash: drawer.expectedCash,
+          expectedCard: drawer.expectedCard,
+          countedCard: counted ?? null,
+          cashDifference,
+          cardDifference,
         },
       });
-      // Считается в той же транзакции, по закрытой строке: окно смены уже
-      // кончилось, и то, что записано в журнал, — ровно то, что вернётся.
-      const drawer = await this.drawers.drawer(closed, tx);
-      const cashDifference = new Prisma.Decimal(dto.closingCash).sub(drawer.expectedCash).toFixed(2);
       await this.journal.record(tx, ctx, {
         action: 'shift.closed',
         amount: dto.closingCash,
@@ -118,9 +133,12 @@ export class ShiftsService {
           notes: dto.notes ?? null,
           expectedCash: drawer.expectedCash,
           cashDifference,
+          expectedCard: drawer.expectedCard,
+          countedCard: counted == null ? null : new Prisma.Decimal(counted).toFixed(2),
+          cardDifference,
         },
       });
-      return { ...closed, drawer, expectedCash: drawer.expectedCash, cashDifference };
+      return { ...closed, drawer, expectedCash: drawer.expectedCash, cashDifference, expectedCard: drawer.expectedCard, cardDifference };
     });
     return closed;
   }

@@ -9,7 +9,9 @@ import { StockAccessService } from '../stock/stock-access.service';
 import { DashboardReportService } from './dashboard-report.service';
 import { DebtsReportService } from './debts-report.service';
 import { DeliveryReportsService } from './delivery-reports.service';
-import { SalesReportsService, type TimeQuery } from './sales-reports.service';
+import { SalesReportsService, dayStartLabel, type TimeQuery } from './sales-reports.service';
+import { ShiftCashService } from './shift-cash.service';
+import { PrismaService } from '../../common/prisma/prisma.service';
 import { StockReportsService } from './stock-reports.service';
 
 /**
@@ -27,6 +29,10 @@ import { StockReportsService } from './stock-reports.service';
  *     ← GET /restaurant/stock/reports/… (stock-admin.controller)
  *   /reports/dashboard?range=today|7d|30d
  *     ← GET /restaurant/analytics/dashboard (the cabinet's «Сводка»)
+ *   /reports/shift-cash, /reports/shifts, /reports/settings (box 1.1.20 on)
+ *     ← GET /restaurant/accounting/shift-cash, …/accounting/shifts,
+ *       /restaurant/reports/settings (shift-cash.controller) — «Касса за день /
+ *       смену»; every period report also takes `shiftIds=a,b` («по сменам»)
  * so one screen in the app reads either side. The branch is always the
  * session's: a box serves one branch.
  *
@@ -45,7 +51,36 @@ export class OfflineReportsController {
     private readonly stock: StockReportsService,
     private readonly dashboardReport: DashboardReportService,
     private readonly access: StockAccessService,
+    private readonly shiftCash: ShiftCashService,
+    private readonly prisma: PrismaService,
   ) {}
+
+  /// «Касса за день / смену»: по каждой смене — система, ожидалось,
+  /// пересчитано, разница (объяснено / не объяснено), реальные деньги; итог
+  /// дня. from/to — рабочие дни филиала, или shiftIds=a,b.
+  @Get('shift-cash')
+  @RequirePermission('reports.view')
+  @ApiOperation({ summary: 'Касса за день / смену: сверка реальных денег с системными' })
+  async shiftCashReport(@CurrentContext() ctx: RequestContext, @Query() q: TimeQuery & { from?: string; to?: string }) {
+    const p = await this.sales.period(ctx.branchId, q.from, q.to, { shiftIds: q.shiftIds });
+    return this.shiftCash.report(ctx.branchId, p);
+  }
+
+  /// Смены филиала за период, новые сверху — для выбора «по сменам».
+  @Get('shifts')
+  @RequirePermission('reports.view')
+  @ApiOperation({ summary: 'Смены за период (для отчётов по сменам)' })
+  async shifts(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string, @Query('limit') limit?: string) {
+    return this.shiftCash.shiftList(ctx.branchId, await this.sales.period(ctx.branchId, from, to), limit ? Number(limit) : undefined);
+  }
+
+  /// Во сколько кончается рабочий день («05:00»; null — в полночь). Меняется в кабинете.
+  @Get('settings')
+  @RequirePermission('reports.view')
+  async settings(@CurrentContext() ctx: RequestContext) {
+    const b = await this.prisma.branch.findUnique({ where: { id: ctx.branchId }, select: { dayStartMinutes: true } });
+    return { dayStart: dayStartLabel(b?.dayStartMinutes) };
+  }
 
   @Get('sales')
   @RequirePermission('reports.view')

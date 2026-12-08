@@ -274,6 +274,10 @@ model Branch {
   /// ручную. Пишет кабинет, читают бокс и кабинет. Парная миграция
   /// 20261208120000_review_discount_from (облако держит её в HELD_COLUMNS).
   reviewDiscountFrom   Decimal? @map("review_discount_from") @db.Decimal(10, 2)
+  /// Во сколько кончается рабочий день филиала, минут после полуночи (0–720,
+  /// CHECK в миграции). Пусто — в полночь. Пишет кабинет; отчёты бокса режут
+  /// дни по нему. 20261209130000_shift_reconciliation.
+  dayStartMinutes      Int?     @map("day_start_minutes") @db.SmallInt
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
@@ -368,6 +372,7 @@ model Branch {
   debts                   Debt[]
   debtPayments            DebtPayment[]
   cashMovements           CashMovement[]
+  shiftReconciliations    ShiftReconciliation[]
   stockCountLines         StockCountLine[]
 
   warehouses      Warehouse[]
@@ -946,6 +951,14 @@ model Shift {
   /// transaction that creates the order, so concurrent creates serialise on
   /// this row instead of both reading the same count.
   lastOrderNumber Int         @default(0) @map("last_order_number")
+  /// Сверка при закрытии (20261209130000_shift_reconciliation): сколько
+  /// должно быть по системе, итог терминала, который ввёл кассир, и разница
+  /// по способу (пересчитано − ожидаемое; минус — недостача). Пишет бокс.
+  expectedCash    Decimal?    @map("expected_cash") @db.Decimal(10, 2)
+  expectedCard    Decimal?    @map("expected_card") @db.Decimal(10, 2)
+  countedCard     Decimal?    @map("counted_card") @db.Decimal(10, 2)
+  cashDifference  Decimal?    @map("cash_difference") @db.Decimal(10, 2)
+  cardDifference  Decimal?    @map("card_difference") @db.Decimal(10, 2)
 
   branch        Branch         @relation(fields: [branchId], references: [id], onDelete: Cascade)
   openedByUser  User           @relation("ShiftOpenedBy", fields: [openedBy], references: [id], onDelete: Restrict)
@@ -953,6 +966,7 @@ model Shift {
   orders        Order[]
   orderPayments OrderPayment[]
 
+  @@index([branchId, openedAt], map: "shifts_branch_opened_idx")
   @@map("shifts")
 }
 
@@ -1293,6 +1307,8 @@ model OrderPayment {
   createdByUser   User           @relation(fields: [createdBy], references: [id], onDelete: Restrict)
   giftCard        GiftCard?      @relation(fields: [giftCardId], references: [id])
 
+  @@index([shiftId], map: "order_payments_shift_idx")
+  @@index([branchId, createdAt], map: "order_payments_branch_created_idx")
   @@map("order_payments")
 }
 
@@ -2751,4 +2767,33 @@ model OrderEvent {
   @@index([branchId, occurredAt], map: "order_events_branch_time_idx")
   @@index([orderId], map: "order_events_order_idx")
   @@map("order_events")
+}
+
+/// Объяснение разницы по кассе за смену — что админ нашёл потом (забытая
+/// оплата, не тот способ оплаты, не записанный расход, ошибка пересчёта).
+/// Пишет только облако (кабинет); бокс получает синком и только читает.
+/// Только INSERT: поправка — сторно (reversal_of, обратный знак). Без FK к
+/// смене. 20261209130000_shift_reconciliation.
+model ShiftReconciliation {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId   String   @map("branch_id") @db.Uuid
+  shiftId    String   @map("shift_id") @db.Uuid
+  /// CASH | CARD (CHECK в миграции)
+  method     String   @db.VarChar(8)
+  /// LATE_PAYMENT | WRONG_METHOD | UNRECORDED_EXPENSE | COUNT_ERROR | OTHER
+  kind       String   @db.VarChar(24)
+  /// Объяснённая часть разницы, со знаком разницы; ≠ 0.
+  amount     Decimal  @db.Decimal(10, 2)
+  comment    String   @db.VarChar(500)
+  /// Оплата, расход или движение, на которое указал админ; без FK.
+  linkId     String?  @map("link_id") @db.Uuid
+  reversalOf String?  @unique(map: "shift_reconciliations_reversal_of_key") @map("reversal_of") @db.Uuid
+  createdBy  String?  @map("created_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([shiftId], map: "shift_reconciliations_shift_idx")
+  @@map("shift_reconciliations")
 }

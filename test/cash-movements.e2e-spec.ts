@@ -181,6 +181,13 @@ describe('касса не за заказ', () => {
       salaryAdvances: '50.00',
       cashOut: '70.00',
       expectedCash: expected,
+      // Сверка смены (9 Dec 2026): the terminal on its own.
+      cardPayments: '0.00',
+      cardRefunds: '0.00',
+      debtRepaidCard: '5.00',
+      expectedCard: '5.00',
+      otherPayments: '0.00',
+      otherRefunds: '0.00',
     });
     // The fields an older till reads are where they were.
     expect(current.body).toMatchObject({ id: world.shiftId, status: 'OPEN', debtRepaidCash: '20.00' });
