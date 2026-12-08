@@ -70,6 +70,7 @@ describe('table-less counts', () => {
     expect(await counts()).toEqual({
       DELIVERY: { active: 0, pending: 0 },
       TAKEAWAY: { active: 0, pending: 0 },
+      STAFF: { active: 0, pending: 0 },
     });
   });
 
@@ -103,6 +104,7 @@ describe('table-less counts', () => {
     expect(await counts()).toEqual({
       DELIVERY: { active: 1, pending: 1 },
       TAKEAWAY: { active: 1, pending: 0 },
+      STAFF: { active: 0, pending: 0 },
     });
   });
 
