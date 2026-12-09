@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
@@ -38,6 +38,20 @@ export type GuestHit = {
  * Пишем только в свой справочник филиала: `app_customers` принадлежит
  * серверу, боксу туда писать нельзя.
  */
+/**
+ * Варианты написания строки поиска.
+ *
+ * Искать без учёта регистра средствами базы нельзя: `ILIKE` и `lower()`
+ * опираются на локаль кластера, а он у боксов бывает собран с `C` — тогда
+ * кириллица не сворачивается вовсе, и «сельби» не находит «Сельби». Поэтому
+ * регистр складываем на своей стороне: JavaScript делает это одинаково везде.
+ */
+function caseVariants(q: string): string[] {
+  const lower = q.toLowerCase();
+  const title = lower.replace(/(^|\s)(\S)/g, (_, gap: string, ch: string) => gap + ch.toUpperCase());
+  return [...new Set([q, lower, q.toUpperCase(), title])];
+}
+
 @Injectable()
 export class CustomersService {
   constructor(private readonly prisma: PrismaService) {}
@@ -114,6 +128,126 @@ export class CustomersService {
       ordersHere: r.ordersHere,
       lastVisitAt: r.lastVisitAt ? r.lastVisitAt.toISOString() : null,
     }));
+  }
+
+
+  /**
+   * Гости филиала списком — для раздела «Гости» на кассе.
+   *
+   * Сортировка по тратам: первым идёт тот, кого в кафе и так знают в лицо, а
+   * имя в списке — повод вспомнить, что он берёт.
+   */
+  async list(
+    branchId: string,
+    params: { q?: string; page?: number; pageSize?: number } = {},
+  ) {
+    const pageSize = Math.min(Math.max(params.pageSize ?? 50, 1), 200);
+    const page = Math.max(params.page ?? 1, 1);
+    const q = (params.q ?? '').trim();
+    const digits = digitsOf(q);
+
+    const where: Prisma.CustomerWhereInput = {
+      branchId,
+      ...(q
+        ? {
+            OR: [
+              ...caseVariants(q).map((v) => ({ fullName: { contains: v } })),
+              ...(digits.length >= 3 ? [{ phone: { contains: digits } }] : []),
+              // Номер хранится с плюсом и может быть записан как угодно;
+              // по тому, что набрали, ищем и в сыром виде.
+              { phone: { contains: q } },
+            ],
+          }
+        : {}),
+    };
+
+    const [rows, total] = await Promise.all([
+      this.prisma.customer.findMany({
+        where,
+        orderBy: [{ totalSpent: 'desc' }, { visitsCount: 'desc' }, { fullName: 'asc' }],
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      this.prisma.customer.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((c) => ({
+        id: c.id,
+        fullName: c.fullName,
+        phone: c.phone,
+        email: c.email,
+        birthday: c.birthday ? c.birthday.toISOString().slice(0, 10) : null,
+        notes: c.notes,
+        visitsCount: c.visitsCount,
+        totalSpent: Number(c.totalSpent),
+        createdAt: c.createdAt.toISOString(),
+      })),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /** Завести гостя руками. Номер — то, по чему его потом узнают. */
+  async create(
+    branchId: string,
+    dto: { fullName: string; phone?: string; email?: string; birthday?: string; notes?: string },
+  ) {
+    const phone = dto.phone?.trim() || null;
+    if (phone) await this.assertPhoneFree(branchId, phone);
+    const created = await this.prisma.customer.create({
+      data: {
+        branchId,
+        fullName: dto.fullName.trim().slice(0, 50),
+        phone,
+        email: dto.email?.trim() || null,
+        birthday: dto.birthday ? new Date(dto.birthday) : null,
+        notes: dto.notes?.trim() || null,
+      },
+    });
+    return { id: created.id };
+  }
+
+  /** Поправить гостя: имя с голоса записывают с ошибкой чаще, чем номер. */
+  async update(
+    branchId: string,
+    id: string,
+    dto: { fullName?: string; phone?: string; email?: string; birthday?: string | null; notes?: string },
+  ) {
+    const existing = await this.prisma.customer.findFirst({ where: { id, branchId } });
+    if (!existing) throw new NotFoundException('Guest not found');
+    const phone = dto.phone === undefined ? undefined : dto.phone.trim() || null;
+    if (phone && phone !== existing.phone) await this.assertPhoneFree(branchId, phone);
+    await this.prisma.customer.update({
+      where: { id },
+      data: {
+        ...(dto.fullName === undefined ? {} : { fullName: dto.fullName.trim().slice(0, 50) }),
+        ...(phone === undefined ? {} : { phone }),
+        ...(dto.email === undefined ? {} : { email: dto.email.trim() || null }),
+        ...(dto.birthday === undefined
+          ? {}
+          : { birthday: dto.birthday ? new Date(dto.birthday) : null }),
+        ...(dto.notes === undefined ? {} : { notes: dto.notes.trim() || null }),
+      },
+    });
+    return { id };
+  }
+
+  /**
+   * Один номер — один гость на филиал.
+   *
+   * Это же правило стоит в базе уникальным индексом, но ловить его падением
+   * нельзя: кассир должен увидеть, что такой гость уже есть, а не ошибку.
+   */
+  private async assertPhoneFree(branchId: string, phone: string) {
+    const taken = await this.prisma.customer.findFirst({
+      where: { branchId, phone },
+      select: { id: true, fullName: true },
+    });
+    if (taken) {
+      throw new ConflictException(`Этот номер уже записан за гостем «${taken.fullName}»`);
+    }
   }
 
   /**

@@ -192,4 +192,87 @@ describe('кого касса знает по номеру', () => {
       await fixture.prisma.customer.count({ where: { phone: '+99365999000' } }),
     ).toBe(0);
   });
+
+  /// Раздел «Гости» на кассе: список филиала и ручное добавление.
+  ///
+  /// Список нужен не ради списка: по нему кассир находит того, кто звонит со
+  /// второго номера, и правит имя, записанное с голоса с ошибкой.
+  describe('раздел «Гости»', () => {
+    const list = async (query: Record<string, string | number> = {}) => {
+      const res = await as(token)(request(server()).get('/customers').query(query)).expect(200);
+      return res.body as {
+        items: { id: string; fullName: string; phone: string | null; totalSpent: number }[];
+        total: number;
+      };
+    };
+
+    const add = (body: Record<string, unknown>) =>
+      as(token)(request(server()).post('/customers')).send(body);
+
+    it('показывает гостей филиала, крупных первыми', async () => {
+      await delivery({ name: 'Мелкий', phone: '+99365000001', address: 'Азади 1' });
+      await delivery({ name: 'Крупный', phone: '+99365000002', address: 'Азади 2' });
+      await delivery({ name: 'Крупный', phone: '+99365000002', address: 'Азади 2' });
+
+      const { items, total } = await list();
+
+      expect(total).toBe(2);
+      expect(items[0].fullName).toBe('Крупный');
+      expect(items[0].totalSpent).toBeGreaterThan(items[1].totalSpent);
+    });
+
+    it('ищет и по имени, и по цифрам номера', async () => {
+      await delivery({ name: 'Сельби Аннаева', phone: '+99365778899', address: 'Азади 3' });
+      await delivery({ name: 'Другой человек', phone: '+99365111111', address: 'Азади 4' });
+
+      expect((await list({ q: 'сельби' })).items).toHaveLength(1);
+      expect((await list({ q: '7788' })).items[0].fullName).toBe('Сельби Аннаева');
+      expect((await list({ q: 'никого' })).items).toHaveLength(0);
+    });
+
+    it('заводит гостя руками — и касса тут же его подсказывает', async () => {
+      await add({ fullName: 'Бягуль', phone: '+99365223344', notes: 'Без лука' }).expect(201);
+
+      const [hit] = await lookup('2233');
+      expect(hit.name).toBe('Бягуль');
+      expect(hit.ordersHere).toBe(0);
+    });
+
+    it('не заводит второго гостя на тот же номер', async () => {
+      await add({ fullName: 'Первый', phone: '+99365445566' }).expect(201);
+
+      const res = await add({ fullName: 'Второй', phone: '+99365445566' }).expect(409);
+
+      expect(res.body.message).toContain('Первый');
+    });
+
+    it('даёт поправить имя, записанное с ошибкой', async () => {
+      await delivery({ name: 'Гулщат', phone: '+99365667788', address: 'Азади 5' });
+      const [guest] = (await list({ q: '6677' })).items;
+
+      await as(token)(request(server()).patch(`/customers/${guest.id}`))
+        .send({ fullName: 'Гульшат' })
+        .expect(200);
+
+      expect((await list({ q: 'Гульшат' })).items).toHaveLength(1);
+    });
+
+    it('не отдаёт гостей чужого филиала', async () => {
+      await delivery({ name: 'Наш', phone: '+99365999000', address: 'Азади 6' });
+      const mine = await fixture.prisma.branch.findUniqueOrThrow({
+        where: { id: world.cashierCtx.branchId },
+      });
+      const other = await fixture.prisma.branch.create({
+        data: { tenantId: mine.tenantId, name: 'Соседний филиал' },
+      });
+      await fixture.prisma.customer.create({
+        data: { branchId: other.id, fullName: 'Чужой', phone: '+99365999111' },
+      });
+
+      const names = (await list()).items.map((c) => c.fullName);
+      expect(names).toContain('Наш');
+      expect(names).not.toContain('Чужой');
+    });
+  });
+
 });
