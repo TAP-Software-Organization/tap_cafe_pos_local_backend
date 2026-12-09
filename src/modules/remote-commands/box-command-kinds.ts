@@ -53,6 +53,9 @@ export const BOX_COMMAND_KINDS = [
   'debt.repay',
   'table.join',
   'table.split',
+  // Бокс 1.1.27 (9 дек 2026): долг — на другого человека или ни на кого.
+  'debt.transfer',
+  'debt.unlink',
 ] as const;
 
 export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
@@ -66,6 +69,8 @@ export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
 export const NEW_TILL_KINDS_SINCE = '1.1.23';
 /** Бокс 1.1.24: деньги ящика, смена, возвраты — всё остальное, что делает касса. */
 export const ALL_TILL_KINDS_SINCE = '1.1.24';
+/** Бокс 1.1.27: перенести долг на другого, отвязать долг от человека. */
+export const DEBT_TRANSFER_SINCE = '1.1.27';
 export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'order.create': NEW_TILL_KINDS_SINCE,
   'order.add_items': NEW_TILL_KINDS_SINCE,
@@ -96,6 +101,8 @@ export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'debt.repay': ALL_TILL_KINDS_SINCE,
   'table.join': ALL_TILL_KINDS_SINCE,
   'table.split': ALL_TILL_KINDS_SINCE,
+  'debt.transfer': DEBT_TRANSFER_SINCE,
+  'debt.unlink': DEBT_TRANSFER_SINCE,
 };
 
 /** `have` >= `need` по MAJOR.MINOR.PATCH; пусто или не версия — нет. */
@@ -208,6 +215,9 @@ export const BOX_COMMAND_PERMISSION: Record<BoxCommandKind, string[]> = {
   'debt.repay': ['payments.capture'],
   'table.join': ['tables.set_status'],
   'table.split': ['tables.set_status'],
+  // Кто должен — то же решение, что «в долг» (debts.controller кассы).
+  'debt.transfer': ['orders.debt'],
+  'debt.unlink': ['orders.debt'],
 };
 
 export interface CheckedCommand {
@@ -611,6 +621,20 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
           amount: amount(p, 'amount', { min: 0.01, max: 99_999_999, required: true }),
         },
       };
+    case 'debt.transfer':
+      // Только тот, кто уже есть в справочнике: нового гостя кабинет не заводит.
+      return {
+        kind: k,
+        orderId: null,
+        payload: {
+          debtId: uuid(p, 'debtId'),
+          debtorKind: oneOf(p, 'debtorKind', ['CUSTOMER', 'STAFF'] as const),
+          debtorId: uuid(p, 'debtorId'),
+          reason: text(p, 'reason', { max: 250, required: true }),
+        },
+      };
+    case 'debt.unlink':
+      return { kind: k, orderId: null, payload: { debtId: uuid(p, 'debtId'), reason: text(p, 'reason', { max: 250, required: true }) } };
     case 'table.join': {
       const tableId = uuid(p, 'tableId')!;
       const tableIds = uuids(p.tableIds, 'tableIds', 16);

@@ -1,5 +1,6 @@
 import {
   BOX_COMMAND_KINDS,
+  DEBT_TRANSFER_SINCE,
   BOX_COMMAND_PERMISSION,
   BoxCommandShapeError,
   NEEDS_OPEN_SHIFT,
@@ -77,7 +78,8 @@ describe('команды «как на кассе»: форма и версии'
     expect(kindsForBox('1.1.20')).not.toContain('order.create');
     expect(kindsForBox('1.1.23')).toContain('payment.capture');
     expect(kindsForBox('1.1.23')).not.toContain('cash.create');
-    expect(kindsForBox('1.1.24')).toEqual([...BOX_COMMAND_KINDS]);
+    expect(kindsForBox('1.1.24')).toContain('debt.repay');
+    expect(kindsForBox('1.1.27')).toEqual([...BOX_COMMAND_KINDS]);
   });
 
   describe('бокс 1.1.24: деньги ящика, смена, возвраты, долги, столы', () => {
@@ -118,6 +120,40 @@ describe('команды «как на кассе»: форма и версии'
       expect(BOX_COMMAND_PERMISSION['payment.refund']).toEqual(['payments.refund']);
       expect(NEEDS_OPEN_SHIFT.has('cash.create')).toBe(true);
       expect(NEEDS_OPEN_SHIFT.has('shift.open')).toBe(false);
+    });
+  });
+
+  describe('бокс 1.1.27: перенести долг, отвязать долг', () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    const id2 = '22222222-2222-4222-8222-222222222222';
+
+    it('перенос: долг, на кого (гость или сотрудник из справочника), причина обязательна', () => {
+      expect(checkBoxCommand('debt.transfer', { debtId: id, debtorKind: 'STAFF', debtorId: id2, reason: ' до зарплаты ', junk: 1 })).toEqual({
+        kind: 'debt.transfer',
+        orderId: null,
+        payload: { debtId: id, debtorKind: 'STAFF', debtorId: id2, reason: 'до зарплаты' },
+      });
+      expect(() => checkBoxCommand('debt.transfer', { debtId: id, debtorKind: 'STAFF', debtorId: id2 })).toThrow(/reason/);
+      expect(() => checkBoxCommand('debt.transfer', { debtId: id, debtorKind: 'CUSTOMER', reason: 'x' })).toThrow(/debtorId/);
+      expect(() => checkBoxCommand('debt.transfer', { debtId: id, debtorKind: 'NOBODY', debtorId: id2, reason: 'x' })).toThrow(/debtorKind/);
+      expect(() => checkBoxCommand('debt.transfer', { debtId: id, debtorKind: 'STAFF', debtorId: id2, reason: 'x'.repeat(251) })).toThrow(/250/);
+    });
+
+    it('отвязка: долг и причина', () => {
+      expect(checkBoxCommand('debt.unlink', { debtId: id, reason: 'не его' }).payload).toEqual({ debtId: id, reason: 'не его' });
+      expect(() => checkBoxCommand('debt.unlink', { debtId: id, reason: '  ' })).toThrow(/reason/);
+      expect(() => checkBoxCommand('debt.unlink', { reason: 'x' })).toThrow(/debtId/);
+    });
+
+    it('только боксу 1.1.27+; право — orders.debt, как «в долг»; смена не нужна', () => {
+      for (const kind of ['debt.transfer', 'debt.unlink']) {
+        expect(commandMinVersion({ kind })).toBe(DEBT_TRANSFER_SINCE);
+        expect(boxKnowsCommand('1.1.26', { kind })).toBe(false);
+        expect(boxKnowsCommand('1.1.27', { kind })).toBe(true);
+        expect(BOX_COMMAND_PERMISSION[kind as 'debt.unlink']).toEqual(['orders.debt']);
+        expect(NEEDS_OPEN_SHIFT.has(kind as 'debt.unlink')).toBe(false);
+      }
+      expect(kindsForBox('1.1.25')).not.toContain('debt.transfer');
     });
   });
 });

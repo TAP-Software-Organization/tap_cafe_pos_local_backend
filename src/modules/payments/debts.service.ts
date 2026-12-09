@@ -10,9 +10,34 @@ import { OrdersService } from '../orders/orders.service';
 import { withCourierDue } from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
 import { StockLedgerService } from '../stock/stock-ledger.service';
-import { CloseAsDebtDto, DebtQueryDto, RepayDebtDto } from './dto/debt.dto';
+import { OrderJournalService } from '../order-journal/order-journal.service';
+import {
+  CloseAsDebtDto,
+  DebtQueryDto,
+  NewDebtorCustomerDto,
+  RepayDebtDto,
+  TransferDebtDto,
+  UnlinkDebtDto,
+} from './dto/debt.dto';
 
 const TERMINAL_STATUSES = ['CLOSED', 'CANCELLED'];
+
+/// Who a debt is put on: an existing customer or staff user, or a new guest.
+type DebtorChoice = {
+  debtorKind: 'CUSTOMER' | 'STAFF';
+  debtorId?: string;
+  newCustomer?: NewDebtorCustomerDto;
+};
+
+/// The debtor as the journal remembers it: null — nobody (unlinked).
+type DebtorRef = { kind: string; id: string; name: string; phone: string | null } | null;
+
+/// Journal actions of a debt (order_events, on the debt's order).
+export const DEBT_ACTIONS = {
+  TRANSFERRED: 'debt.transferred',
+  LINKED: 'debt.linked',
+  UNLINKED: 'debt.unlinked',
+} as const;
 
 /// «В долг»: a bill closed with no money taken, owed by a customer or one of
 /// the staff, and paid back later — cash or card, in whatever shift is open
@@ -33,6 +58,7 @@ export class DebtsService {
     private readonly stock: StockLedgerService,
     private readonly kitchen: KitchenService,
     private readonly customers: CustomersService,
+    private readonly journal: OrderJournalService,
   ) {}
 
   /// Customers of this branch and its staff, for the till's debtor picker.
@@ -141,7 +167,13 @@ export class DebtsService {
       where: {
         branchId: ctx.branchId,
         ...(status === 'open' ? { closedAt: null } : status === 'closed' ? { closedAt: { not: null } } : {}),
-        ...(query.debtorKind ? { debtorKind: query.debtorKind } : {}),
+        // An unlinked debt keeps the kind it had, but it is nobody's: it
+        // shows under «без привязки» (NONE), not under guests or staff.
+        ...(query.debtorKind === 'NONE'
+          ? { debtorId: null }
+          : query.debtorKind
+            ? { debtorKind: query.debtorKind, debtorId: { not: null } }
+            : {}),
         ...(term
           ? {
               OR: [
@@ -160,12 +192,19 @@ export class DebtsService {
           orderBy: { createdAt: 'asc' },
         })
       : [];
+    const history = await this.historyOf(debts);
     const open = debts.filter((d) => d.closedAt === null);
     return {
       totalOwed: round2(
         open.reduce((sum, d) => sum.add(d.amount).sub(d.repaidAmount), new Prisma.Decimal(0)),
       ).toFixed(2),
-      debts: debts.map((d) => this.shape(d, payments.filter((p) => p.debtId === d.id))),
+      debts: debts.map((d) =>
+        this.shape(
+          d,
+          payments.filter((p) => p.debtId === d.id),
+          history.get(d.id) ?? [],
+        ),
+      ),
     };
   }
 
@@ -213,9 +252,157 @@ export class DebtsService {
     return this.findOwned(id, ctx.branchId);
   }
 
+  /// Put what is still owed on someone else — guest or staff, either way —
+  /// or on someone at all if the debt was unlinked. Payments already taken
+  /// stay on the debt and in its history; the new debtor owes the rest.
+  async transfer(ctx: RequestContext, id: string, dto: TransferDebtDto) {
+    const reason = dto.reason.trim();
+    // Checked before the new debtor is looked up (or written into the book).
+    await this.openDebt(ctx, id);
+    const debtor = await this.resolveDebtor(ctx, dto);
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        const debt = await this.openDebt(ctx, id, tx);
+        if (debt.debtorId === debtor.id && debt.debtorKind === dto.debtorKind) {
+          httpFail(400, 'The debt is already on this person');
+        }
+        const from = this.debtorRef(debt);
+        const to: DebtorRef = {
+          kind: dto.debtorKind,
+          id: debtor.id,
+          name: debtor.name.slice(0, 120),
+          phone: debtor.phone?.slice(0, 20) ?? null,
+        };
+        await tx.debt.update({
+          where: { id: debt.id },
+          data: { debtorKind: to.kind, debtorId: to.id, debtorName: to.name, debtorPhone: to.phone },
+        });
+        await this.journal.record(tx, ctx, {
+          action: from ? DEBT_ACTIONS.TRANSFERRED : DEBT_ACTIONS.LINKED,
+          order: { id: debt.orderId, orderNumber: debt.orderNumber },
+          amount: round2(money(debt.amount).sub(debt.repaidAmount)),
+          details: this.journalDetails(debt, from, to, reason),
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    return this.findOwned(id, ctx.branchId);
+  }
+
+  /// Take the debt off its person: it stays the order's debt, owed by
+  /// nobody yet — it can be put on someone later or paid off as it is.
+  ///
+  /// No schema change (SYNC-CONTRACT): `debtor_id` is already nullable, so
+  /// «nobody» is `debtor_id = null` with an empty name. `debtor_kind` keeps
+  /// its last value — it is NOT NULL and CHECKed to CUSTOMER | STAFF on both
+  /// sides, and an older till only shows it as an icon.
+  async unlink(ctx: RequestContext, id: string, dto: UnlinkDebtDto) {
+    const reason = dto.reason.trim();
+    await this.prisma.$transaction(
+      async (tx) => {
+        const debt = await this.openDebt(ctx, id, tx);
+        const from = this.debtorRef(debt);
+        if (!from) httpFail(400, 'The debt is not on anybody already');
+        await tx.debt.update({
+          where: { id: debt.id },
+          data: { debtorId: null, debtorName: '', debtorPhone: null },
+        });
+        await this.journal.record(tx, ctx, {
+          action: DEBT_ACTIONS.UNLINKED,
+          order: { id: debt.orderId, orderNumber: debt.orderNumber },
+          amount: round2(money(debt.amount).sub(debt.repaidAmount)),
+          details: this.journalDetails(debt, from, null, reason),
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+    return this.findOwned(id, ctx.branchId);
+  }
+
+  /// A debt of this branch that still has something owed on it.
+  private async openDebt(
+    ctx: RequestContext,
+    id: string,
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ) {
+    const debt = await db.debt.findUnique({ where: { id } });
+    if (!debt || debt.branchId !== ctx.branchId) throw new NotFoundException('Debt not found');
+    if (debt.closedAt || money(debt.amount).sub(debt.repaidAmount).lte(0)) {
+      httpFail(400, 'This debt is already paid off');
+    }
+    return debt;
+  }
+
+  private debtorRef(d: Prisma.DebtGetPayload<object>): DebtorRef {
+    return d.debtorId
+      ? { kind: d.debtorKind, id: d.debtorId, name: d.debtorName, phone: d.debtorPhone }
+      : null;
+  }
+
+  private journalDetails(
+    d: Prisma.DebtGetPayload<object>,
+    from: DebtorRef,
+    to: DebtorRef,
+    reason: string,
+  ): Record<string, unknown> {
+    // from/to are plain names (— for nobody), so a journal that does not
+    // know debts yet still reads «Мерген → Waiter · причина: …»; the whole
+    // debtor is in fromDebtor/toDebtor.
+    return {
+      debtId: d.id,
+      from: from?.name || '—',
+      to: to?.name || '—',
+      fromDebtor: from,
+      toDebtor: to,
+      reason,
+      amount: money(d.amount).toFixed(2),
+      repaid: money(d.repaidAmount).toFixed(2),
+      remaining: round2(money(d.amount).sub(d.repaidAmount)).toFixed(2),
+    };
+  }
+
+  /// Transfers and unlinks of these debts, oldest first — one query.
+  private async historyOf(debts: Prisma.DebtGetPayload<object>[]) {
+    const byDebt = new Map<string, ReturnType<DebtsService['historyRow']>[]>();
+    if (!debts.length) return byDebt;
+    const ids = new Set(debts.map((d) => d.id));
+    const rows = await this.prisma.orderEvent.findMany({
+      where: {
+        branchId: debts[0].branchId,
+        orderId: { in: debts.map((d) => d.orderId) },
+        action: { in: Object.values(DEBT_ACTIONS) },
+      },
+      orderBy: { occurredAt: 'asc' },
+    });
+    for (const r of rows) {
+      const det = (r.details ?? {}) as Record<string, unknown>;
+      const debtId = typeof det.debtId === 'string' ? det.debtId : null;
+      if (!debtId || !ids.has(debtId)) continue;
+      const list = byDebt.get(debtId) ?? [];
+      list.push(this.historyRow(r));
+      byDebt.set(debtId, list);
+    }
+    return byDebt;
+  }
+
+  private historyRow(r: Prisma.OrderEventGetPayload<object>) {
+    const det = (r.details ?? {}) as Record<string, unknown>;
+    return {
+      action: r.action,
+      at: r.occurredAt,
+      actorName: r.actorName,
+      device: r.device,
+      from: (det.fromDebtor ?? null) as DebtorRef,
+      to: (det.toDebtor ?? null) as DebtorRef,
+      reason: typeof det.reason === 'string' ? det.reason : null,
+      remaining: typeof det.remaining === 'string' ? det.remaining : null,
+    };
+  }
+
   private async resolveDebtor(
     ctx: RequestContext,
-    dto: CloseAsDebtDto,
+    dto: DebtorChoice,
   ): Promise<{ id: string; name: string; phone: string | null }> {
     if (dto.debtorKind === 'STAFF') {
       const user = await this.prisma.user.findFirst({
@@ -258,21 +445,27 @@ export class DebtsService {
   private async findOwned(id: string, branchId: string) {
     const debt = await this.prisma.debt.findUnique({ where: { id } });
     if (!debt || debt.branchId !== branchId) throw new NotFoundException('Debt not found');
-    const payments = await this.prisma.debtPayment.findMany({
-      where: { debtId: id },
-      orderBy: { createdAt: 'asc' },
-    });
-    return this.shape(debt, payments);
+    const [payments, history] = await Promise.all([
+      this.prisma.debtPayment.findMany({
+        where: { debtId: id },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.historyOf([debt]),
+    ]);
+    return this.shape(debt, payments, history.get(id) ?? []);
   }
 
   private shape(
     d: Prisma.DebtGetPayload<object>,
     payments: Prisma.DebtPaymentGetPayload<object>[],
+    history: ReturnType<DebtsService['historyRow']>[] = [],
   ) {
     return {
       id: d.id,
       orderId: d.orderId,
       orderNumber: d.orderNumber,
+      /// false — unlinked: the order's debt, owed by nobody yet.
+      linked: d.debtorId != null,
       debtorKind: d.debtorKind,
       debtorId: d.debtorId,
       debtorName: d.debtorName,
@@ -292,6 +485,8 @@ export class DebtsService {
         createdBy: p.createdBy,
         createdAt: p.createdAt,
       })),
+      /// Transfers, unlinks and re-links: who, when, from whom to whom, why.
+      history,
     };
   }
 }

@@ -6,11 +6,20 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import type { RequestContext } from '../../common/types/request-context';
 import { DebtsService } from './debts.service';
-import { CloseAsDebtDto, DebtorSearchDto, DebtQueryDto, RepayDebtDto } from './dto/debt.dto';
+import {
+  CloseAsDebtDto,
+  DebtorSearchDto,
+  DebtQueryDto,
+  RepayDebtDto,
+  TransferDebtDto,
+  UnlinkDebtDto,
+} from './dto/debt.dto';
 
 /// «В долг» at the till. Putting a bill on a tab is `orders.debt`; seeing the
 /// tabs and taking money towards one is the cashier's ordinary
 /// `payments.capture` — it is money into today's drawer like any other.
+/// Moving a debt to someone else or taking it off its person decides who
+/// owes, the same decision as putting the bill on a tab: `orders.debt`.
 @ApiTags('debts')
 @Controller()
 @UseGuards(AuthGuard, PermissionGuard)
@@ -58,5 +67,27 @@ export class DebtsController {
     @Body() dto: RepayDebtDto,
   ) {
     return this.debts.repay(ctx, id, dto);
+  }
+
+  @Post('debts/:id/transfer')
+  @RequirePermission('orders.debt')
+  @ApiOperation({ summary: 'Put what is still owed on another guest or staff member' })
+  transfer(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: TransferDebtDto,
+  ) {
+    return this.debts.transfer(ctx, id, dto);
+  }
+
+  @Post('debts/:id/unlink')
+  @RequirePermission('orders.debt')
+  @ApiOperation({ summary: 'Take the debt off its person: it stays the order debt' })
+  unlink(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: UnlinkDebtDto,
+  ) {
+    return this.debts.unlink(ctx, id, dto);
   }
 }

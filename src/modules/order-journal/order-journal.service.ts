@@ -54,6 +54,11 @@ export type OrderEventAction =
   // Деньги из кассы не за заказ (фаза 2 бухгалтерии) и их сторно.
   | 'cash.movement'
   | 'cash.reversed'
+  // Долг перенесён на другого, отвязан от человека, привязан заново
+  // (details: debtId, from/to — имена, fromDebtor/toDebtor, reason, remaining).
+  | 'debt.transferred'
+  | 'debt.unlinked'
+  | 'debt.linked'
   // «На проверке»: админ отметил пункт (ключ пункта в details.key).
   | 'review.checked'
   | 'review.question';
