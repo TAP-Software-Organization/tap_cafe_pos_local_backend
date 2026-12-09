@@ -37,7 +37,7 @@ import { TablesService } from '../tables/tables.service';
 import { JoinTablesDto, SplitTablesDto } from '../tables/dto/join-tables.dto';
 import { RefundPaymentDto } from '../payments/dto/refund-payment.dto';
 import { CourierReturnedDto } from '../payments/dto/courier-returned.dto';
-import { RepayDebtDto } from '../payments/dto/debt.dto';
+import { RepayDebtDto, TransferDebtDto, UnlinkDebtDto } from '../payments/dto/debt.dto';
 import { SetBookingFeeDto } from '../orders/dto/booking-fee.dto';
 import { BOX_COMMAND_PERMISSION, BoxCommandShapeError, NEEDS_OPEN_SHIFT, checkBoxCommand, type BoxCommandKind } from './box-command-kinds';
 import { REVIEW_ACTIONS } from './review-queue';
@@ -430,6 +430,17 @@ export class RemoteCommandExecutor {
         const dto = await this.dto(RepayDebtDto, { type: p.type, amount: p.amount });
         const d: any = await this.debts.repay(ctx, p.debtId, dto);
         return { debtId: p.debtId, amount: Number(p.amount), ...(d?.closedAt !== undefined ? { closed: d.closedAt != null } : {}) };
+      }
+      // ----- бокс 1.1.27: долг на другого или ни на кого -----
+      case 'debt.transfer': {
+        const dto = await this.dto(TransferDebtDto, { debtorKind: p.debtorKind, debtorId: p.debtorId, reason: p.reason });
+        const d = await this.debts.transfer(ctx, p.debtId, dto);
+        return { debtId: p.debtId, debtorKind: d.debtorKind, debtorId: d.debtorId, debtorName: d.debtorName, remaining: Number(d.remaining) };
+      }
+      case 'debt.unlink': {
+        const dto = await this.dto(UnlinkDebtDto, { reason: p.reason });
+        const d = await this.debts.unlink(ctx, p.debtId, dto);
+        return { debtId: p.debtId, linked: d.linked, remaining: Number(d.remaining) };
       }
       case 'table.join': {
         const dto = await this.dto(JoinTablesDto, { tableIds: p.tableIds });

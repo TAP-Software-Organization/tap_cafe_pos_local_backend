@@ -47,6 +47,8 @@ export class DebtsReportService {
         id: d.id,
         orderId: d.orderId,
         orderNumber: d.orderNumber,
+        // false — unlinked from its person: the order's debt, owed by nobody yet.
+        linked: d.debtorId != null,
         debtorKind: d.debtorKind,
         debtorId: d.debtorId,
         debtorName: d.debtorName,
