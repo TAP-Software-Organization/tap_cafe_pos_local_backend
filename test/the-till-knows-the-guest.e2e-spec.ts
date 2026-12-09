@@ -122,6 +122,37 @@ describe('кого касса знает по номеру', () => {
     expect(guest.fullName).toBe('Мерджен Ходжаев');
   });
 
+  /// Номер приходил с двумя плюсами: шаблонная строка TypeScript съедала
+  /// обратный слэш в `\D`, и SQL чистил букву «D» вместо нецифр.
+  it('отдаёт номер в том виде, в каком его набирают', async () => {
+    await delivery({ name: 'Мерджен', phone: '+99365112233', address: 'Гарашсызлык 15' });
+
+    const [hit] = await lookup('112233');
+    expect(hit.phone).toBe('+99365112233');
+  });
+
+  it('находит номер, записанный с пробелами и дефисами', async () => {
+    const created = await as(token)(request(server()).post('/orders'))
+      .send({
+        orderType: 'TAKEAWAY',
+        customerName: 'Айна',
+        customerPhone: '+993 65 11-22-44',
+        items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+      })
+      .expect(201);
+    await as(token)(request(server()).post(`/orders/${created.body.id}/bill`)).expect(201);
+    const { total } = await fixture.prisma.order.findUniqueOrThrow({
+      where: { id: created.body.id },
+    });
+    await as(token)(request(server()).post(`/orders/${created.body.id}/payments`))
+      .send({ type: 'CASH', amount: Number(total) })
+      .expect(201);
+    // Навынос закрывается самой оплатой — закрывать его отдельно нечем.
+
+    const [hit] = await lookup('112244');
+    expect(hit.name).toBe('Айна');
+  });
+
   it('знает гостя сайта, который в этом филиале ещё не ел', async () => {
     // app_customers приходит с сервера: его адрес и координаты — то, что
     // гость сам ввёл на сайте.

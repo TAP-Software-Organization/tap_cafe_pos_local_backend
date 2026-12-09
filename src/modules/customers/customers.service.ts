@@ -51,6 +51,9 @@ export class CustomersService {
     if (digits.length < MIN_DIGITS) return [];
     const like = `%${digits}%`;
 
+    // В SQL ниже чистим номер через `[^0-9]`, а не `\D`: шаблонная строка
+    // TypeScript съедает обратный слэш, и в базу уходило бы «D» — regexp
+    // вычищал букву, номер оставался с плюсом, и к нему добавлялся второй.
     const rows = await this.prisma.$queryRaw<
       {
         phone: string;
@@ -61,7 +64,7 @@ export class CustomersService {
       }[]
     >`
       WITH src AS (
-        SELECT regexp_replace(o.customer_phone, '\D', '', 'g') AS phone,
+        SELECT regexp_replace(o.customer_phone, '[^0-9]', '', 'g') AS phone,
                NULLIF(btrim(o.customer_name), '') AS name,
                NULLIF(btrim(o.delivery_address), '') AS address,
                NULL::double precision AS lat,
@@ -73,7 +76,7 @@ export class CustomersService {
           AND o.order_status <> 'CANCELLED'
           AND COALESCE(btrim(o.customer_phone), '') <> ''
         UNION ALL
-        SELECT regexp_replace(c.phone, '\D', '', 'g'),
+        SELECT regexp_replace(c.phone, '[^0-9]', '', 'g'),
                NULLIF(btrim(c.full_name), ''),
                NULL, NULL, NULL,
                c.created_at,
@@ -82,7 +85,7 @@ export class CustomersService {
         WHERE c.branch_id = ${branchId}::uuid
           AND COALESCE(btrim(c.phone), '') <> ''
         UNION ALL
-        SELECT regexp_replace(a.phone, '\D', '', 'g'),
+        SELECT regexp_replace(a.phone, '[^0-9]', '', 'g'),
                NULLIF(btrim(a.name), ''),
                NULLIF(btrim(a.last_address), ''),
                a.last_lat, a.last_lng,
