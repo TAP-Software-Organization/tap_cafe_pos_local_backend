@@ -484,8 +484,43 @@ describe('the amend and cancel tickets', () => {
 
     expect(printed).toContain('** CHANGED **');
     expect(printed).toContain('3 Steak');
-    expect(printed).toContain('(was 1)');
+    expect(printed).toContain('WAS:');
+    expect(printed).toContain('1 Steak');
+    expect(printed).toContain('Quantity: 1 -> 3');
     expect(printed).toContain('REPLACES THE EARLIER TICKET');
+  });
+
+  // Lounge, 10 Dec 2026: the cook could not tell what had changed.
+  it('shows the line as it was and as it is now, in full, and lists every difference', () => {
+    const printed = buildAmendTicket({
+      stationName: 'Кухня',
+      orderNumber: 12,
+      lang: 'ru',
+      tableLabel: '5',
+      itemName: 'Бургер (средний)',
+      wasQuantity: 2,
+      nowQuantity: 3,
+      details: ['+ бекон'],
+      note: null,
+      was: { name: 'Бургер (большой)', quantity: 2, details: ['+ сыр'], note: 'без лука' },
+      portion: { was: 'большой', now: 'средний' },
+    });
+    const text = printed;
+    const wasAt = text.indexOf('БЫЛО:');
+    const nowAt = text.indexOf('СТАЛО - ГОТОВИТЬ:');
+    expect(wasAt).toBeGreaterThan(-1);
+    expect(nowAt).toBeGreaterThan(wasAt);
+    expect(text.slice(wasAt, nowAt)).toContain('2 Бургер (большой)');
+    expect(text.slice(wasAt, nowAt)).toContain('+ сыр');
+    expect(text.slice(wasAt, nowAt)).toContain('без лука');
+    expect(text.slice(nowAt)).toContain('3 Бургер (средний)');
+    expect(text).toContain('Что изменилось:');
+    expect(text).toContain('Количество: 2 -> 3');
+    expect(text).toContain('Порция: большой -> средний');
+    expect(text).toContain('Убрали: сыр');
+    expect(text).toContain('Добавили: бекон');
+    expect(text).toContain('Комментарий: «без лука» -> нет');
+    expect(text).toContain('Стол: 5');
   });
 });
 

@@ -186,6 +186,15 @@ const WORDS = {
   toRestaurant: { en: 'GIVE THE RESTAURANT', ru: 'ДАТЬ РЕСТОРАНУ', tm: 'RESTORANA BERMELI' },
   serve: { en: '** TO SERVE **', ru: '** К ПОДАЧЕ **', tm: '** BERMELI **' },
   readyLabel: { en: 'Ready', ru: 'Готово', tm: 'Taýýar' },
+  wasBlock: { en: 'WAS:', ru: 'БЫЛО:', tm: 'ÖŇ:' },
+  nowBlock: { en: 'NOW - MAKE THIS:', ru: 'СТАЛО - ГОТОВИТЬ:', tm: 'INDI - ŞUNY TAÝÝARLAŇ:' },
+  whatChanged: { en: 'What changed:', ru: 'Что изменилось:', tm: 'Näme üýtgedi:' },
+  qtyChange: { en: 'Quantity', ru: 'Количество', tm: 'Sany' },
+  portionChange: { en: 'Portion', ru: 'Порция', tm: 'Porsiýa' },
+  added: { en: 'Added', ru: 'Добавили', tm: 'Goşuldy' },
+  removed: { en: 'Removed', ru: 'Убрали', tm: 'Aýryldy' },
+  comment: { en: 'Comment', ru: 'Комментарий', tm: 'Bellik' },
+  none: { en: 'none', ru: 'нет', tm: 'ýok' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -1499,46 +1508,83 @@ export function buildOrderCancelTicket(params: {
   return lines.join('\n');
 }
 
-/// Tells a station that a line it already has has changed. Prints the line as
-/// it stands now, not a diff: a cook comparing two pieces of paper is how the
-/// wrong thing gets made.
+/// One side of a changed line: what the cook had, or what they make now.
+export interface AmendSide {
+  name: string;
+  quantity: number;
+  /// Extras and combo picks, one per line («+ сыр», «Напиток: Кола»).
+  details: string[];
+  note?: string | null;
+}
+
+/// What differs between the two sides, in words a cook reads at a glance.
+export function amendChanges(
+  was: AmendSide,
+  now: AmendSide,
+  lang: TicketLang,
+  portion?: { was?: string | null; now?: string | null },
+): string[] {
+  const out: string[] = [];
+  if (was.quantity !== now.quantity) out.push(`${word('qtyChange', lang)}: ${was.quantity} -> ${now.quantity}`);
+  const pw = portion?.was?.trim() || '';
+  const pn = portion?.now?.trim() || '';
+  if (pw !== pn) out.push(`${word('portionChange', lang)}: ${pw || word('none', lang)} -> ${pn || word('none', lang)}`);
+  const bare = (d: string) => d.replace(/^\+\s*/, '');
+  for (const d of was.details.filter((x) => !now.details.includes(x))) out.push(`${word('removed', lang)}: ${bare(d)}`);
+  for (const d of now.details.filter((x) => !was.details.includes(x))) out.push(`${word('added', lang)}: ${bare(d)}`);
+  const nw = (was.note ?? '').trim();
+  const nn = (now.note ?? '').trim();
+  if (nw !== nn) {
+    out.push(`${word('comment', lang)}: ${nw ? `«${nw}»` : word('none', lang)} -> ${nn ? `«${nn}»` : word('none', lang)}`);
+  }
+  return out;
+}
+
+/// Tells a station that a line it already has has changed.
+///
+/// Lounge, 10 Dec 2026: «(было 2)» under the new line was not enough — the
+/// cook could not tell what had changed. Now the ticket shows the line as it
+/// WAS, in full, then as it is NOW, big — that is the one to make — and a
+/// short list of what differs: quantity, portion, what was added or taken
+/// off, the comment.
 export function buildAmendTicket(params: {
   stationName: string;
   orderNumber: number;
   tableLabel?: string;
+  orderType?: TicketOrderType;
   itemName: string;
   wasQuantity: number;
   nowQuantity: number;
   details: string[];
   lang: TicketLang;
   note?: string | null;
+  /// The line as the cook had it. Absent: only the quantity is known.
+  was?: AmendSide;
+  /// Portion names before and after, for the «what changed» list.
+  portion?: { was?: string | null; now?: string | null };
   /// The paper this printer takes, in mm. Absent or 80 is the 48-column
   /// roll every printer had before; 58 lays the ticket out on 32.
   paperWidth?: number | null;
 }): string {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
+  const now: AmendSide = { name: params.itemName, quantity: params.nowQuantity, details: params.details, note: params.note };
+  const was: AmendSide = params.was ?? { ...now, quantity: params.wasQuantity };
   const lines = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
-    orderLine(params.orderNumber, lang, params.tableLabel),
-    stamp(),
-    ALIGN_LEFT + rule('=', L),
-    word('nowMake', lang),
-    ...calloutLines(L, {
-      name: params.itemName,
-      quantity: params.nowQuantity,
-      note: params.note,
-      details: params.details,
-    }),
+    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
+    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
+    BOLD_ON + word('wasBlock', lang) + BOLD_OFF,
+    ...kitchenDish(L, { name: was.name, quantity: was.quantity, details: was.details, note: was.note }),
+    rule('-', L),
+    BOLD_ON + word('nowBlock', lang) + BOLD_OFF,
+    ...calloutLines(L, { name: now.name, quantity: now.quantity, details: now.details, note: now.note }),
   ];
-  if (params.wasQuantity !== params.nowQuantity) {
-    lines.push(rule('-', L), `(${word('was', lang)} ${params.wasQuantity})`);
+  const changes = amendChanges(was, now, lang, params.portion);
+  if (changes.length) {
+    lines.push(rule('-', L), BOLD_ON + word('whatChanged', lang) + BOLD_OFF);
+    for (const c of changes) for (const chunk of wrap(`* ${sanitize(c)}`, L.width)) lines.push(chunk);
   }
-  lines.push(
-    rule('=', L),
-    ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT,
-    KITCHEN_END,
-  );
+  lines.push(rule('=', L), ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT, KITCHEN_END);
   return lines.join('\n');
 }
 

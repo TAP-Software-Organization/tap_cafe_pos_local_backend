@@ -149,6 +149,14 @@ function withPortion(
   return portion ? `${name} (${portion})` : name;
 }
 
+/// Just the portion's name in the printer's language, or '' without one.
+function withPortionName(
+  item: { variantName?: string | null; variantNameRu?: string | null; variantNameTm?: string | null },
+  lang: TicketLang,
+): string {
+  return named({ nameSnapshot: item.variantName ?? '', nameRuSnapshot: item.variantNameRu, nameTmSnapshot: item.variantNameTm }, lang);
+}
+
 /// What one station is being asked to make: an order item narrowed to the part
 /// that belongs here. A combo spanning the bar and the grill produces one of
 /// these for each, carrying only that station's slots.
@@ -180,14 +188,34 @@ function serveSlipDelayMs(): number {
 interface AmendedLine {
   quantity: number;
   nameSnapshot: string;
+  nameRuSnapshot?: string | null;
+  nameTmSnapshot?: string | null;
   /// Порция после правки. Её можно поменять на той же строке, и повару
   /// нужна именно новая: бумага у него на руках, и на ней старая.
   variantName?: string | null;
   variantNameRu?: string | null;
   variantNameTm?: string | null;
   note: string | null;
-  extras: { nameSnapshot: string }[];
-  comboSlots: { nameSnapshot: string; options: { nameSnapshot: string }[] }[];
+  extras: NameSlot[];
+  comboSlots: (NameSlot & { options: NameSlot[] })[];
+}
+
+/// A changed line's extras and combo picks as the amend ticket lists them.
+function amendDetails(line: Pick<AmendedLine, 'extras' | 'comboSlots'>, lang: TicketLang): string[] {
+  return [
+    ...line.extras.map((e) => `+ ${named(e, lang)}`),
+    ...line.comboSlots.flatMap((s) => s.options.map((o) => `${named(s, lang)}: ${named(o, lang)}`)),
+  ];
+}
+
+/// Как часто очередь бумаги стучится в принтер. PAPER_RETRY_MS — для тестов.
+function paperRetryMs(): number {
+  return Number(process.env.PAPER_RETRY_MS ?? 20_000);
+}
+
+/// Сколько тикет ждёт принтера, прежде чем снять его: 6 часов — смена.
+function paperQueueMaxMs(): number {
+  return Number(process.env.PAPER_QUEUE_MAX_MS ?? 6 * 3_600_000);
 }
 
 /// The longest of several estimates, ignoring the ones nobody made.
@@ -318,6 +346,101 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
   onModuleDestroy(): void {
     for (const entry of this.serveSlipQueue.values()) clearTimeout(entry.timer);
     this.serveSlipQueue.clear();
+    if (this.paperTimer) clearTimeout(this.paperTimer);
+    this.paperTimer = null;
+    this.paperQueue.length = 0;
+  }
+
+  // ---------------------------------------------------------------------
+  // Очередь бумаги (Lounge, 10 Dec 2026)
+  // ---------------------------------------------------------------------
+
+  /// Стоп-тикеты, изменения, пересадки и чеки подачи, которые не вышли.
+  ///
+  /// Они печатались один раз: принтер не ответил — бумаги нет, и никто об
+  /// этом не узнаёт. Когда в Lounge легла сеть, кухня так и не получила их и
+  /// после того, как сеть вернулась. Теперь такой тикет ждёт здесь и уходит,
+  /// как только принтер станции ответит, — по порядку, за тикетами, что
+  /// стоят перед ним на той же станции. Тикеты заказов сюда не попадают: у
+  /// них своя очередь в базе (printedAt), её ведёт AutoPrintService.
+  ///
+  /// В памяти процесса: перезапуск бокса её теряет. Тикет старше
+  /// PAPER_QUEUE_MAX_MS уже никому не поможет и снимается с записью в лог.
+  private readonly paperQueue: { stationId: string; ticket: string; label: string; since: number }[] = [];
+  private paperTimer: NodeJS.Timeout | null = null;
+
+  /// Тикеты, ждущие принтера: для тестов и для лога.
+  queuedPaper(): { stationId: string; label: string; since: number }[] {
+    return this.paperQueue.map(({ stationId, label, since }) => ({ stationId, label, since }));
+  }
+
+  /// Печатает тикет, а не вышедший ставит в очередь. Если у станции уже есть
+  /// ждущие тикеты, новый встаёт за ними, не обгоняя: «изменено» не должно
+  /// выйти раньше заказа, который оно меняет.
+  private async printOrQueue(
+    station: { id: string; name: string; printerIp: string | null; printerPort: number; printerModel: string },
+    ticket: string,
+    label: string,
+  ): Promise<{ success: boolean; error?: string; queued?: boolean }> {
+    if (this.paperQueue.some((j) => j.stationId === station.id)) {
+      this.paperQueue.push({ stationId: station.id, ticket, label, since: Date.now() });
+      this.logger.warn(`${label}: waits behind earlier tickets for "${station.name}"`);
+      this.drainPaperSoon(0);
+      return { success: false, error: 'queued behind earlier tickets', queued: true };
+    }
+    const result = await this.printTo(station, ticket);
+    if (!result.success) {
+      this.paperQueue.push({ stationId: station.id, ticket, label, since: Date.now() });
+      this.logger.warn(`${label}: did not reach "${station.name}" (${result.error}) — queued, will retry`);
+      this.drainPaperSoon();
+      return { ...result, queued: true };
+    }
+    return result;
+  }
+
+  private drainPaperSoon(delayMs = paperRetryMs()): void {
+    if (this.paperTimer) return;
+    this.paperTimer = setTimeout(() => {
+      this.paperTimer = null;
+      detached(this.logger, 'paper queue', this.drainPaper());
+    }, delayMs);
+    this.paperTimer.unref();
+  }
+
+  /// Один проход по очереди: каждой станции — её тикеты по порядку, пока
+  /// принтер берёт; первый отказ останавливает станцию до следующего прохода.
+  /// Адрес принтера читается заново: его могли поправить, пока тикет ждал.
+  async drainPaper(): Promise<number> {
+    let printed = 0;
+    const tooOld = Date.now() - paperQueueMaxMs();
+    for (let i = this.paperQueue.length - 1; i >= 0; i--) {
+      if (this.paperQueue[i].since < tooOld) {
+        this.logger.error(`${this.paperQueue[i].label}: dropped after waiting too long for the printer`);
+        this.paperQueue.splice(i, 1);
+      }
+    }
+    const stationIds = [...new Set(this.paperQueue.map((j) => j.stationId))];
+    for (const stationId of stationIds) {
+      const station = await this.prisma.kitchenStation.findUnique({ where: { id: stationId } });
+      if (!station?.printerIp) {
+        // Станцию удалили или убрали ей принтер — печатать некуда.
+        for (let i = this.paperQueue.length - 1; i >= 0; i--) {
+          if (this.paperQueue[i].stationId === stationId) this.paperQueue.splice(i, 1);
+        }
+        continue;
+      }
+      for (;;) {
+        const job = this.paperQueue.find((j) => j.stationId === stationId);
+        if (!job) break;
+        const result = await this.printTo(station, job.ticket);
+        if (!result.success) break;
+        this.paperQueue.splice(this.paperQueue.indexOf(job), 1);
+        printed += 1;
+        this.logger.log(`${job.label}: printed on "${station.name}" from the queue`);
+      }
+    }
+    if (this.paperQueue.length > 0) this.drainPaperSoon();
+    return printed;
   }
 
   // ---------------------------------------------------------------------
@@ -570,7 +693,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
     for (const [targetId, slip] of slips) {
       const target = byId.get(targetId)!;
       const lang = this.langOf(target);
-      const result = await this.printTo(
+      const result = await this.printOrQueue(
         target,
         buildServeTicket({
           paperWidth: target.paperWidth,
@@ -581,7 +704,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
           waiterName: waiter,
           readyAt: [...slip.cooks],
           items: slip.jobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
-        }),
+        }), `Serve slip #${order.orderNumber}`,
       );
       if (result.success) {
         printed += 1;
@@ -774,14 +897,14 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
       if (station.ticketMode === 'SCREEN' || this.screenTakesPaper(station) || !station.printerIp) {
         continue;
       }
-      const result = await this.printTo(station, buildMoveTicket({
+      const result = await this.printOrQueue(station, buildMoveTicket({
           stationName: station.name,
           orderNumber: order.orderNumber,
           fromLabel: placeLabel(fromLabel, this.langOf(station)),
           toLabel: placeLabel(toLabel, this.langOf(station)),
           lang: this.langOf(station),
           paperWidth: station.paperWidth,
-        }),
+        }), `Move notice #${order.orderNumber}`,
       );
       if (!result.success) {
         this.logger.error(
@@ -1669,7 +1792,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
         : table.name
       : undefined;
 
-    const result = await this.printTo(station, buildCancelTicket({
+    const result = await this.printOrQueue(station, buildCancelTicket({
         paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
@@ -1680,7 +1803,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
         quantity: item.quantity,
         reason,
         note,
-      }),
+      }), `Cancellation #${order.orderNumber} «${item.nameSnapshot}»`,
     );
     if (!result.success) {
       this.logger.error(
@@ -1749,7 +1872,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
       const lang = this.langOf(station);
-      const result = await this.printTo(
+      const result = await this.printOrQueue(
         station,
         buildOrderCancelTicket({
           paperWidth: station.paperWidth,
@@ -1762,7 +1885,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
             this.kitchenLinesFor(job, lang),
           ),
           reason,
-        }),
+        }), `Order #${order.orderNumber} cancelled`,
       );
       if (result.success) {
         printed += 1;
@@ -1784,7 +1907,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
       /// The dish whose extra stations (card #176) get the change as well.
       dishId?: string | null;
       quantity: number;
-    },
+    } & Partial<AmendedLine>,
     after: AmendedLine,
   ): Promise<void> {
     if (!before.kitchenStationId) return;
@@ -1796,7 +1919,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
   private async printAmendAt(
     stationId: string,
     order: { orderNumber: number; tableId: string | null; orderType?: TicketOrderType },
-    before: { quantity: number },
+    before: { quantity: number } & Partial<AmendedLine>,
     after: AmendedLine,
   ): Promise<void> {
     const station = await this.prisma.kitchenStation.findUnique({
@@ -1828,23 +1951,34 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
         : table.name
       : undefined;
 
-    const result = await this.printTo(station, buildAmendTicket({
+    const lang = this.langOf(station);
+    const result = await this.printOrQueue(station, buildAmendTicket({
         paperWidth: station.paperWidth,
         stationName: station.name,
         orderNumber: order.orderNumber,
-        lang: this.langOf(station),
+        lang,
         tableLabel: where,
-        itemName: withPortion(named(after, this.langOf(station)), after, this.langOf(station)),
+        orderType: order.orderType,
+        itemName: withPortion(named(after, lang), after, lang),
         wasQuantity: before.quantity,
         nowQuantity: after.quantity,
-        details: [
-          ...after.extras.map((e) => `+ ${e.nameSnapshot}`),
-          ...after.comboSlots.flatMap((s) =>
-            s.options.map((o) => `${s.nameSnapshot}: ${o.nameSnapshot}`),
-          ),
-        ],
+        details: amendDetails(after, lang),
         note: after.note,
-      }),
+        // Строка такой, какой её видел повар (Lounge, 10 Dec 2026): на тикете
+        // «было» и «стало» целиком и что именно поменялось.
+        was: before.nameSnapshot
+          ? {
+              name: withPortion(named(before as NameSlot, lang), before, lang),
+              quantity: before.quantity,
+              details: amendDetails({ extras: before.extras ?? [], comboSlots: before.comboSlots ?? [] }, lang),
+              note: before.note ?? null,
+            }
+          : undefined,
+        portion: {
+          was: before.nameSnapshot ? withPortionName(before, lang) : withPortionName(after, lang),
+          now: withPortionName(after, lang),
+        },
+      }), `Change #${order.orderNumber} «${after.nameSnapshot}»`,
     );
     if (!result.success) {
       this.logger.error(

@@ -25,6 +25,13 @@ function quietPeriodMs(): number {
 /// the order, so a failed ticket is retried before anyone is told.
 const RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
 
+/// После трёх попыток касса узнаёт, что тикет не вышел, — но бокс не сдаётся.
+/// Lounge, 10 Dec 2026: сеть легла надолго, а когда вернулась, тикеты так и не
+/// пришли — заказ, о котором уже сказали кассе, больше не печатался никогда.
+/// Теперь он стоит в очереди и уходит, как только принтер ответит, пока заказ
+/// не закрыт и не отменён.
+const KEEP_TRYING_MS = 30_000;
+
 /// Backstop for anything the in-memory timers lost — a restart mid-pause, or a
 /// retry schedule that never got to run.
 const SWEEP_INTERVAL_MS = 120_000;
@@ -294,25 +301,24 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
     const attempt = (this.attempts.get(orderId) ?? 0) + 1;
     this.attempts.set(orderId, attempt);
 
-    const delay = RETRY_DELAYS_MS[attempt - 1];
-    if (delay !== undefined) {
-      this.logger.warn(
-        `Order #${orderNumber}: ticket did not print, retry ${attempt} in ${delay / 1000}s`,
-      );
-      // Deliberately not schedule(): that resets the attempt count's companion
-      // state, and this is a continuation of the same failed run.
-      const timer = setTimeout(() => {
-        this.pending.delete(orderId);
-        detached(this.logger, `auto-print retry ${orderId}`, this.flush(orderId));
-      }, delay);
-      timer.unref();
-      this.pending.set(orderId, timer);
-      return;
+    const delay = RETRY_DELAYS_MS[attempt - 1] ?? KEEP_TRYING_MS;
+    // Касса слышит об этом один раз — после третьей неудачи; печать идёт дальше.
+    if (attempt === RETRY_DELAYS_MS.length + 1 && !this.alerted.has(orderId)) {
+      this.logger.error(`Order #${orderNumber}: ticket still not printed, alerting staff; keeps trying`);
+      this.alerted.add(orderId);
+      await this.alertStaff(orderId, orderNumber);
     }
-
-    this.logger.error(`Order #${orderNumber}: giving up on printing, alerting staff`);
-    this.alerted.add(orderId);
-    await this.alertStaff(orderId, orderNumber);
+    this.logger.warn(`Order #${orderNumber}: ticket did not print, retry ${attempt} in ${delay / 1000}s`);
+    // Deliberately not schedule(): that resets the attempt count's companion
+    // state, and this is a continuation of the same failed run.
+    const existing = this.pending.get(orderId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.pending.delete(orderId);
+      detached(this.logger, `auto-print retry ${orderId}`, this.flush(orderId));
+    }, delay);
+    timer.unref();
+    this.pending.set(orderId, timer);
   }
 
   private async alertStaff(orderId: string, orderNumber: number): Promise<void> {
@@ -369,10 +375,9 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
 
     for (const order of stranded) {
       if (this.pending.has(order.id)) continue;
-      // Already given up on and reported — leave it alone until something
-      // changes, or the cashier gets the same alarm every sweep.
-      if (this.alerted.has(order.id)) continue;
-      this.schedule(order.id, 0);
+      // Не schedule(): тот снимает отметку «касса уже знает», и тревога
+      // звенела бы каждый обход, пока принтер лежит. Печатаем — и всё.
+      detached(this.logger, `auto-print sweep ${order.id}`, this.flush(order.id));
     }
   }
 }

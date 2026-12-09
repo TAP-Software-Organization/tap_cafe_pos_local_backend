@@ -1255,6 +1255,8 @@ export class OrdersService {
         await this.kitchen.printAmendTicket(order, item, {
           quantity: after.quantity,
           nameSnapshot: after.nameSnapshot,
+          nameRuSnapshot: after.nameRuSnapshot,
+          nameTmSnapshot: after.nameTmSnapshot,
           // Порцию тоже: её можно поменять на той же строке, а у повара на
           // руках бумага со старой.
           variantName: after.variantName,
