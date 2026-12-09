@@ -5,6 +5,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import { ZERO } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { OrderJournalService } from '../order-journal/order-journal.service';
+import { roleNamesOf, staffRoleSelect } from '../../common/staff-roles';
 import { ShiftDrawerService } from '../shifts/shift-drawer.service';
 import {
   CASH_MOVEMENT_TYPES,
@@ -198,9 +199,10 @@ export class CashMovementsService {
       },
       orderBy: { username: 'asc' },
       take: 300,
-      select: { id: true, username: true, phone: true },
+      select: { id: true, username: true, phone: true, userRoles: staffRoleSelect(ctx.branchId) },
     });
-    return users.map((u) => ({ id: u.id, name: u.username ?? u.phone, phone: u.phone }));
+    // roles — коды ролей, необязательное поле с 1.1.28: «Айна · Официант».
+    return users.map((u) => ({ id: u.id, name: u.username ?? u.phone, phone: u.phone, roles: roleNamesOf(u.userRoles) }));
   }
 
   /**

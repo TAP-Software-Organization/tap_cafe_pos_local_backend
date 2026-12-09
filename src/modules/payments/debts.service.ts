@@ -11,6 +11,7 @@ import { withCourierDue } from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
 import { StockLedgerService } from '../stock/stock-ledger.service';
 import { OrderJournalService } from '../order-journal/order-journal.service';
+import { roleNamesOf, staffRoleSelect, staffRolesByUser, staffRoleWhere } from '../../common/staff-roles';
 import {
   CloseAsDebtDto,
   DebtQueryDto,
@@ -85,16 +86,34 @@ export class DebtsService {
               OR: [{ branchId: ctx.branchId }, { branchId: null, tenantId: ctx.tenantId }],
             },
           },
-          ...(like ? { OR: [{ username: like }, { phone: { contains: term } }] } : {}),
+          // По имени, телефону и роли: «waiter» / «branch admin» — код
+          // роли; русское «официант» касса ищет у себя по переводу.
+          ...(like
+            ? {
+                OR: [
+                  { username: like },
+                  { phone: { contains: term } },
+                  {
+                    userRoles: {
+                      some: {
+                        ...staffRoleWhere(ctx.branchId),
+                        role: { name: { contains: term!.replace(/\s+/g, '_'), mode: 'insensitive' as const } },
+                      },
+                    },
+                  },
+                ],
+              }
+            : {}),
         },
         orderBy: { username: 'asc' },
         take: 30,
-        select: { id: true, username: true, phone: true },
+        select: { id: true, username: true, phone: true, userRoles: staffRoleSelect(ctx.branchId) },
       }),
     ]);
     return {
       customers: customers.map((c) => ({ id: c.id, name: c.fullName, phone: c.phone })),
-      staff: staff.map((u) => ({ id: u.id, name: u.username ?? u.phone, phone: u.phone })),
+      // roles — коды ролей (WAITER…), необязательное поле с 1.1.28.
+      staff: staff.map((u) => ({ id: u.id, name: u.username ?? u.phone, phone: u.phone, roles: roleNamesOf(u.userRoles) })),
     };
   }
 
@@ -192,7 +211,7 @@ export class DebtsService {
           orderBy: { createdAt: 'asc' },
         })
       : [];
-    const history = await this.historyOf(debts);
+    const [history, roles] = await Promise.all([this.historyOf(debts), this.debtorRoles(ctx.branchId, debts)]);
     const open = debts.filter((d) => d.closedAt === null);
     return {
       totalOwed: round2(
@@ -203,6 +222,7 @@ export class DebtsService {
           d,
           payments.filter((p) => p.debtId === d.id),
           history.get(d.id) ?? [],
+          roles,
         ),
       ),
     };
@@ -445,20 +465,28 @@ export class DebtsService {
   private async findOwned(id: string, branchId: string) {
     const debt = await this.prisma.debt.findUnique({ where: { id } });
     if (!debt || debt.branchId !== branchId) throw new NotFoundException('Debt not found');
-    const [payments, history] = await Promise.all([
+    const [payments, history, roles] = await Promise.all([
       this.prisma.debtPayment.findMany({
         where: { debtId: id },
         orderBy: { createdAt: 'asc' },
       }),
       this.historyOf([debt]),
+      this.debtorRoles(branchId, [debt]),
     ]);
-    return this.shape(debt, payments, history.get(id) ?? []);
+    return this.shape(debt, payments, history.get(id) ?? [], roles);
+  }
+
+  /** Роли сотрудников, на которых записаны долги, — одним запросом. */
+  private debtorRoles(branchId: string, debts: Prisma.DebtGetPayload<object>[]) {
+    const ids = debts.filter((d) => d.debtorKind === 'STAFF' && d.debtorId).map((d) => d.debtorId);
+    return staffRolesByUser(this.prisma, branchId, ids);
   }
 
   private shape(
     d: Prisma.DebtGetPayload<object>,
     payments: Prisma.DebtPaymentGetPayload<object>[],
     history: ReturnType<DebtsService['historyRow']>[] = [],
+    roles: Map<string, string[]> = new Map(),
   ) {
     return {
       id: d.id,
@@ -470,6 +498,8 @@ export class DebtsService {
       debtorId: d.debtorId,
       debtorName: d.debtorName,
       debtorPhone: d.debtorPhone,
+      /// Роли сотрудника-должника (коды); у гостя и отвязанного долга пусто.
+      debtorRoles: d.debtorKind === 'STAFF' && d.debtorId ? (roles.get(d.debtorId) ?? []) : [],
       amount: money(d.amount).toFixed(2),
       repaidAmount: money(d.repaidAmount).toFixed(2),
       remaining: round2(money(d.amount).sub(d.repaidAmount)).toFixed(2),

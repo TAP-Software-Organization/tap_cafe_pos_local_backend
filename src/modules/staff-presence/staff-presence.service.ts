@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { staffRolesByUser } from '../../common/staff-roles';
 import { PresenceTracker } from './presence-tracker.service';
 import { AUTO_MAX_MS, mergeSpans, PRESENCE_GAP_MS, unionMinutes } from './presence-rules';
 
@@ -15,6 +16,8 @@ export interface OnShift {
   lastSeenAt: string;
   /** auto = seen by presence, manual = pressed «Пришёл». */
   source: 'auto' | 'manual';
+  /** Коды ролей в филиале (с 1.1.28): «Айна · Официант» на полоске «На смене». */
+  roles: string[];
 }
 
 /** Reads of `staff_presence` for the box's own screens. */
@@ -64,9 +67,13 @@ export class StaffPresenceService {
         since: r.started_at.toISOString(),
         lastSeenAt: lastSeen.toISOString(),
         source: r.source,
+        roles: [],
       });
     }
-    return [...byUser.values()];
+    const people = [...byUser.values()];
+    const roles = await staffRolesByUser(this.prisma, branchId, people.map((p) => p.userId));
+    for (const p of people) p.roles = roles.get(p.userId) ?? [];
+    return people;
   }
 
   /** One person's own state: are they on shift, since when, and minutes today. */

@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { staffRolesByUser } from '../../common/staff-roles';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
 import { startOfDayIn, zoneOffsetMs } from './zoned-day';
@@ -526,12 +527,14 @@ export class SalesReportsService {
             where: { branchId, occurredAt: { gte: p.start, lt: p.end }, actorUserId: { not: null }, ...(hours.length ? { OR: hours } : {}) },
           }),
     ]);
+    // Роли рядом с именем в фильтре («Айна · Официант») — одним запросом.
+    const roles = await staffRolesByUser(this.prisma, branchId, actors.map((a) => a.actorUserId));
     return {
       period: periodOut(p),
       truncated: rows.length === take,
       staff: actors
         .filter((a) => a.actorUserId)
-        .map((a) => ({ id: a.actorUserId as string, name: a.actorName ?? '' }))
+        .map((a) => ({ id: a.actorUserId as string, name: a.actorName ?? '', roles: roles.get(a.actorUserId as string) ?? [] }))
         .sort((a, b) => a.name.localeCompare(b.name)),
       events: rows.map((r) => ({
         id: r.id,
