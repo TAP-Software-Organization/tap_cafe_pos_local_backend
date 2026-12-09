@@ -4,6 +4,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2 } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
+import { KitchenService } from '../kitchen/kitchen.service';
 import { OrdersService } from '../orders/orders.service';
 import { withCourierDue } from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
@@ -29,6 +30,7 @@ export class DebtsService {
     private readonly tables: TablesService,
     private readonly orders: OrdersService,
     private readonly stock: StockLedgerService,
+    private readonly kitchen: KitchenService,
   ) {}
 
   /// Customers of this branch and its staff, for the till's debtor picker.
@@ -112,6 +114,9 @@ export class DebtsService {
         // Eaten is eaten: a bill on a tab takes the food off the shelf the
         // same as a paid one (card #112).
         await this.stock.deductForOrder(tx, order.id);
+        // Счёт в долг закрыт так же, как оплаченный: готовое на кухне
+        // передано, его там некому держать.
+        await this.kitchen.handOverSettledItems(order.id, tx);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );

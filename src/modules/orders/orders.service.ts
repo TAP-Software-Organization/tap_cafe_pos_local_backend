@@ -947,6 +947,7 @@ export class OrdersService {
         },
         select: { tableId: true },
       });
+      await this.kitchen.stopItemsForCancelledOrder(orderId);
       await this.tables.releaseIfNoActiveOrders(order.tableId);
     } catch (e) {
       this.logger.error(`не удалось отменить недособранный заказ ${orderId}: ${e}`);
@@ -3382,6 +3383,9 @@ export class OrdersService {
       // opposite movement, never an edit of the first (R10). An order that
       // never closed deducted nothing, and this finds nothing to undo.
       await this.stock.returnForOrder(tx, order.id);
+      // И с кухни: иначе строки отменённого заказа навсегда остаются
+      // «готовится» или «приготовлено» (stopItemsForCancelledOrder).
+      await this.kitchen.stopItemsForCancelledOrder(order.id, tx);
       await this.journal.record(tx, ctx, {
         action: 'order.cancelled',
         order: { id: order.id, orderNumber: order.orderNumber },

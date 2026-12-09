@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AutoPrintService } from '../kitchen/auto-print.service';
+import { KitchenService } from '../kitchen/kitchen.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 
 /// What the printer and the announcement need off a preorder.
@@ -63,6 +64,7 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly autoPrint: AutoPrintService,
     private readonly events: OrderEventsService,
+    private readonly kitchen: KitchenService,
   ) {}
 
   onModuleInit(): void {
@@ -114,6 +116,9 @@ export class PreordersService implements OnModuleInit, OnModuleDestroy {
       },
       include: PREORDER_INCLUDE,
     });
+    // Тикет мог уже уйти на раздачу: снимаем и строки, иначе они останутся
+    // «готовится» навсегда.
+    await this.kitchen.stopItemsForCancelledOrder(cancelled.id);
     await this.events.orderChanged(cancelled, 'ORDER_UPDATED', cancelled);
     // A ticket may already be on the pass; the kitchen re-reads and drops it.
     this.events.kitchenQueueChanged(cancelled.branchId, cancelled.id);

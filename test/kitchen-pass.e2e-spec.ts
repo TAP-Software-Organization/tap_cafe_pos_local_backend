@@ -91,14 +91,19 @@ describe('what stays on the kitchen pass', () => {
     expect(order.orderStatus).toBe('CLOSED');
   });
 
-  it('takes the ticket off when the bag goes over the counter', async () => {
+  /// Раньше тикет оплаченного навынос ждал на раздаче, пока кто-нибудь
+  /// нажмёт «подал», — и готовое блюдо висело там до конца суток: гость
+  /// расплатился и ушёл, нажимать уже некому (Кристалл, заказ №5 от
+  /// 8 декабря). У закрытого заказа готовое считается переданным само.
+  it('takes the ticket off itself once a paid order is cooked', async () => {
     const orderId = await cooking();
     await payInFull(orderId);
     await markEverythingReady(orderId);
-    expect(await queue()).toHaveLength(1);
 
+    expect(await queue()).toHaveLength(0);
+
+    // А «подал» по старой привычке ничего не ломает.
     await as(token)(request(server()).post(`/orders/${orderId}/served`)).expect(201);
-
     expect(await queue()).toHaveLength(0);
   });
 

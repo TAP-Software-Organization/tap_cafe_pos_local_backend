@@ -5,6 +5,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
+import { KitchenService } from '../kitchen/kitchen.service';
 import { OrdersService } from '../orders/orders.service';
 import {
   courierDelivered,
@@ -57,6 +58,7 @@ export class PaymentsService {
     private readonly orders: OrdersService,
     private readonly stock: StockLedgerService,
     private readonly journal: OrderJournalService,
+    private readonly kitchen: KitchenService,
   ) {}
 
   async listPayments(ctx: RequestContext, orderId: string) {
@@ -299,6 +301,8 @@ export class PaymentsService {
           amount: order.total,
           details: { reason, by: 'courier_returned' },
         });
+        // Еда вернулась — на кухне эти строки больше не висят.
+        await this.kitchen.stopItemsForCancelledOrder(orderId, tx);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
@@ -599,6 +603,8 @@ export class PaymentsService {
           ? { reason, total: Number(order.total), paid: Number(order.amountPaid) }
           : { by: 'close' },
       });
+      // Счёт закрыт — готовое на кухне передавать уже некому.
+      await this.kitchen.handOverSettledItems(orderId, tx);
       return row;
     });
     // A bill closed short is still a bill: the kitchen cooked it and the food
@@ -660,7 +666,10 @@ export class PaymentsService {
       // A delivery is a sale like any other: closing it takes the food off
       // the shelves (card #112). Before, a delivery closed here or by the
       // courier's "Delivered" never moved stock at all.
-      if (closeNow) await this.stock.deductForOrder(db, orderId);
+      if (closeNow) {
+        await this.stock.deductForOrder(db, orderId);
+        await this.kitchen.handOverSettledItems(orderId, db);
+      }
       return { amountPaid, closedNow: closeNow, tableId: order.tableId };
     }
 
@@ -680,7 +689,12 @@ export class PaymentsService {
     // Inside this transaction, so a till that loses power between the two
     // cannot leave a paid order whose stock never moved; and idempotent, so a
     // retried close writes the same rows and changes nothing.
-    if (nowClosed) await this.stock.deductForOrder(db, orderId);
+    if (nowClosed) {
+      await this.stock.deductForOrder(db, orderId);
+      // Закрытый заказ с кухни снимает себя сам: готовое считается
+      // переданным, а то, что ещё готовится, остаётся на раздаче.
+      await this.kitchen.handOverSettledItems(orderId, db);
+    }
 
     // Freeing the table is left to the caller, on purpose: this usually runs
     // inside a transaction, and releaseIfNoActiveOrders counts live orders

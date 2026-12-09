@@ -256,6 +256,24 @@ function withCancelledSince(since: Date): typeof KITCHEN_TICKET_INCLUDE {
   };
 }
 
+/// Тикет отменённого заказа — все строки, которые кухня держала.
+///
+/// У отменённого заказа кухонный статус строк уже CANCELLED: его ставит
+/// [KitchenService.stopItemsForCancelledOrder], иначе блюдо навсегда осталось
+/// бы «готовится». Обычный фильтр раздачи такие строки отбрасывает, и экран,
+/// который просит отмены, получил бы тикет без блюд — повар не увидел бы, что
+/// именно снимать со огня. Окно показа держит сам заказ (его `cancelledAt`),
+/// так что здесь берутся все принятые строки без разбора статуса.
+function everyLockedLine(): typeof KITCHEN_TICKET_INCLUDE {
+  return {
+    ...KITCHEN_TICKET_INCLUDE,
+    items: {
+      ...KITCHEN_TICKET_INCLUDE.items,
+      where: { lockedAt: { not: null } } as Prisma.OrderItemWhereInput,
+    },
+  };
+}
+
 @Injectable()
 export class KitchenService {
   private readonly logger = new Logger(KitchenService.name);
@@ -558,21 +576,31 @@ export class KitchenService {
   /// before this knows no "cancelled" and would put the ticket up as work.
   async queue(ctx: RequestContext, query: KitchenQueueQueryDto) {
     const since = new Date(Date.now() - KitchenService.CANCELLED_SHOWN_MS);
-    const orders = await this.prisma.order.findMany({
-      where: query.includeCancelled
-        ? {
-            OR: [
-              this.onThePass(ctx.branchId),
-              this.cancelledOffThePass(ctx.branchId, since),
-            ],
-          }
-        : this.onThePass(ctx.branchId),
+    // Oldest first: a kitchen queue is a queue.
+    const orderBy = [{ sentAt: 'asc' as const }, { createdAt: 'asc' as const }];
+    // Двумя запросами, а не одним с OR: живому тикету нужны только строки, по
+    // которым ещё есть работа, а отменённому — все, какие кухня держала.
+    // Одним запросом фильтр строк был бы общий, и отменённый заказ приходил
+    // бы пустым (см. everyLockedLine).
+    const live = await this.prisma.order.findMany({
+      where: this.onThePass(ctx.branchId),
       include: query.includeCancelled
         ? withCancelledSince(since)
         : KITCHEN_TICKET_INCLUDE,
-      // Oldest first: a kitchen queue is a queue.
-      orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
+      orderBy,
     });
+    const calledOff = query.includeCancelled
+      ? await this.prisma.order.findMany({
+          where: this.cancelledOffThePass(ctx.branchId, since),
+          include: everyLockedLine(),
+          orderBy,
+        })
+      : [];
+    const orders = [...live, ...calledOff].sort(
+      (a, b) =>
+        (a.sentAt?.getTime() ?? 0) - (b.sentAt?.getTime() ?? 0) ||
+        a.createdAt.getTime() - b.createdAt.getTime(),
+    );
     return this.buildTickets(ctx.branchId, orders, query.stationId, query.includeShared);
   }
 
@@ -1073,6 +1101,11 @@ export class KitchenService {
     // order too. What it must not do is move the status: a bill that is paid
     // stays paid, and there is only one status field to say so.
     const paidWhileCooking = order.orderStatus === 'CLOSED';
+    // Счёт уже закрыт, а повар только теперь дожал строку: передавать её
+    // некому — гость расплатился и ушёл. Построчно, а не всем заказом сразу:
+    // готовое уходит с раздачи по мере готовности, а то, что ещё в сотейнике,
+    // остаётся (см. handOverSettledItems).
+    if (paidWhileCooking) await this.handOverSettledItems(orderId);
     // SERVED is in the list because a table that has had everything it
     // ordered is exactly the table that orders again. A dish added to a
     // served order has to pull the order back out of SERVED, or the floor
@@ -1135,6 +1168,92 @@ export class KitchenService {
         data: { orderStatus: next },
       });
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // Заказ, который закончился не на кухне
+  // ---------------------------------------------------------------------
+
+  /// Закрытый и оплаченный заказ забирать с кухни некому.
+  ///
+  /// Кухня идёт за блюдами, а не за счётом (карточка #73): тикет снимает
+  /// передача, а не деньги — иначе оплаченный на кассе навынос исчезал бы с
+  /// экрана, пока еда ещё в сотейнике. Но у того же правила была обратная
+  /// сторона: готовое блюдо закрытого заказа висело на раздаче до конца
+  /// суток. Гость расплатился и ушёл, нажать «подал» уже некому. Кристалл,
+  /// заказ №5 от 8 декабря: два блюда провисели сутки как приготовленные.
+  ///
+  /// Поэтому у закрытого заказа готовая строка считается переданной сразу, а
+  /// та, что ещё готовится, остаётся на раздаче — повар еду из сотейника не
+  /// теряет. Когда он её закончит, это же правило снимет и её (вызов из
+  /// [syncOrderStatusFromItems]), и тикет уйдёт с раздачи в «Готово» сам:
+  /// экран «Готово» читает как раз `servedAt`.
+  ///
+  /// Возврата нет и быть не может: отданное блюдо закрытого заказа — это и
+  /// есть переданное. Если повар переставит строку назад в COOKING,
+  /// [updateItemStatus] снимет и `served`, и `servedAt` заказа.
+  async handOverSettledItems(
+    orderId: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<boolean> {
+    const order = await db.order.findUnique({
+      where: { id: orderId },
+      include: { items: true },
+    });
+    if (!order || order.orderStatus !== 'CLOSED') return false;
+
+    // Строки, за которые кухня ещё отвечает: не аннулированные в счёте и не
+    // снятые поваром.
+    const live = order.items.filter(
+      (i) => i.cancelledAt === null && i.kitchenStatus !== 'CANCELLED',
+    );
+    if (live.length === 0) return false;
+
+    const now = new Date();
+    const handedOver = live.filter((i) => !i.served && i.kitchenStatus === 'READY');
+    if (handedOver.length > 0) {
+      await db.orderItem.updateMany({
+        where: { id: { in: handedOver.map((i) => i.id) } },
+        data: { served: true, servedAt: now },
+      });
+    }
+
+    // Весь заказ передан — ставим штамп на сам заказ, тем же правилом, что и
+    // syncServedFromItems: у закрытого заказа меняется только `servedAt`,
+    // статус остаётся CLOSED. Оплаченный счёт остаётся оплаченным.
+    const allHandedOver = live.every((i) => i.served || i.kitchenStatus === 'READY');
+    if (allHandedOver && order.servedAt === null) {
+      await db.order.update({ where: { id: orderId }, data: { servedAt: now } });
+      return true;
+    }
+    return handedOver.length > 0;
+  }
+
+  /// Отменённый заказ — снять его строки с кухни.
+  ///
+  /// Сам тикет уходит с раздачи сразу: [onThePass] отменённые заказы не
+  /// берёт. А кухонный статус строк оставался тем, каким был, навсегда:
+  /// блюдо отменённого заказа числилось «готовится» или «приготовлено», и в
+  /// отчёте по времени готовки выглядело как то, что кухня так и не доделала.
+  /// Именно это и висело на экране кухни Кристалла.
+  ///
+  /// Трогается только кухонный статус — ровно то, что ставит повар, когда
+  /// снимает блюдо сам. `cancelledAt` строки не ставится: это аннулирование
+  /// позиции в счёте, со своими деньгами и складом, а отмену всего заказа
+  /// записывает сам заказ (его `cancelledAt`, причина и журнал).
+  async stopItemsForCancelledOrder(
+    orderId: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<number> {
+    const { count } = await db.orderItem.updateMany({
+      where: {
+        orderId,
+        cancelledAt: null,
+        kitchenStatus: { in: ['PENDING', 'COOKING', 'READY'] },
+      },
+      data: { kitchenStatus: 'CANCELLED' },
+    });
+    return count;
   }
 
   // ---------------------------------------------------------------------
