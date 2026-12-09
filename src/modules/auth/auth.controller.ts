@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
@@ -10,7 +10,10 @@ import { PinLoginDto } from './dto/pin-login.dto';
 import { RefreshDto } from './dto/refresh.dto';
 import { ChangePinDto } from './dto/change-pin.dto';
 
-const LOGIN_ATTEMPT_THROTTLE = { default: { limit: 5, ttl: 60_000 } };
+/// Подбор PIN: 30 попыток в минуту с одного устройства. Только здесь — больше
+/// бокс никого не ограничивает. Было 5: официант, который пару раз ошибся
+/// PIN-ом, упирался в «слишком много запросов».
+const LOGIN_ATTEMPT_THROTTLE = { default: { limit: 30, ttl: 60_000 } };
 
 @ApiTags('auth')
 @Controller('auth')
@@ -18,6 +21,7 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @Post('login')
+  @UseGuards(ThrottlerGuard)
   @Throttle(LOGIN_ATTEMPT_THROTTLE)
   @ApiOperation({ summary: 'Log in with phone + password (branch admin)' })
   @ApiResponse({ status: 201, description: 'Token pair issued' })
@@ -27,6 +31,7 @@ export class AuthController {
   }
 
   @Post('pin-login')
+  @UseGuards(ThrottlerGuard)
   @Throttle(LOGIN_ATTEMPT_THROTTLE)
   @ApiOperation({ summary: 'Log in with phone + PIN (cashier/waiter/kitchen)' })
   @ApiResponse({ status: 201, description: 'Token pair issued, plus mustChangePin flag' })
@@ -44,7 +49,7 @@ export class AuthController {
   }
 
   @Post('change-pin')
-  @UseGuards(AuthGuard)
+  @UseGuards(ThrottlerGuard, AuthGuard)
   @Throttle(LOGIN_ATTEMPT_THROTTLE)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Change your own PIN — also clears the mustChangePin flag' })

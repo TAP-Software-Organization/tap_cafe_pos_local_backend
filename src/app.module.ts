@@ -1,7 +1,6 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { LocalBranchModule } from './common/local-branch/local-branch.service';
 import { PrismaModule } from './common/prisma/prisma.module';
 import { JwtConfigModule } from './common/jwt-config.module';
@@ -40,6 +39,10 @@ import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.
     LicenceModule,
     StaffPresenceModule,
     OrderJournalModule,
+    // Лимит запросов — только на вход (подбор PIN), не на всё подряд
+    // (Расул, 10 Dec 2026): бокс стоит в зале, его спрашивают свои же
+    // планшеты, кухня и касса, и блокировка частого устройства выглядела
+    // как «нет связи». Сам лимит — у AuthController.
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 100 }]),
     AuthModule,
     IamModule,
@@ -63,6 +66,6 @@ import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.
     RemoteCommandsModule,
   ],
   controllers: [AppController],
-  providers: [AppService, { provide: APP_GUARD, useClass: ThrottlerGuard }],
+  providers: [AppService],
 })
 export class AppModule {}
