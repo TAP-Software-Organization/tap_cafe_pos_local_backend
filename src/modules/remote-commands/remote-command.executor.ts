@@ -16,7 +16,19 @@ import { SetServiceChargesDto } from '../orders/dto/order-service-charge.dto';
 import { MoveOrderDto } from '../orders/dto/move-order.dto';
 import { CloseAsDebtDto } from '../payments/dto/debt.dto';
 import { CloseOrderDto } from '../payments/dto/close-order.dto';
-import { BOX_COMMAND_PERMISSION, BoxCommandShapeError, checkBoxCommand, type BoxCommandKind } from './box-command-kinds';
+import { CapturePaymentDto } from '../payments/dto/capture-payment.dto';
+import { CreateOrderDto } from '../orders/dto/create-order.dto';
+import { AddItemsDto } from '../orders/dto/add-items.dto';
+import { UpdateItemDto } from '../orders/dto/update-item.dto';
+import { SetItemServedDto } from '../orders/dto/set-item-served.dto';
+import { RejectItemsDto } from '../orders/dto/reject-items.dto';
+import { UpdateOrderDetailsDto } from '../orders/dto/update-order-details.dto';
+import { ChangeOrderTypeDto } from '../orders/dto/change-order-type.dto';
+import { MergeOrderDto } from '../orders/dto/merge-order.dto';
+import { SplitOrderDto } from '../orders/dto/split-order.dto';
+import { RequestBillDto } from '../orders/dto/request-bill.dto';
+import { CouriersService } from '../couriers/couriers.service';
+import { BOX_COMMAND_PERMISSION, BoxCommandShapeError, NEEDS_OPEN_SHIFT, checkBoxCommand, type BoxCommandKind } from './box-command-kinds';
 import { REVIEW_ACTIONS } from './review-queue';
 
 /** Команда, как её отдаёт облако (GET /sync/commands). */
@@ -80,6 +92,7 @@ export class RemoteCommandExecutor {
     private readonly payments: PaymentsService,
     private readonly debts: DebtsService,
     private readonly journal: OrderJournalService,
+    private readonly couriers: CouriersService,
   ) {}
 
   run(cmd: RemoteCommand): Promise<CommandOutcome> {
@@ -106,6 +119,7 @@ export class RemoteCommandExecutor {
       kind = checked.kind;
       ctx = await this.actorContext(cmd.actorUserId);
       await this.assertAllowed(ctx, checked.kind);
+      if (NEEDS_OPEN_SHIFT.has(checked.kind)) await this.assertShiftOpen(ctx);
       if (checked.orderId) {
         const o = await this.prisma.order.findFirst({ where: { id: checked.orderId, branchId: ctx.branchId }, select: { id: true, orderNumber: true } });
         if (!o && checked.kind !== 'review.mark') throw new CommandRefused('NOT_FOUND', 'Order not found on the box');
@@ -113,6 +127,10 @@ export class RemoteCommandExecutor {
       }
       const result = await this.execute(ctx, checked.kind, checked.payload as Record<string, any>);
       outcome = { ok: true, result };
+      // Новый заказ: журнал команды — на нём, кабинет откроет его по orderId.
+      if (!orderRef && typeof result.orderId === 'string') {
+        orderRef = await this.prisma.order.findFirst({ where: { id: result.orderId, branchId: ctx.branchId }, select: { id: true, orderNumber: true } });
+      }
     } catch (e) {
       outcome = this.failure(e);
       if (!(e instanceof CommandRefused) && !(e instanceof HttpException) && !(e instanceof BoxCommandShapeError)) {
@@ -131,7 +149,15 @@ export class RemoteCommandExecutor {
       const status = e.getStatus();
       const body = e.getResponse() as any;
       const message = Array.isArray(body?.message) ? body.message.join('; ') : typeof body === 'string' ? body : body?.message ?? e.message;
-      const code = status === 404 ? 'NOT_FOUND' : status === 403 ? 'FORBIDDEN' : status === 409 ? 'CONFLICT' : 'REFUSED';
+      const code = /no open shift/i.test(String(message))
+        ? 'NO_SHIFT'
+        : status === 404
+          ? 'NOT_FOUND'
+          : status === 403
+            ? 'FORBIDDEN'
+            : status === 409
+              ? 'CONFLICT'
+              : 'REFUSED';
       return { ok: false, errorCode: code, error: String(message).slice(0, 1000) };
     }
     return { ok: false, errorCode: 'BOX_ERROR', error: String((e as Error)?.message ?? e).slice(0, 1000) };
@@ -200,6 +226,12 @@ export class RemoteCommandExecutor {
     throw new CommandRefused('FORBIDDEN', `No permission: ${BOX_COMMAND_PERMISSION[kind].join(' or ')}`);
   }
 
+  /** Смена на кассе: без неё касса не заводит заказ и не берёт деньги. */
+  private async assertShiftOpen(ctx: RequestContext): Promise<void> {
+    const shift = await this.prisma.shift.findFirst({ where: { branchId: ctx.branchId, status: 'OPEN' }, select: { id: true } });
+    if (!shift) throw new CommandRefused('NO_SHIFT', 'No open shift on the till — open a shift on the till first');
+  }
+
   private async dto<T extends object>(cls: new () => T, plain: Record<string, unknown>): Promise<T> {
     const obj = plainToInstance(cls, plain);
     const errors = await validate(obj, { whitelist: true, forbidNonWhitelisted: false });
@@ -214,6 +246,7 @@ export class RemoteCommandExecutor {
     if (!o || typeof o !== 'object') return {};
     return {
       ...(o.id ? { orderId: o.id } : {}),
+      ...(o.orderNumber != null ? { orderNumber: Number(o.orderNumber) } : {}),
       ...(o.orderStatus ? { orderStatus: String(o.orderStatus) } : {}),
       ...(o.total != null ? { total: Number(o.total) } : {}),
       ...(o.amountPaid != null ? { amountPaid: Number(o.amountPaid) } : {}),
@@ -240,9 +273,11 @@ export class RemoteCommandExecutor {
         const dto = await this.dto(MoveOrderDto, { tableId: p.tableId, overrideBookingHold: p.overrideBookingHold });
         return this.summary(await this.orders.moveToTable(ctx, p.orderId, dto));
       }
-      case 'order.print_bill':
-        await this.orders.requestBill(ctx, p.orderId, {});
+      case 'order.print_bill': {
+        const dto = await this.dto(RequestBillDto, p.lines ? { lines: p.lines } : {});
+        await this.orders.requestBill(ctx, p.orderId, dto);
         return { orderId: p.orderId, printed: true };
+      }
       case 'order.close_debt': {
         const dto = await this.dto(CloseAsDebtDto, { debtorKind: p.debtorKind, debtorId: p.debtorId, note: p.note });
         return this.summary(await this.debts.closeAsDebt(ctx, p.orderId, dto));
@@ -256,6 +291,77 @@ export class RemoteCommandExecutor {
         if (!pay) throw new CommandRefused('NOT_FOUND', 'Payment not found on this order');
         await this.payments.voidPayment(ctx, p.paymentId);
         return { orderId: p.orderId, paymentId: p.paymentId, voided: true };
+      }
+      // ----- бокс 1.1.23: заказ целиком, как на кассе -----
+      case 'order.create': {
+        const { items, ...rest } = p;
+        const dto = await this.dto(CreateOrderDto, { ...rest, items });
+        return this.summary(await this.orders.createOrder(ctx, dto));
+      }
+      case 'order.add_items': {
+        const dto = await this.dto(AddItemsDto, { items: p.items });
+        return this.summary(await this.orders.addItems(ctx, p.orderId, dto));
+      }
+      case 'item.update': {
+        const { orderId, itemId, ...rest } = p;
+        const dto = await this.dto(UpdateItemDto, rest);
+        return this.summary(await this.orders.updateItem(ctx, orderId, itemId, dto));
+      }
+      case 'item.remove':
+        await this.orders.removeItem(ctx, p.orderId, p.itemId);
+        return { orderId: p.orderId, itemId: p.itemId, removed: true };
+      case 'item.served': {
+        const dto = await this.dto(SetItemServedDto, { served: p.served });
+        await this.orders.setItemServed(ctx, p.orderId, p.itemId, dto);
+        return { orderId: p.orderId, itemId: p.itemId, served: p.served };
+      }
+      case 'order.send_to_kitchen':
+        return this.summary(await this.orders.sendToKitchen(ctx, p.orderId));
+      case 'order.accept':
+        return this.summary(await this.orders.acceptOrder(ctx, p.orderId));
+      case 'order.accept_items':
+        return this.summary(await this.orders.acceptPendingItems(ctx, p.orderId));
+      case 'order.reject_items': {
+        const dto = await this.dto(RejectItemsDto, p.itemIds ? { itemIds: p.itemIds } : {});
+        return this.summary(await this.orders.rejectPendingItems(ctx, p.orderId, dto));
+      }
+      case 'order.served':
+        return this.summary(await this.orders.markServed(ctx, p.orderId));
+      case 'order.details': {
+        const { orderId, ...rest } = p;
+        const dto = await this.dto(UpdateOrderDetailsDto, rest);
+        return this.summary(await this.orders.updateOrderDetails(ctx, orderId, dto));
+      }
+      case 'order.change_type': {
+        const dto = await this.dto(ChangeOrderTypeDto, { orderType: p.orderType, deliveryAddress: p.deliveryAddress });
+        return this.summary(await this.orders.changeOrderType(ctx, p.orderId, dto));
+      }
+      case 'order.merge': {
+        const dto = await this.dto(MergeOrderDto, { targetOrderId: p.targetOrderId });
+        await this.orders.mergeInto(ctx, p.orderId, dto);
+        // Кабинет переходит на заказ, в который влили.
+        return { orderId: p.targetOrderId, mergedFrom: p.orderId };
+      }
+      case 'order.split': {
+        const dto = await this.dto(SplitOrderDto, { lines: p.lines, tableId: p.tableId });
+        const { source, split } = await this.orders.splitOrder(ctx, p.orderId, dto);
+        return { ...this.summary(source), newOrderId: (split as { id: string }).id };
+      }
+      case 'order.assign_courier':
+        await this.couriers.assign(ctx, p.orderId, p.courierId);
+        return { orderId: p.orderId, courierId: p.courierId };
+      case 'order.unassign_courier':
+        await this.couriers.unassign(ctx, p.orderId);
+        return { orderId: p.orderId, courierId: null };
+      case 'order.delivered':
+        return this.summary(await this.payments.markDelivered(ctx, p.orderId));
+      case 'payment.capture': {
+        const { orderId, ...rest } = p;
+        const dto = await this.dto(CapturePaymentDto, rest);
+        // Касса пересчитывает заказ сама: вернулся он уже с новой суммой оплаты.
+        const given = typeof rest.givenAmount === 'number' ? rest.givenAmount : null;
+        const change = given != null ? Math.round((given - Number(rest.amount)) * 100) / 100 : 0;
+        return { ...this.summary(await this.payments.capturePayment(ctx, orderId, dto)), ...(change > 0 ? { change } : {}) };
       }
       case 'review.mark':
         await this.markReview(ctx, p as { key: string; status: 'CHECKED' | 'QUESTION'; note?: string; orderId?: string; orderNumber?: number });

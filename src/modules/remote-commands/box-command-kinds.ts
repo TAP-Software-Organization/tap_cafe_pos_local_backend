@@ -21,9 +21,95 @@ export const BOX_COMMAND_KINDS = [
   'order.close_write_off',
   'payment.void',
   'review.mark',
+  // Бокс 1.1.23 (9 дек 2026, «как на кассе»): заказ целиком из кабинета.
+  'order.create',
+  'order.add_items',
+  'item.update',
+  'item.remove',
+  'item.served',
+  'order.send_to_kitchen',
+  'order.accept',
+  'order.accept_items',
+  'order.reject_items',
+  'order.served',
+  'order.details',
+  'order.change_type',
+  'order.merge',
+  'order.split',
+  'order.assign_courier',
+  'order.unassign_courier',
+  'order.delivered',
+  'payment.capture',
 ] as const;
 
 export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
+
+/**
+ * С какой версии бокс знает вид команды. Старый бокс незнакомую команду
+ * отвергает («unknown command»), поэтому облако такую ему не ставит и не
+ * выдаёт: кабинет говорит «обновите бокс». Нет в списке — знают все боксы,
+ * которые вообще спрашивают команды (1.1.15+).
+ */
+export const NEW_TILL_KINDS_SINCE = '1.1.23';
+export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
+  'order.create': NEW_TILL_KINDS_SINCE,
+  'order.add_items': NEW_TILL_KINDS_SINCE,
+  'item.update': NEW_TILL_KINDS_SINCE,
+  'item.remove': NEW_TILL_KINDS_SINCE,
+  'item.served': NEW_TILL_KINDS_SINCE,
+  'order.send_to_kitchen': NEW_TILL_KINDS_SINCE,
+  'order.accept': NEW_TILL_KINDS_SINCE,
+  'order.accept_items': NEW_TILL_KINDS_SINCE,
+  'order.reject_items': NEW_TILL_KINDS_SINCE,
+  'order.served': NEW_TILL_KINDS_SINCE,
+  'order.details': NEW_TILL_KINDS_SINCE,
+  'order.change_type': NEW_TILL_KINDS_SINCE,
+  'order.merge': NEW_TILL_KINDS_SINCE,
+  'order.split': NEW_TILL_KINDS_SINCE,
+  'order.assign_courier': NEW_TILL_KINDS_SINCE,
+  'order.unassign_courier': NEW_TILL_KINDS_SINCE,
+  'order.delivered': NEW_TILL_KINDS_SINCE,
+  'payment.capture': NEW_TILL_KINDS_SINCE,
+};
+
+/** `have` >= `need` по MAJOR.MINOR.PATCH; пусто или не версия — нет. */
+export function versionAtLeast(have: string | null | undefined, need: string): boolean {
+  const parse = (v: string) => /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(v.trim());
+  const h = have ? parse(have) : null;
+  const n = parse(need);
+  if (!h || !n) return false;
+  for (let i = 1; i <= 3; i++) {
+    const a = Number(h[i] ?? 0);
+    const b = Number(n[i] ?? 0);
+    if (a !== b) return a > b;
+  }
+  return true;
+}
+
+/**
+ * Какая версия бокса нужна этой команде. Счёт на часть строк
+ * (`order.print_bill` с `lines`) старый бокс напечатал бы целиком — ему не шлём.
+ */
+export function commandMinVersion(cmd: { kind: string; payload?: Record<string, unknown> | null }): string | null {
+  const since = BOX_COMMAND_SINCE[cmd.kind as BoxCommandKind];
+  if (since) return since;
+  if (cmd.kind === 'order.print_bill' && Array.isArray(cmd.payload?.lines)) return NEW_TILL_KINDS_SINCE;
+  return null;
+}
+
+/** Знает ли бокс этой версии эту команду. */
+export function boxKnowsCommand(appVersion: string | null | undefined, cmd: { kind: string; payload?: Record<string, unknown> | null }): boolean {
+  const need = commandMinVersion(cmd);
+  return need == null || versionAtLeast(appVersion, need);
+}
+
+/** Виды, которые знает бокс этой версии, — кабинет прячет остальные кнопки. */
+export function kindsForBox(appVersion: string | null | undefined): BoxCommandKind[] {
+  return BOX_COMMAND_KINDS.filter((k) => boxKnowsCommand(appVersion, { kind: k }));
+}
+
+/** Команды, которым нужна открытая смена на кассе (как у кассы). */
+export const NEEDS_OPEN_SHIFT: ReadonlySet<BoxCommandKind> = new Set(['order.create', 'payment.capture', 'order.split']);
 
 export const ITEM_CANCEL_REASONS = [
   'GUEST_CHANGED_MIND',
@@ -51,6 +137,25 @@ export const BOX_COMMAND_PERMISSION: Record<BoxCommandKind, string[]> = {
   'payment.void': ['payments.void'],
   // «На проверке» видит тот, кто видит отчёты, — администратор и владелец.
   'review.mark': ['reports.view'],
+  // Как маршруты кассы (orders.controller, payments.controller, couriers.controller).
+  'order.create': ['orders.create'],
+  'order.add_items': ['orders.create'],
+  'item.update': ['orders.create'],
+  'item.remove': ['orders.create'],
+  'item.served': ['orders.create'],
+  'order.send_to_kitchen': ['orders.create'],
+  'order.accept': ['orders.create'],
+  'order.accept_items': ['orders.create'],
+  'order.reject_items': ['orders.create'],
+  'order.served': ['orders.create'],
+  'order.details': ['orders.create'],
+  'order.change_type': ['orders.create'],
+  'order.merge': ['orders.create'],
+  'order.split': ['orders.create'],
+  'order.assign_courier': ['delivery.assign'],
+  'order.unassign_courier': ['delivery.assign'],
+  'order.delivered': ['payments.capture', 'delivery.assign'],
+  'payment.capture': ['payments.capture'],
 };
 
 export interface CheckedCommand {
@@ -100,6 +205,102 @@ function oneOf<T extends string>(p: Record<string, unknown>, key: string, values
 function bool(p: Record<string, unknown>, key: string): boolean {
   const v = p[key];
   if (typeof v !== 'boolean') throw new BoxCommandShapeError(`${key} must be true or false`);
+  return v;
+}
+
+function int(p: Record<string, unknown>, key: string, opts: { min: number; max: number; required?: boolean }): number | undefined {
+  const v = p[key];
+  if (v == null) {
+    if (opts.required) throw new BoxCommandShapeError(`${key} is required`);
+    return undefined;
+  }
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < opts.min || v > opts.max) {
+    throw new BoxCommandShapeError(`${key} must be a whole number ${opts.min}…${opts.max}`);
+  }
+  return v;
+}
+
+function amount(p: Record<string, unknown>, key: string, opts: { min: number; max: number; required?: boolean }): number | undefined {
+  const v = p[key];
+  if (v == null) {
+    if (opts.required) throw new BoxCommandShapeError(`${key} is required`);
+    return undefined;
+  }
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < opts.min || v > opts.max) {
+    throw new BoxCommandShapeError(`${key} must be a sum ${opts.min}…${opts.max}`);
+  }
+  return Math.round(v * 100) / 100;
+}
+
+function uuids(v: unknown, key: string, max: number): string[] | undefined {
+  if (v == null) return undefined;
+  if (!Array.isArray(v) || v.length > max) throw new BoxCommandShapeError(`${key} must be a list of at most ${max}`);
+  return [...new Set(v.map((x) => uuid({ v: x }, 'v')!))];
+}
+
+function obj(v: unknown, key: string): Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new BoxCommandShapeError(`${key} must be an object`);
+  return v as Record<string, unknown>;
+}
+
+/** Выбор в слотах комбо (ComboSlotSelectionDto, через picks). */
+function comboSlots(v: unknown): Record<string, unknown>[] | undefined {
+  if (v == null) return undefined;
+  if (!Array.isArray(v) || v.length > 20) throw new BoxCommandShapeError('comboSlotSelections must be a list of at most 20');
+  return v.map((x) => {
+    const s = obj(x, 'comboSlotSelection');
+    const picks = s.picks;
+    if (!Array.isArray(picks) || picks.length < 1 || picks.length > 20) throw new BoxCommandShapeError('picks must be a list of 1…20');
+    return {
+      comboSlotId: uuid(s, 'comboSlotId'),
+      picks: picks.map((y) => {
+        const k = obj(y, 'pick');
+        return clean({ dishId: uuid(k, 'dishId'), extraIds: uuids(k.extraIds, 'extraIds', 50) });
+      }),
+    };
+  });
+}
+
+/** Строка заказа так, как её берёт касса (AddItemDto). */
+function orderLine(raw: unknown): Record<string, unknown> {
+  const p = obj(raw, 'item');
+  const itemType = oneOf(p, 'itemType', ['DISH', 'COMBO'] as const)!;
+  return clean({
+    itemType,
+    dishId: itemType === 'DISH' ? uuid(p, 'dishId') : undefined,
+    comboId: itemType === 'COMBO' ? uuid(p, 'comboId') : undefined,
+    quantity: int(p, 'quantity', { min: 1, max: 999 }),
+    note: text(p, 'note', { max: 500 }),
+    variantId: itemType === 'DISH' ? uuid(p, 'variantId', false) : undefined,
+    extraIds: itemType === 'DISH' ? uuids(p.extraIds, 'extraIds', 50) : undefined,
+    comboSlotSelections: itemType === 'COMBO' ? comboSlots(p.comboSlotSelections) : undefined,
+  });
+}
+
+function orderLines(v: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 100) throw new BoxCommandShapeError('items must be a list of 1…100');
+  return v.map(orderLine);
+}
+
+/** Строки с количеством — счёт на часть и разделение заказа. */
+function lineCounts(v: unknown, key: string, required: boolean): { itemId: string; quantity: number }[] | undefined {
+  if (v == null) {
+    if (required) throw new BoxCommandShapeError(`${key} is required`);
+    return undefined;
+  }
+  if (!Array.isArray(v) || v.length < 1 || v.length > 200) throw new BoxCommandShapeError(`${key} must be a list of 1…200`);
+  return v.map((x) => {
+    const l = obj(x, key);
+    return { itemId: uuid(l, 'itemId')!, quantity: int(l, 'quantity', { min: 1, max: 999, required: true })! };
+  });
+}
+
+/** Время «ко скольки» — ISO со сдвигом, или null («как можно скорее»). */
+function when(p: Record<string, unknown>, key: string): string | null | undefined {
+  if (!(key in p)) return undefined;
+  const v = p[key];
+  if (v === null) return null;
+  if (typeof v !== 'string' || Number.isNaN(Date.parse(v))) throw new BoxCommandShapeError(`${key} must be a date-time`);
   return v;
 }
 
@@ -158,7 +359,8 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
     }
     case 'order.print_bill': {
       const orderId = uuid(p, 'orderId')!;
-      return { kind: k, orderId, payload: { orderId } };
+      // lines — счёт на часть стола (бокс 1.1.23); без них — весь счёт.
+      return { kind: k, orderId, payload: clean({ orderId, lines: lineCounts(p.lines, 'lines', false) }) };
     }
     case 'order.close_debt': {
       const orderId = uuid(p, 'orderId')!;
@@ -174,6 +376,118 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
     case 'payment.void': {
       const orderId = uuid(p, 'orderId')!;
       return { kind: k, orderId, payload: { orderId, paymentId: uuid(p, 'paymentId') } };
+    }
+    case 'order.create': {
+      const orderType = oneOf(p, 'orderType', ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'] as const)!;
+      const tableId = uuid(p, 'tableId', false);
+      if (orderType === 'DINE_IN' && !tableId) throw new BoxCommandShapeError('tableId is required for a hall order');
+      const deliveryAddress = text(p, 'deliveryAddress', { max: 255 });
+      if (orderType === 'DELIVERY' && !deliveryAddress) throw new BoxCommandShapeError('deliveryAddress is required for a delivery');
+      return {
+        kind: k,
+        orderId: null,
+        payload: clean({
+          orderType,
+          tableId: orderType === 'DINE_IN' ? tableId : undefined,
+          guestsCount: int(p, 'guestsCount', { min: 1, max: 1000 }),
+          customerName: text(p, 'customerName', { max: 50 }),
+          customerPhone: text(p, 'customerPhone', { max: 20 }),
+          deliveryAddress: orderType === 'DELIVERY' ? deliveryAddress : undefined,
+          deliveryFee: orderType === 'DELIVERY' ? amount(p, 'deliveryFee', { min: 0, max: 10000 }) : undefined,
+          note: text(p, 'note', { max: 500 }),
+          scheduledFor: when(p, 'scheduledFor') ?? undefined,
+          overrideBookingHold: p.overrideBookingHold === true ? true : undefined,
+          items: orderLines(p.items),
+        }),
+      };
+    }
+    case 'order.add_items': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId, items: orderLines(p.items) } };
+    }
+    case 'item.update': {
+      const orderId = uuid(p, 'orderId')!;
+      const payload = clean({
+        orderId,
+        itemId: uuid(p, 'itemId'),
+        quantity: int(p, 'quantity', { min: 1, max: 999 }),
+        note: typeof p.note === 'string' ? (text(p, 'note', { max: 500 }) ?? '') : undefined,
+        variantId: uuid(p, 'variantId', false),
+        extraIds: uuids(p.extraIds, 'extraIds', 50),
+        comboSlotSelections: comboSlots(p.comboSlotSelections),
+      });
+      if (Object.keys(payload).length <= 2) throw new BoxCommandShapeError('nothing to change');
+      return { kind: k, orderId, payload };
+    }
+    case 'item.remove': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId, itemId: uuid(p, 'itemId') } };
+    }
+    case 'item.served': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId, itemId: uuid(p, 'itemId'), served: bool(p, 'served') } };
+    }
+    case 'order.send_to_kitchen':
+    case 'order.accept':
+    case 'order.accept_items':
+    case 'order.served':
+    case 'order.unassign_courier':
+    case 'order.delivered': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId } };
+    }
+    case 'order.reject_items': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: clean({ orderId, itemIds: uuids(p.itemIds, 'itemIds', 200) }) };
+    }
+    case 'order.details': {
+      const orderId = uuid(p, 'orderId')!;
+      // Пустая строка — «сотри», как у кассы; поля нет — не трогать.
+      const str = (key: string, max: number) => (typeof p[key] === 'string' ? (text(p, key, { max }) ?? '') : undefined);
+      const fee = 'deliveryFee' in p ? (p.deliveryFee === null ? null : amount(p, 'deliveryFee', { min: 0, max: 10000 })) : undefined;
+      const payload = clean({
+        orderId,
+        customerName: str('customerName', 50),
+        customerPhone: str('customerPhone', 20),
+        deliveryAddress: str('deliveryAddress', 250),
+        deliveryFee: fee,
+        note: str('note', 500),
+        scheduledFor: when(p, 'scheduledFor'),
+      });
+      if (Object.keys(payload).length <= 1) throw new BoxCommandShapeError('nothing to change');
+      return { kind: k, orderId, payload };
+    }
+    case 'order.change_type': {
+      const orderId = uuid(p, 'orderId')!;
+      return {
+        kind: k,
+        orderId,
+        payload: clean({ orderId, orderType: oneOf(p, 'orderType', ['TAKEAWAY', 'DELIVERY', 'STAFF'] as const), deliveryAddress: text(p, 'deliveryAddress', { max: 250 }) }),
+      };
+    }
+    case 'order.merge': {
+      const orderId = uuid(p, 'orderId')!;
+      const targetOrderId = uuid(p, 'targetOrderId')!;
+      if (targetOrderId === orderId) throw new BoxCommandShapeError('an order cannot go into itself');
+      return { kind: k, orderId, payload: { orderId, targetOrderId } };
+    }
+    case 'order.split': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: clean({ orderId, lines: lineCounts(p.lines, 'lines', true), tableId: uuid(p, 'tableId', false) }) };
+    }
+    case 'order.assign_courier': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId, courierId: uuid(p, 'courierId') } };
+    }
+    case 'payment.capture': {
+      const orderId = uuid(p, 'orderId')!;
+      const type = oneOf(p, 'type', ['CASH', 'CARD'] as const)!;
+      const sum = amount(p, 'amount', { min: 0.01, max: 99_999_999, required: true })!;
+      const givenAmount = type === 'CASH' ? amount(p, 'givenAmount', { min: 0, max: 99_999_999 }) : undefined;
+      if (givenAmount != null && givenAmount < sum) throw new BoxCommandShapeError('givenAmount is less than amount');
+      const lastFour = type === 'CARD' ? text(p, 'cardLastFour', { max: 4 }) : undefined;
+      if (lastFour && !/^\d{1,4}$/.test(lastFour)) throw new BoxCommandShapeError('cardLastFour must be digits');
+      return { kind: k, orderId, payload: clean({ orderId, type, amount: sum, givenAmount, cardLastFour: lastFour }) };
     }
     case 'review.mark': {
       const key = text(p, 'key', { max: 120, required: true })!;

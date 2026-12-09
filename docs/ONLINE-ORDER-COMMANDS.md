@@ -66,6 +66,40 @@ Migration `20261208121000_box_commands` (cloud repo only). Code reads them with 
 | `payment.void` {orderId, paymentId} | `PaymentsService.voidPayment` | payments.void |
 | `review.mark` {key, status, note?, orderId?} | journal row `review.checked` / `review.question` | reports.view |
 
+**Box 1.1.23 (9 Dec 2026, «точно как на кассе, даже пробитие»)** — the whole order from the cabinet.
+Each kind calls the same service method as the till's HTTP route, through the same DTO:
+
+| kind | box code | permission |
+|---|---|---|
+| `order.create` {orderType, tableId?, guestsCount?, customerName?, customerPhone?, deliveryAddress?, deliveryFee?, note?, scheduledFor?, items[]} | `createOrder` (a busy table gets the dishes on its open bill, as on the till) | orders.create |
+| `order.add_items` {orderId, items[]} | `addItems` | orders.create |
+| `item.update` {orderId, itemId, quantity?, note?, variantId?, extraIds?, comboSlotSelections?} | `updateItem` | orders.create |
+| `item.remove` {orderId, itemId} | `removeItem` (lines the kitchen has go through `item.cancel`) | orders.create |
+| `item.served` {orderId, itemId, served} | `setItemServed` | orders.create |
+| `order.send_to_kitchen` / `order.accept` / `order.accept_items` / `order.served` {orderId} | `sendToKitchen` / `acceptOrder` / `acceptPendingItems` / `markServed` | orders.create |
+| `order.reject_items` {orderId, itemIds?} | `rejectPendingItems` | orders.create |
+| `order.details` {orderId, customerName?, customerPhone?, deliveryAddress?, deliveryFee?, note?, scheduledFor?} | `updateOrderDetails` ("" clears, null fee = branch price) | orders.create |
+| `order.change_type` {orderId, orderType, deliveryAddress?} | `changeOrderType` | orders.create |
+| `order.merge` {orderId, targetOrderId} | `mergeInto` (box 1.1.20 rules) | orders.create |
+| `order.split` {orderId, lines[{itemId, quantity}], tableId?} | `splitOrder` | orders.create |
+| `order.print_bill` + `lines?` | `requestBill` with the till's bill picker lines | orders.create |
+| `order.assign_courier` {orderId, courierId} / `order.unassign_courier` {orderId} | `CouriersService.assign` / `unassign` | delivery.assign |
+| `order.delivered` {orderId} | `PaymentsService.markDelivered` | payments.capture or delivery.assign |
+| `payment.capture` {orderId, type CASH/CARD, amount, givenAmount?, cardLastFour?} | `PaymentsService.capturePayment` — one payment per command, a mixed bill is two, as on the till | payments.capture |
+
+`order.create`, `payment.capture` and `order.split` need an open shift on the till: without one the
+box answers `NO_SHIFT` (also when the service's own "No open shift" refusal comes back). Results
+carry `orderId` (+ `orderNumber`, `orderStatus`, `total`, `amountPaid`; `change` for cash,
+`newOrderId` for a split; `order.merge` answers with the target), so the cabinet opens the order.
+
+**Which box knows what.** `BOX_COMMAND_SINCE` in `box-command-kinds.ts` names the first box version
+of every new kind (and `order.print_bill` with `lines`). The box sends `x-box-version` on every poll;
+the cloud keeps it in `box_command_links.app_version`. `POST /restaurant/box-commands` refuses a kind
+the box does not know with 409 `BOX_TOO_OLD` (`needVersion` in the body), `/sync/commands` never
+hands one out to an older box (such a command fails at once with `BOX_TOO_OLD`, in case the box was
+swapped for an older one), and `GET box-commands/link` returns `kinds` — the cabinet hides or
+explains the buttons the box cannot do yet («обновите бокс до 1.1.23»).
+
 ## Old boxes (RELEASES §5, C4)
 
 A box older than 1.1.15 never calls `/sync/commands`, so it has no `box_command_links` row. The
@@ -125,8 +159,7 @@ Box (till JWT): `GET /review`, `POST /review/mark`.
 
 ## Not done yet
 
-- «В долг» from the cabinet: the command and box code exist, the cabinet has no debtor picker yet.
-- Adding dishes, changing quantities, splitting a bill, changing the order type and taking
-  payments stay on the till (payments need the till's shift and drawer anyway).
-- Refunds (`payment.refund`) and the courier money flow stay on the till.
+- Refunds (`payment.refund`), «Еда вернулась» / «Клиент не взял» (courier money) and the booking
+  fee stay on the till: they move the drawer's cash back and the cashier has to be there.
+- Opening and closing a shift stays on the till (it counts the drawer).
 - A realtime push of command results to the cabinet (it polls the command every 1.5 s, then 10 s).
