@@ -2,6 +2,7 @@ import {
   BOX_COMMAND_KINDS,
   BOX_COMMAND_PERMISSION,
   BoxCommandShapeError,
+  NEEDS_OPEN_SHIFT,
   NEW_TILL_KINDS_SINCE,
   boxKnowsCommand,
   checkBoxCommand,
@@ -74,6 +75,49 @@ describe('команды «как на кассе»: форма и версии'
     expect(boxKnowsCommand('1.1.22', { kind: 'order.create' })).toBe(false);
     expect(boxKnowsCommand('1.1.22', { kind: 'order.cancel' })).toBe(true);
     expect(kindsForBox('1.1.20')).not.toContain('order.create');
-    expect(kindsForBox('1.1.23')).toEqual([...BOX_COMMAND_KINDS]);
+    expect(kindsForBox('1.1.23')).toContain('payment.capture');
+    expect(kindsForBox('1.1.23')).not.toContain('cash.create');
+    expect(kindsForBox('1.1.24')).toEqual([...BOX_COMMAND_KINDS]);
+  });
+
+  describe('бокс 1.1.24: деньги ящика, смена, возвраты, долги, столы', () => {
+    const ok = (kind: string, payload: Record<string, unknown>) => checkBoxCommand(kind, payload);
+    const bad = (kind: string, payload: Record<string, unknown>) => () => checkBoxCommand(kind, payload);
+    const id = '11111111-1111-4111-8111-111111111111';
+    const id2 = '22222222-2222-4222-8222-222222222222';
+
+    it('деньги ящика: аванс называет сотрудника, категория только у расхода', () => {
+      expect(ok('cash.create', { type: 'EXPENSE', amount: 12.345, comment: ' хлеб ', categoryId: id })).toMatchObject({
+        orderId: null,
+        payload: { type: 'EXPENSE', amount: 12.35, comment: 'хлеб', categoryId: id },
+      });
+      expect(ok('cash.create', { type: 'CASH_IN', amount: 5, comment: 'размен', categoryId: id }).payload).not.toHaveProperty('categoryId');
+      expect(bad('cash.create', { type: 'SALARY_ADVANCE', amount: 5, comment: 'x' })).toThrow(/staffId/);
+      expect(bad('cash.create', { type: 'BONUS', amount: 5, comment: 'x' })).toThrow(/type/);
+      expect(bad('cash.create', { type: 'EXPENSE', amount: 0, comment: 'x' })).toThrow(/amount/);
+      expect(bad('cash.reverse', { movementId: id })).toThrow(/comment/);
+    });
+
+    it('смена, возврат, бронь, долг, столы', () => {
+      expect(ok('shift.close', { closingCash: 100, countedCard: 50 }).payload).toEqual({ closingCash: 100, countedCard: 50 });
+      expect(bad('shift.open', {})).toThrow(/openingCash/);
+      expect(ok('payment.refund', { orderId: id, paymentId: id2, reason: 'остыло' }).orderId).toBe(id);
+      expect(bad('payment.refund', { orderId: id, paymentId: id2 })).toThrow(/reason/);
+      expect(ok('order.courier_returned', { orderId: id, notTaken: true }).payload).toEqual({ orderId: id, notTaken: true });
+      expect(ok('order.booking_fee', { orderId: id, bookingFee: 0 }).payload).toEqual({ orderId: id, bookingFee: 0 });
+      expect(bad('debt.repay', { debtId: id, type: 'GOLD', amount: 1 })).toThrow(/type/);
+      expect(bad('table.join', { tableId: id, tableIds: [id] })).toThrow(/itself/);
+      expect(ok('table.split', { tableId: id }).payload).toEqual({ tableId: id });
+    });
+
+    it('новые виды — только боксу 1.1.24+; права — как у маршрутов кассы', () => {
+      expect(boxKnowsCommand('1.1.23', { kind: 'cash.create' })).toBe(false);
+      expect(boxKnowsCommand('1.1.24', { kind: 'cash.create' })).toBe(true);
+      expect(BOX_COMMAND_PERMISSION['cash.create']).toEqual(['accounting.till_cash']);
+      expect(BOX_COMMAND_PERMISSION['shift.close']).toEqual(['shifts.close']);
+      expect(BOX_COMMAND_PERMISSION['payment.refund']).toEqual(['payments.refund']);
+      expect(NEEDS_OPEN_SHIFT.has('cash.create')).toBe(true);
+      expect(NEEDS_OPEN_SHIFT.has('shift.open')).toBe(false);
+    });
   });
 });

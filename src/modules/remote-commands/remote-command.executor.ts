@@ -28,6 +28,17 @@ import { MergeOrderDto } from '../orders/dto/merge-order.dto';
 import { SplitOrderDto } from '../orders/dto/split-order.dto';
 import { RequestBillDto } from '../orders/dto/request-bill.dto';
 import { CouriersService } from '../couriers/couriers.service';
+import { CashMovementsService } from '../cash-movements/cash-movements.service';
+import { CreateCashMovementDto, ReverseCashMovementDto } from '../cash-movements/dto/cash-movement.dto';
+import { ShiftsService } from '../shifts/shifts.service';
+import { OpenShiftDto } from '../shifts/dto/open-shift.dto';
+import { CloseShiftDto } from '../shifts/dto/close-shift.dto';
+import { TablesService } from '../tables/tables.service';
+import { JoinTablesDto, SplitTablesDto } from '../tables/dto/join-tables.dto';
+import { RefundPaymentDto } from '../payments/dto/refund-payment.dto';
+import { CourierReturnedDto } from '../payments/dto/courier-returned.dto';
+import { RepayDebtDto } from '../payments/dto/debt.dto';
+import { SetBookingFeeDto } from '../orders/dto/booking-fee.dto';
 import { BOX_COMMAND_PERMISSION, BoxCommandShapeError, NEEDS_OPEN_SHIFT, checkBoxCommand, type BoxCommandKind } from './box-command-kinds';
 import { REVIEW_ACTIONS } from './review-queue';
 
@@ -93,6 +104,9 @@ export class RemoteCommandExecutor {
     private readonly debts: DebtsService,
     private readonly journal: OrderJournalService,
     private readonly couriers: CouriersService,
+    private readonly cash: CashMovementsService,
+    private readonly shifts: ShiftsService,
+    private readonly tables: TablesService,
   ) {}
 
   run(cmd: RemoteCommand): Promise<CommandOutcome> {
@@ -125,7 +139,7 @@ export class RemoteCommandExecutor {
         if (!o && checked.kind !== 'review.mark') throw new CommandRefused('NOT_FOUND', 'Order not found on the box');
         orderRef = o;
       }
-      const result = await this.execute(ctx, checked.kind, checked.payload as Record<string, any>);
+      const result = await this.execute(ctx, checked.kind, checked.payload as Record<string, any>, cmd.id);
       outcome = { ok: true, result };
       // Новый заказ: журнал команды — на нём, кабинет откроет его по orderId.
       if (!orderRef && typeof result.orderId === 'string') {
@@ -253,7 +267,7 @@ export class RemoteCommandExecutor {
     };
   }
 
-  private async execute(ctx: RequestContext, kind: BoxCommandKind, p: Record<string, any>): Promise<Record<string, unknown>> {
+  private async execute(ctx: RequestContext, kind: BoxCommandKind, p: Record<string, any>, commandId: string): Promise<Record<string, unknown>> {
     switch (kind) {
       case 'order.cancel': {
         const dto = await this.dto(CancelWholeOrderDto, { reason: p.reason });
@@ -362,6 +376,70 @@ export class RemoteCommandExecutor {
         const given = typeof rest.givenAmount === 'number' ? rest.givenAmount : null;
         const change = given != null ? Math.round((given - Number(rest.amount)) * 100) / 100 : 0;
         return { ...this.summary(await this.payments.capturePayment(ctx, orderId, dto)), ...(change > 0 ? { change } : {}) };
+      }
+      // ----- бокс 1.1.24: деньги ящика, смена, возвраты, долги, столы -----
+      case 'cash.create': {
+        // id записи = id команды: повтор после обрыва ляжет на ту же строку.
+        const dto = await this.dto(CreateCashMovementDto, { id: commandId, ...p });
+        const m: any = await this.cash.create(ctx, dto);
+        return { movementId: m?.id ?? commandId, type: p.type, amount: Number(p.amount) };
+      }
+      case 'cash.reverse': {
+        const dto = await this.dto(ReverseCashMovementDto, { id: commandId, comment: p.comment });
+        const m: any = await this.cash.reverse(ctx, p.movementId, dto);
+        return { movementId: m?.id ?? commandId, reversalOf: p.movementId };
+      }
+      case 'shift.open': {
+        const dto = await this.dto(OpenShiftDto, { openingCash: p.openingCash });
+        const s: any = await this.shifts.openShift(ctx, dto);
+        return { shiftId: s?.id, status: s?.status ?? 'OPEN' };
+      }
+      case 'shift.close': {
+        const dto = await this.dto(CloseShiftDto, p);
+        const s: any = await this.shifts.closeShift(ctx, dto);
+        const num = (v: unknown) => (v == null ? null : Number(v));
+        return {
+          shiftId: s?.id,
+          status: s?.status ?? 'CLOSED',
+          expectedCash: num(s?.expectedCash),
+          expectedCard: num(s?.expectedCard),
+          cashDifference: num(s?.cashDifference),
+          cardDifference: num(s?.cardDifference),
+        };
+      }
+      case 'payment.refund': {
+        const pay = await this.prisma.orderPayment.findFirst({ where: { id: p.paymentId, orderId: p.orderId, branchId: ctx.branchId }, select: { id: true } });
+        if (!pay) throw new CommandRefused('NOT_FOUND', 'Payment not found on this order');
+        const dto = await this.dto(RefundPaymentDto, { amount: p.amount, reason: p.reason });
+        await this.payments.refundPayment(ctx, p.paymentId, dto);
+        return { orderId: p.orderId, paymentId: p.paymentId, refunded: true };
+      }
+      case 'order.courier_returned': {
+        const dto = await this.dto(CourierReturnedDto, { cancel: p.cancel, notTaken: p.notTaken });
+        return this.summary(await this.payments.courierReturned(ctx, p.orderId, dto));
+      }
+      case 'order.booking_fee': {
+        const dto = await this.dto(SetBookingFeeDto, { bookingFee: p.bookingFee });
+        return this.summary(await this.orders.setBookingFee(ctx, p.orderId, dto));
+      }
+      case 'order.close': {
+        const dto = await this.dto(CloseOrderDto, {});
+        return this.summary(await this.payments.closeOrder(ctx, p.orderId, dto));
+      }
+      case 'debt.repay': {
+        const dto = await this.dto(RepayDebtDto, { type: p.type, amount: p.amount });
+        const d: any = await this.debts.repay(ctx, p.debtId, dto);
+        return { debtId: p.debtId, amount: Number(p.amount), ...(d?.closedAt !== undefined ? { closed: d.closedAt != null } : {}) };
+      }
+      case 'table.join': {
+        const dto = await this.dto(JoinTablesDto, { tableIds: p.tableIds });
+        await this.tables.joinTables(ctx, p.tableId, dto);
+        return { tableId: p.tableId, joined: p.tableIds };
+      }
+      case 'table.split': {
+        const dto = await this.dto(SplitTablesDto, p.tableIds ? { tableIds: p.tableIds } : {});
+        await this.tables.splitTables(ctx, p.tableId, dto);
+        return { tableId: p.tableId, split: true };
       }
       case 'review.mark':
         await this.markReview(ctx, p as { key: string; status: 'CHECKED' | 'QUESTION'; note?: string; orderId?: string; orderNumber?: number });

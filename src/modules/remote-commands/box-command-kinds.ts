@@ -40,6 +40,19 @@ export const BOX_COMMAND_KINDS = [
   'order.unassign_courier',
   'order.delivered',
   'payment.capture',
+  // Бокс 1.1.24 (9 дек 2026, «в кабинете всё, что на кассе»): деньги ящика,
+  // смена, возвраты, бронь, долги, столы.
+  'cash.create',
+  'cash.reverse',
+  'shift.open',
+  'shift.close',
+  'payment.refund',
+  'order.courier_returned',
+  'order.booking_fee',
+  'order.close',
+  'debt.repay',
+  'table.join',
+  'table.split',
 ] as const;
 
 export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
@@ -51,6 +64,8 @@ export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
  * которые вообще спрашивают команды (1.1.15+).
  */
 export const NEW_TILL_KINDS_SINCE = '1.1.23';
+/** Бокс 1.1.24: деньги ящика, смена, возвраты — всё остальное, что делает касса. */
+export const ALL_TILL_KINDS_SINCE = '1.1.24';
 export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'order.create': NEW_TILL_KINDS_SINCE,
   'order.add_items': NEW_TILL_KINDS_SINCE,
@@ -70,6 +85,17 @@ export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'order.unassign_courier': NEW_TILL_KINDS_SINCE,
   'order.delivered': NEW_TILL_KINDS_SINCE,
   'payment.capture': NEW_TILL_KINDS_SINCE,
+  'cash.create': ALL_TILL_KINDS_SINCE,
+  'cash.reverse': ALL_TILL_KINDS_SINCE,
+  'shift.open': ALL_TILL_KINDS_SINCE,
+  'shift.close': ALL_TILL_KINDS_SINCE,
+  'payment.refund': ALL_TILL_KINDS_SINCE,
+  'order.courier_returned': ALL_TILL_KINDS_SINCE,
+  'order.booking_fee': ALL_TILL_KINDS_SINCE,
+  'order.close': ALL_TILL_KINDS_SINCE,
+  'debt.repay': ALL_TILL_KINDS_SINCE,
+  'table.join': ALL_TILL_KINDS_SINCE,
+  'table.split': ALL_TILL_KINDS_SINCE,
 };
 
 /** `have` >= `need` по MAJOR.MINOR.PATCH; пусто или не версия — нет. */
@@ -109,7 +135,20 @@ export function kindsForBox(appVersion: string | null | undefined): BoxCommandKi
 }
 
 /** Команды, которым нужна открытая смена на кассе (как у кассы). */
-export const NEEDS_OPEN_SHIFT: ReadonlySet<BoxCommandKind> = new Set(['order.create', 'payment.capture', 'order.split']);
+export const NEEDS_OPEN_SHIFT: ReadonlySet<BoxCommandKind> = new Set([
+  'order.create',
+  'payment.capture',
+  'order.split',
+  // Деньги ящика и возвраты пишутся в открытую смену — как у кассы.
+  'cash.create',
+  'cash.reverse',
+  'payment.refund',
+  'order.courier_returned',
+  'debt.repay',
+]);
+
+/** Виды деньги ящика (CHECK cash_movements_type_check — одинаков в обеих базах). */
+export const CASH_KINDS = ['EXPENSE', 'SALARY_ADVANCE', 'CASH_IN', 'CASH_OUT'] as const;
 
 export const ITEM_CANCEL_REASONS = [
   'GUEST_CHANGED_MIND',
@@ -156,11 +195,24 @@ export const BOX_COMMAND_PERMISSION: Record<BoxCommandKind, string[]> = {
   'order.unassign_courier': ['delivery.assign'],
   'order.delivered': ['payments.capture', 'delivery.assign'],
   'payment.capture': ['payments.capture'],
+  // 1.1.24 — права маршрутов кассы: cash-movements, shifts, payments, debts, tables.
+  'cash.create': ['accounting.till_cash'],
+  'cash.reverse': ['accounting.till_cash'],
+  'shift.open': ['shifts.open'],
+  'shift.close': ['shifts.close'],
+  'payment.refund': ['payments.refund'],
+  // «Еда вернулась» / «Клиент не взял»: любое из трёх (COURIER_RETURN_PERMISSIONS).
+  'order.courier_returned': ['payments.capture', 'payments.void', 'payments.refund'],
+  'order.booking_fee': ['orders.create'],
+  'order.close': ['payments.capture'],
+  'debt.repay': ['payments.capture'],
+  'table.join': ['tables.set_status'],
+  'table.split': ['tables.set_status'],
 };
 
 export interface CheckedCommand {
   kind: BoxCommandKind;
-  /** Заказ, о котором команда; у review.mark его может не быть. */
+  /** Заказ, о котором команда; у review.mark и денег ящика его нет. */
   orderId: string | null;
   payload: Record<string, unknown>;
 }
@@ -489,6 +541,85 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
       if (lastFour && !/^\d{1,4}$/.test(lastFour)) throw new BoxCommandShapeError('cardLastFour must be digits');
       return { kind: k, orderId, payload: clean({ orderId, type, amount: sum, givenAmount, cardLastFour: lastFour }) };
     }
+    // ----- бокс 1.1.24 -----
+    case 'cash.create': {
+      const type = oneOf(p, 'type', CASH_KINDS)!;
+      const staffId = uuid(p, 'staffId', false);
+      if (type === 'SALARY_ADVANCE' && !staffId) throw new BoxCommandShapeError('an advance names who gets it (staffId)');
+      return {
+        kind: k,
+        orderId: null,
+        payload: clean({
+          type,
+          amount: amount(p, 'amount', { min: 0.01, max: 99_999_999, required: true }),
+          comment: text(p, 'comment', { max: 500, required: true }),
+          categoryId: type === 'EXPENSE' ? uuid(p, 'categoryId', false) : undefined,
+          staffId,
+        }),
+      };
+    }
+    case 'cash.reverse':
+      return { kind: k, orderId: null, payload: { movementId: uuid(p, 'movementId'), comment: text(p, 'comment', { max: 500, required: true }) } };
+    case 'shift.open':
+      return { kind: k, orderId: null, payload: { openingCash: amount(p, 'openingCash', { min: 0, max: 99_999_999, required: true }) } };
+    case 'shift.close':
+      return {
+        kind: k,
+        orderId: null,
+        payload: clean({
+          closingCash: amount(p, 'closingCash', { min: 0, max: 99_999_999, required: true }),
+          countedCard: amount(p, 'countedCard', { min: 0, max: 99_999_999 }),
+          notes: text(p, 'notes', { max: 500 }),
+        }),
+      };
+    case 'payment.refund': {
+      const orderId = uuid(p, 'orderId')!;
+      return {
+        kind: k,
+        orderId,
+        payload: clean({
+          orderId,
+          paymentId: uuid(p, 'paymentId'),
+          amount: amount(p, 'amount', { min: 0.01, max: 99_999_999 }),
+          reason: text(p, 'reason', { max: 250, required: true }),
+        }),
+      };
+    }
+    case 'order.courier_returned': {
+      const orderId = uuid(p, 'orderId')!;
+      return {
+        kind: k,
+        orderId,
+        payload: clean({ orderId, cancel: p.cancel === undefined ? undefined : bool(p, 'cancel'), notTaken: p.notTaken === true ? true : undefined }),
+      };
+    }
+    case 'order.booking_fee': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId, bookingFee: amount(p, 'bookingFee', { min: 0, max: 99_999_999, required: true }) } };
+    }
+    case 'order.close': {
+      const orderId = uuid(p, 'orderId')!;
+      return { kind: k, orderId, payload: { orderId } };
+    }
+    case 'debt.repay':
+      return {
+        kind: k,
+        orderId: null,
+        payload: {
+          debtId: uuid(p, 'debtId'),
+          type: oneOf(p, 'type', ['CASH', 'CARD'] as const),
+          amount: amount(p, 'amount', { min: 0.01, max: 99_999_999, required: true }),
+        },
+      };
+    case 'table.join': {
+      const tableId = uuid(p, 'tableId')!;
+      const tableIds = uuids(p.tableIds, 'tableIds', 16);
+      if (!tableIds?.length) throw new BoxCommandShapeError('tableIds must name at least one table');
+      if (tableIds.includes(tableId)) throw new BoxCommandShapeError('a table cannot be joined to itself');
+      return { kind: k, orderId: null, payload: { tableId, tableIds } };
+    }
+    case 'table.split':
+      return { kind: k, orderId: null, payload: clean({ tableId: uuid(p, 'tableId'), tableIds: uuids(p.tableIds, 'tableIds', 16) }) };
     case 'review.mark': {
       const key = text(p, 'key', { max: 120, required: true })!;
       if (!/^[a-z-]+:[0-9a-f-]{36}$/i.test(key)) throw new BoxCommandShapeError('key is not a review item');

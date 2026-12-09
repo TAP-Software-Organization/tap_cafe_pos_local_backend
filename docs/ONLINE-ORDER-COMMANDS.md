@@ -92,13 +92,33 @@ box answers `NO_SHIFT` (also when the service's own "No open shift" refusal come
 carry `orderId` (+ `orderNumber`, `orderStatus`, `total`, `amountPaid`; `change` for cash,
 `newOrderId` for a split; `order.merge` answers with the target), so the cabinet opens the order.
 
+**Box 1.1.24 (9 Dec 2026, «в кабинете всё, что на кассе»; Rasul: «как я могу добавить аванс в
+онлайн?»)** — the drawer, the shift, refunds and the rest of the till:
+
+| kind | box code | permission |
+|---|---|---|
+| `cash.create` {type EXPENSE/SALARY_ADVANCE/CASH_IN/CASH_OUT, amount, comment, categoryId? (EXPENSE), staffId (SALARY_ADVANCE)} | `CashMovementsService.create`, row id = command id (a retry lands on the same row) | accounting.till_cash |
+| `cash.reverse` {movementId, comment} | `CashMovementsService.reverse` — the reversing row, id = command id | accounting.till_cash |
+| `shift.open` {openingCash} | `ShiftsService.openShift` | shifts.open |
+| `shift.close` {closingCash, countedCard?, notes?} | `ShiftsService.closeShift` — the 1.1.22 reconciliation; result has `expectedCash/Card`, `cash/cardDifference` | shifts.close |
+| `payment.refund` {orderId, paymentId, amount?, reason} | `PaymentsService.refundPayment` (a new REFUNDED row in the open shift) | payments.refund |
+| `order.courier_returned` {orderId, cancel?, notTaken?} | `PaymentsService.courierReturned` — «Еда вернулась» / «Клиент не взял» | payments.capture or payments.void or payments.refund |
+| `order.booking_fee` {orderId, bookingFee} | `OrdersService.setBookingFee` (0 removes it) | orders.create |
+| `order.close` {orderId} | `PaymentsService.closeOrder` without a write-off — a bill paid in full | payments.capture |
+| `debt.repay` {debtId, type CASH/CARD, amount} | `DebtsService.repay` | payments.capture |
+| `table.join` {tableId, tableIds[]} / `table.split` {tableId, tableIds?} | `TablesService.joinTables` / `splitTables` | tables.set_status |
+
+`cash.*`, `payment.refund`, `order.courier_returned` and `debt.repay` also need an open shift
+(`NO_SHIFT`). A courier's cash («Курьер оплатил …») and a card taken at the door are
+`payment.capture` — nothing new on the box.
+
 **Which box knows what.** `BOX_COMMAND_SINCE` in `box-command-kinds.ts` names the first box version
 of every new kind (and `order.print_bill` with `lines`). The box sends `x-box-version` on every poll;
 the cloud keeps it in `box_command_links.app_version`. `POST /restaurant/box-commands` refuses a kind
 the box does not know with 409 `BOX_TOO_OLD` (`needVersion` in the body), `/sync/commands` never
 hands one out to an older box (such a command fails at once with `BOX_TOO_OLD`, in case the box was
 swapped for an older one), and `GET box-commands/link` returns `kinds` — the cabinet hides or
-explains the buttons the box cannot do yet («обновите бокс до 1.1.23»).
+explains the buttons the box cannot do yet («обновите бокс до 1.1.23» / «до 1.1.24»).
 
 ## Old boxes (RELEASES §5, C4)
 
@@ -159,7 +179,6 @@ Box (till JWT): `GET /review`, `POST /review/mark`.
 
 ## Not done yet
 
-- Refunds (`payment.refund`), «Еда вернулась» / «Клиент не взял» (courier money) and the booking
-  fee stay on the till: they move the drawer's cash back and the cashier has to be there.
-- Opening and closing a shift stays on the till (it counts the drawer).
 - A realtime push of command results to the cabinet (it polls the command every 1.5 s, then 10 s).
+- Setting up the box itself (licence import, provisioning, printer tests, kitchen station tests)
+  stays on the box — it is about that machine, not the cafe's data.

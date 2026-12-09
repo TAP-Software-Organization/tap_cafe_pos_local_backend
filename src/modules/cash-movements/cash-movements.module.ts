@@ -7,5 +7,7 @@ import { CashMovementsService } from './cash-movements.service';
   imports: [ShiftsModule],
   controllers: [CashMovementsController],
   providers: [CashMovementsService],
+  // Команды кабинета (remote-commands) пишут деньги ящика тем же сервисом.
+  exports: [CashMovementsService],
 })
 export class CashMovementsModule {}
