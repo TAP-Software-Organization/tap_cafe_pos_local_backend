@@ -23,6 +23,12 @@ export class CreateCustomerDto {
   @IsDateString()
   birthday?: string;
 
+  @ApiPropertyOptional({ description: 'Куда везти. Обычно пишется сама закрытой доставкой' })
+  @IsOptional()
+  @IsString()
+  @Length(0, 500)
+  address?: string;
+
   @ApiPropertyOptional({ description: 'Что про него помнить: «без лука», «столик у окна»' })
   @IsOptional()
   @IsString()
@@ -35,5 +41,6 @@ export class UpdateCustomerDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(0, 20) phone?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() email?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() birthday?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @Length(0, 500) address?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @Length(0, 500) notes?: string;
 }

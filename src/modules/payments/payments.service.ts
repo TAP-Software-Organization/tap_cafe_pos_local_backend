@@ -673,6 +673,10 @@ export class PaymentsService {
       if (closeNow) {
         await this.stock.deductForOrder(db, orderId);
         await this.kitchen.handOverSettledItems(orderId, db);
+        // Гость попадает в справочник по закрытию счёта, чем бы тот ни был
+        // закрыт. Раньше это делал только отдельный «Закрыть»; доставка и
+        // «с собой», которые закрывает сама оплата, гостя теряли.
+        await this.customers.rememberFromOrder(db, order.branchId, order);
       }
       return { amountPaid, closedNow: closeNow, tableId: order.tableId };
     }
@@ -698,6 +702,7 @@ export class PaymentsService {
       // Закрытый заказ с кухни снимает себя сам: готовое считается
       // переданным, а то, что ещё готовится, остаётся на раздаче.
       await this.kitchen.handOverSettledItems(orderId, db);
+      await this.customers.rememberFromOrder(db, order.branchId, order);
     }
 
     // Freeing the table is left to the caller, on purpose: this usually runs

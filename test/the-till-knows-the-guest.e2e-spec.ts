@@ -201,7 +201,15 @@ describe('кого касса знает по номеру', () => {
     const list = async (query: Record<string, string | number> = {}) => {
       const res = await as(token)(request(server()).get('/customers').query(query)).expect(200);
       return res.body as {
-        items: { id: string; fullName: string; phone: string | null; totalSpent: number }[];
+        items: {
+          id: string;
+          fullName: string;
+          phone: string | null;
+          address: string | null;
+          birthday: string | null;
+          visitsCount: number;
+          totalSpent: number;
+        }[];
         total: number;
       };
     };
@@ -255,6 +263,65 @@ describe('кого касса знает по номеру', () => {
         .expect(200);
 
       expect((await list({ q: 'Гульшат' })).items).toHaveLength(1);
+    });
+
+
+    it('запоминает адрес закрытой доставки, последняя выигрывает', async () => {
+      await delivery({ name: 'Мерджен', phone: '+99365334455', address: 'Огузхан 7' });
+      await delivery({ name: 'Мерджен', phone: '+99365334455', address: 'Азади 12, кв 3' });
+
+      const [guest] = (await list({ q: '3344' })).items;
+      expect(guest.address).toBe('Азади 12, кв 3');
+    });
+
+    it('«с собой» адрес гостя не трогает', async () => {
+      await add({ fullName: 'Айна', phone: '+99365556677', address: 'Азади 12' }).expect(201);
+      const created = await as(token)(request(server()).post('/orders'))
+        .send({
+          orderType: 'TAKEAWAY',
+          customerName: 'Айна',
+          customerPhone: '+99365556677',
+          items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+        })
+        .expect(201);
+      await as(token)(request(server()).post(`/orders/${created.body.id}/bill`)).expect(201);
+      const { total } = await fixture.prisma.order.findUniqueOrThrow({
+        where: { id: created.body.id },
+      });
+      await as(token)(request(server()).post(`/orders/${created.body.id}/payments`))
+        .send({ type: 'CASH', amount: Number(total) })
+        .expect(201);
+
+      const [guest] = (await list({ q: '5566' })).items;
+      expect(guest.address).toBe('Азади 12');
+      expect(guest.visitsCount).toBe(1);
+    });
+
+    it('адрес, вписанный руками, подсказывается в заказе', async () => {
+      await add({
+        fullName: 'Бягуль',
+        phone: '+99365778800',
+        address: 'Гарашсызлык 15, кв 7',
+      }).expect(201);
+
+      const [hit] = await lookup('7788');
+      expect(hit.address).toBe('Гарашсызлык 15, кв 7');
+      expect(hit.ordersHere).toBe(0);
+    });
+
+    it('день рождения ставится и снимается руками', async () => {
+      await add({ fullName: 'Керим', phone: '+99365889900' }).expect(201);
+      const [guest] = (await list({ q: '8899' })).items;
+
+      await as(token)(request(server()).patch(`/customers/${guest.id}`))
+        .send({ birthday: '1994-03-21' })
+        .expect(200);
+      expect((await list({ q: '8899' })).items[0].birthday).toBe('1994-03-21');
+
+      await as(token)(request(server()).patch(`/customers/${guest.id}`))
+        .send({ birthday: '' })
+        .expect(200);
+      expect((await list({ q: '8899' })).items[0].birthday).toBeNull();
     });
 
     it('не отдаёт гостей чужого филиала', async () => {

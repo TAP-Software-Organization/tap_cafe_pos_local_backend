@@ -92,7 +92,10 @@ export class CustomersService {
         UNION ALL
         SELECT regexp_replace(c.phone, '[^0-9]', '', 'g'),
                NULLIF(btrim(c.full_name), ''),
-               NULL, NULL, NULL,
+               -- Адрес из карточки гостя: его могли вписать руками тому, кто
+               -- здесь ещё не заказывал, — тогда заказов нет, а везти есть куда.
+               NULLIF(btrim(c.address), ''),
+               NULL, NULL,
                c.created_at,
                0
         FROM customers c
@@ -178,6 +181,7 @@ export class CustomersService {
         phone: c.phone,
         email: c.email,
         birthday: c.birthday ? c.birthday.toISOString().slice(0, 10) : null,
+        address: c.address,
         notes: c.notes,
         visitsCount: c.visitsCount,
         totalSpent: Number(c.totalSpent),
@@ -192,7 +196,14 @@ export class CustomersService {
   /** Завести гостя руками. Номер — то, по чему его потом узнают. */
   async create(
     branchId: string,
-    dto: { fullName: string; phone?: string; email?: string; birthday?: string; notes?: string },
+    dto: {
+      fullName: string;
+      phone?: string;
+      email?: string;
+      birthday?: string;
+      address?: string;
+      notes?: string;
+    },
   ) {
     const phone = dto.phone?.trim() || null;
     if (phone) await this.assertPhoneFree(branchId, phone);
@@ -203,6 +214,7 @@ export class CustomersService {
         phone,
         email: dto.email?.trim() || null,
         birthday: dto.birthday ? new Date(dto.birthday) : null,
+        address: dto.address?.trim() || null,
         notes: dto.notes?.trim() || null,
       },
     });
@@ -213,7 +225,14 @@ export class CustomersService {
   async update(
     branchId: string,
     id: string,
-    dto: { fullName?: string; phone?: string; email?: string; birthday?: string | null; notes?: string },
+    dto: {
+      fullName?: string;
+      phone?: string;
+      email?: string;
+      birthday?: string | null;
+      address?: string;
+      notes?: string;
+    },
   ) {
     const existing = await this.prisma.customer.findFirst({ where: { id, branchId } });
     if (!existing) throw new NotFoundException('Guest not found');
@@ -228,6 +247,7 @@ export class CustomersService {
         ...(dto.birthday === undefined
           ? {}
           : { birthday: dto.birthday ? new Date(dto.birthday) : null }),
+        ...(dto.address === undefined ? {} : { address: dto.address.trim() || null }),
         ...(dto.notes === undefined ? {} : { notes: dto.notes.trim() || null }),
       },
     });
@@ -264,12 +284,23 @@ export class CustomersService {
   async rememberFromOrder(
     tx: Prisma.TransactionClient,
     branchId: string,
-    order: { customerPhone: string | null; customerName: string | null; total: Prisma.Decimal | number },
+    order: {
+      customerPhone: string | null;
+      customerName: string | null;
+      total: Prisma.Decimal | number;
+      orderType?: string | null;
+      deliveryAddress?: string | null;
+    },
   ): Promise<void> {
     const phone = (order.customerPhone ?? '').trim();
     if (digitsOf(phone).length < 7) return;
     const name = (order.customerName ?? '').trim().slice(0, 50);
     const spent = new Prisma.Decimal(order.total ?? 0);
+    // Адрес берём только у доставки и только непустой: «с собой» и зал
+    // адреса не несут, а пустая строка стёрла бы то, куда возили в прошлый
+    // раз. Последняя доставка выигрывает — туда гость и ждёт заказ.
+    const address =
+      order.orderType === 'DELIVERY' ? (order.deliveryAddress ?? '').trim().slice(0, 500) : '';
 
     const existing = await tx.customer.findFirst({
       where: { branchId, phone },
@@ -282,6 +313,7 @@ export class CustomersService {
           visitsCount: { increment: 1 },
           totalSpent: { increment: spent },
           ...(existing.fullName.trim() === '' && name ? { fullName: name } : {}),
+          ...(address ? { address } : {}),
         },
       });
       return;
@@ -293,6 +325,7 @@ export class CustomersService {
         // Безымянный гость — всё ещё гость: номер и есть то, по чему его
         // узнают в следующий раз.
         fullName: name || phone,
+        ...(address ? { address } : {}),
         visitsCount: 1,
         totalSpent: spent,
       },

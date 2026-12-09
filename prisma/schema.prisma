@@ -1650,6 +1650,8 @@ model Customer {
   phone       String?   @db.VarChar(20)
   email       String?   @db.VarChar(50)
   birthday    DateTime? @db.Date
+  /// Куда везти: пишется закрытой доставкой, правится руками на кассе.
+  address     String?   @db.VarChar(500)
   totalSpent  Decimal   @default(0) @map("total_spent") @db.Decimal(10, 2)
   visitsCount Int       @default(0) @map("visits_count")
   notes       String?   @db.Text
