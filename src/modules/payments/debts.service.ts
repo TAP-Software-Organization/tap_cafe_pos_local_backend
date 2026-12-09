@@ -5,6 +5,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2 } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { KitchenService } from '../kitchen/kitchen.service';
+import { CustomersService } from '../customers/customers.service';
 import { OrdersService } from '../orders/orders.service';
 import { withCourierDue } from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
@@ -31,6 +32,7 @@ export class DebtsService {
     private readonly orders: OrdersService,
     private readonly stock: StockLedgerService,
     private readonly kitchen: KitchenService,
+    private readonly customers: CustomersService,
   ) {}
 
   /// Customers of this branch and its staff, for the till's debtor picker.
@@ -117,6 +119,9 @@ export class DebtsService {
         // Счёт в долг закрыт так же, как оплаченный: готовое на кухне
         // передано, его там некому держать.
         await this.kitchen.handOverSettledItems(order.id, tx);
+        // И гость тот же: в справочник он попадает по закрытию счёта, а не
+        // по тому, деньгами его закрыли или записью в долг.
+        await this.customers.rememberFromOrder(tx, ctx.branchId, order);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );

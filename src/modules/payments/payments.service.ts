@@ -6,6 +6,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, Money } from '../../common/utils/money';
 import { RequestContext } from '../../common/types/request-context';
 import { KitchenService } from '../kitchen/kitchen.service';
+import { CustomersService } from '../customers/customers.service';
 import { OrdersService } from '../orders/orders.service';
 import {
   courierDelivered,
@@ -59,6 +60,7 @@ export class PaymentsService {
     private readonly stock: StockLedgerService,
     private readonly journal: OrderJournalService,
     private readonly kitchen: KitchenService,
+    private readonly customers: CustomersService,
   ) {}
 
   async listPayments(ctx: RequestContext, orderId: string) {
@@ -605,6 +607,8 @@ export class PaymentsService {
       });
       // Счёт закрыт — готовое на кухне передавать уже некому.
       await this.kitchen.handOverSettledItems(orderId, tx);
+      // Гость закрытого счёта попадает в справочник филиала сам.
+      await this.customers.rememberFromOrder(tx, ctx.branchId, order);
       return row;
     });
     // A bill closed short is still a bill: the kitchen cooked it and the food

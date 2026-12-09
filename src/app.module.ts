@@ -16,6 +16,7 @@ import { ShiftsModule } from './modules/shifts/shifts.module';
 import { CashMovementsModule } from './modules/cash-movements/cash-movements.module';
 import { OrdersModule } from './modules/orders/orders.module';
 import { CouriersModule } from './modules/couriers/couriers.module';
+import { CustomersModule } from './modules/customers/customers.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { ReservationsModule } from './modules/reservations/reservations.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
@@ -48,6 +49,7 @@ import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.
     CashMovementsModule,
     OrdersModule,
     CouriersModule,
+    CustomersModule,
     ReservationsModule,
     ReportsModule,
     KitchenModule,
