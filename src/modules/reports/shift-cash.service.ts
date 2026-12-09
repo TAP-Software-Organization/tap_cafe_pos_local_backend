@@ -348,3 +348,39 @@ export function addUp(list: CashFigures[]): Omit<CashFigures, 'counted' | 'diffe
     realMoney: sum((x) => x.realMoney),
   };
 }
+
+// Copied from the cloud (cafe/shift-cash.service.ts) for «Прибыль» on the box.
+/**
+ * «Недостача / излишек по кассе» for «Прибыль»: the unexplained difference of
+ * every closed shift of these branches that opened in [start, end), by the
+ * working day it opened on. Same figures as the report, same five queries.
+ */
+export async function unexplainedByDay(db: Db, branchIds: string[], start: Date, end: Date, tz: string, dayStart = 0) {
+  if (!branchIds.length) return [] as { d: string; amount: string }[];
+  const p = { tz, dayStart } as Period;
+  const shifts = await db.$queryRaw<ShiftRow[]>`
+    ${shiftSelect(p)}
+    WHERE s.branch_id = ANY(${branchIds}::uuid[]) AND s.status = 'CLOSED'
+      AND s.opened_at >= ${start} AND s.opened_at < ${end}`;
+  return unexplainedOf(db, shifts);
+}
+
+/** The same for named shifts, one row per shift (`d` is the shift id). */
+export async function unexplainedOfShifts(db: Db, branchIds: string[], shiftIds: string[]) {
+  if (!branchIds.length || !shiftIds.length) return [] as { d: string; amount: string }[];
+  const shifts = await db.$queryRaw<ShiftRow[]>`
+    ${shiftSelect(null)}
+    WHERE s.branch_id = ANY(${branchIds}::uuid[]) AND s.id = ANY(${shiftIds}::uuid[]) AND s.status = 'CLOSED'`;
+  const rows = await unexplainedOf(db, shifts, true);
+  return rows;
+}
+
+async function unexplainedOf(db: Db, shifts: ShiftRow[], byShift = false) {
+  const figures = await shiftFigures(db, shifts);
+  const days = new Map<string, Prisma.Decimal>();
+  for (const s of shifts) {
+    const key = byShift ? s.id : s.day;
+    days.set(key, (days.get(key) ?? D(0)).add(D(figures.get(s.id)!.money.unexplained.total)));
+  }
+  return [...days.entries()].map(([d, v]) => ({ d, amount: f2(v) }));
+}

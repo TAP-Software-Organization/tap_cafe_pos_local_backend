@@ -237,6 +237,33 @@ apply failure on the side that is stricter, later, or older.
 - Semi-finished goods follow from the same rule: ingredients leave stock when the cook records
   the production, not when a dish is sold, so what was prepared and not sold is still counted.
 
+### R11 — Accounting: who writes what, and a recurring month is made once
+
+«Бухгалтерия» works on the box too (9 Dec 2026, migration `20261210090000_accounting_on_the_box`,
+the same file in both repos). The five tables sync from that migration on; before it they were the
+cloud's alone, and `HELD_TABLES` keeps them from older boxes.
+
+- **One writer where a clash would be a natural key or a company rule.** `expense_categories` (the
+  company's list, kept by the owner) and `salary_rates` (one live rate per person per day) are the
+  cloud's: `CLOUD_ONLY_TABLES` refuses them from a box, which only reads them.
+- **Two writers, last write wins, for the branch's own rows.** `expenses`, `expense_templates` and
+  `salary_entries` are written by the cabinet and by the till of their branch. A box writes only its
+  own company and branch (`push-scope.ts`); a row of no branch («вся компания») is the owner's and is
+  refused from a box. A payout and its «Зарплата» expense are written in one transaction, the expense
+  first, so the FK `salary_entries.expense_id` never meets a missing parent on the other side.
+- **A company's no-branch rows go to that company only.** A row whose branch is NULL used to go to
+  every box. For `TENANT_TABLES` it goes only to the boxes of its `tenant_id` — in the pull, the
+  snapshot, `/sync/rows` and the held catch-up.
+- **A recurring month has one id on both sides.** Either side may generate a template's months
+  (lazily, on read); the row's id is uuid v3 of `template_id:YYYY-MM-01` (`generatedExpenseId`, the same
+  code in both repos), so the two make one row. A generated row nobody touched (`updated_by` and
+  `deleted_at` empty) is a default, not an edit: it never lands over a row the receiving side has, and
+  a row of ours that nobody touched gives way to any incoming edit, whatever the clocks say (guard
+  `generatedMonth`, both sync engines). On a tie the cloud keeps its copy and the box takes it.
+  `generated_through` is not written any more: a bookkeeping write would win last-write-wins over an
+  offline edit of the template.
+- `accounting_events` (who changed what) is each side's own journal and does not sync.
+
 ---
 
 ## 3. Engineering work that makes the rules true
@@ -257,6 +284,7 @@ apply failure on the side that is stricter, later, or older.
 | R10 | Stock movement ledger: immutable rows, event-derived ids, balance by sum | R + L | #109 |
 | R10 | Deduction on sale writes movements; a semi-finished good is deducted as itself | L | #112 |
 | R10 | Production act on the till: ingredients out, semi-finished good in, one transaction | L | #130 |
+| R11 | Accounting on the box: writers per table, tenant-scoped no-branch rows, one id per recurring month | R + L | 9 Dec 2026 |
 
 Until these land, the rules are enforced by review; where a rule is not yet automated, the PR
 says how it was checked.
@@ -281,5 +309,7 @@ capture trigger on one side only fails the PR. Known drift is listed in
 - [ ] Data fixes: scripted, through capture, reviewed — no raw SQL on prod or boxes.
 - [ ] Stock movements: INSERT only, id derived from the event, no FK to the source, no
       `CHECK (quantity >= 0)`, no balance stored in the row.
+- [ ] Accounting tables: the writer of each table as in R11; a generated month's id from
+      `generatedExpenseId`, never a random one.
 - [ ] Both copies of this file changed together.
 - [ ] The card comment states which rules applied and how each was verified.

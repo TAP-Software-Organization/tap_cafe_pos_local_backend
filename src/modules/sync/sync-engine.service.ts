@@ -1,3 +1,4 @@
+import { untouchedGenerated } from '../accounting/recurring';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { readdir } from 'fs/promises';
@@ -811,6 +812,16 @@ export class SyncEngineService {
     peerNode: string,
   ): Promise<'applied' | 'conflict' | 'skipped'> {
     return this.prisma.$transaction(async (tx) => {
+      // A recurring expense month generated on both sides (sync contract R11):
+      // an untouched generated row never lands over an edit or a deletion of
+      // ours; ours, untouched, takes the cloud's copy and gives way to any edit.
+      const generated = await generatedMonth((sql, ...args) => tx.$queryRawUnsafe<any[]>(sql, ...args), e);
+      if (generated === 'skip') return 'skipped';
+      if (generated === 'apply') {
+        await this.write(tx, e, peerNode);
+        return 'applied';
+      }
+
       const state = await tx.$queryRawUnsafe<any[]>(
         `SELECT updated_at, origin FROM sync_row_state WHERE table_name = $1 AND row_pk = $2`,
         e.tableName,
@@ -1267,4 +1278,37 @@ export class SyncEngineService {
     origin: r.origin,
     occurredAt: new Date(r.occurred_at),
   });
+}
+
+/**
+ * Sync contract R11, the box's half (the cloud's is `generatedMonth` in its
+ * sync-engine.service.ts): a recurring expense's month has the same id on both
+ * sides (accounting/recurring.ts), and a generated row nobody touched is a
+ * default, not an edit.
+ *  - Incoming untouched over a row we have: lands only when ours is untouched
+ *    too (the cloud's copy wins a tie, so both sides end equal); over our
+ *    edit or deletion it is skipped.
+ *  - Incoming edit over our untouched month: lands, whatever the clocks say.
+ * `null` — last-write-wins decides.
+ */
+export async function generatedMonth(
+  q: (sql: string, ...args: unknown[]) => Promise<any[]>,
+  e: OutboxEntry,
+): Promise<'skip' | 'apply' | null> {
+  if (e.tableName !== 'expenses' || e.op === 'DELETE' || !e.payload) return null;
+  const incoming = e.payload as Record<string, unknown>;
+  if (incoming.template_id == null) return null;
+  let id: unknown;
+  try {
+    id = JSON.parse(e.rowPk)?.id;
+  } catch {
+    return null;
+  }
+  if (typeof id !== 'string') return null;
+  const rows = await q(`SELECT to_jsonb(t) AS row FROM expenses t WHERE t.id::text = $1 LIMIT 1`, id);
+  const mine = rows[0]?.row ?? null;
+  if (!mine) return null;
+  if (untouchedGenerated(incoming)) return untouchedGenerated(mine) ? 'apply' : 'skip';
+  if (untouchedGenerated(mine)) return 'apply';
+  return null;
 }

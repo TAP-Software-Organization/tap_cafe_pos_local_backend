@@ -186,6 +186,12 @@ model Tenant {
 
   warehouses      Warehouse[]
   stockCategories StockCategory[]
+  expenseCategories ExpenseCategory[]
+  expenseTemplates  ExpenseTemplate[]
+  expenses          Expense[]
+  accountingEvents  AccountingEvent[]
+  salaryRates       SalaryRate[]
+  salaryEntries     SalaryEntry[]
 
   @@map("tenants")
 }
@@ -372,6 +378,10 @@ model Branch {
   debts                   Debt[]
   debtPayments            DebtPayment[]
   cashMovements           CashMovement[]
+  expenseTemplates        ExpenseTemplate[]
+  expenses                Expense[]
+  salaryRates             SalaryRate[]
+  salaryEntries           SalaryEntry[]
   shiftReconciliations    ShiftReconciliation[]
   stockCountLines         StockCountLine[]
 
@@ -2798,4 +2808,160 @@ model ShiftReconciliation {
 
   @@index([shiftId], map: "shift_reconciliations_shift_idx")
   @@map("shift_reconciliations")
+}
+
+// «Бухгалтерия» (миграция 20261210090000_accounting_on_the_box): те же таблицы,
+// что в облаке. Статьи и ставки пишет только облако; расходы, шаблоны и
+// выплаты — облако и касса этого филиала (docs/SYNC-CONTRACT.md, R11).
+model ExpenseCategory {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String    @map("tenant_id") @db.Uuid
+  /// RENT, UTILITIES, TAXES, PURCHASES, PAYROLL, OTHER у засеянных; null у своих.
+  code       String?   @db.VarChar(32)
+  /// Имя как ввели (первое из ru / tk / en); его же читает касса бокса.
+  name       String    @db.VarChar(80)
+  nameRu     String?   @map("name_ru") @db.VarChar(80)
+  /// Туркменский. Колонка `name_tk`, как её ждёт касса бокса.
+  nameTm     String?   @map("name_tk") @db.VarChar(80)
+  nameEn     String?   @map("name_en") @db.VarChar(80)
+  /// Относится к месяцу целиком: в прибыли по дням делится на дни месяца.
+  accrual    Boolean   @default(false)
+  sortOrder  Int       @default(0) @map("sort_order")
+  archivedAt DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant    Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  templates ExpenseTemplate[]
+  expenses  Expense[]
+
+  @@unique([tenantId, code], map: "expense_categories_tenant_code_key")
+  @@map("expense_categories")
+}
+
+model ExpenseTemplate {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String    @map("tenant_id") @db.Uuid
+  /// null — расход всей компании.
+  branchId         String?   @map("branch_id") @db.Uuid
+  categoryId       String    @map("category_id") @db.Uuid
+  amount           Decimal   @db.Decimal(14, 2)
+  dayOfMonth       Int       @default(1) @map("day_of_month")
+  comment          String?   @db.VarChar(500)
+  startMonth       DateTime  @map("start_month") @db.Date
+  endMonth         DateTime? @map("end_month") @db.Date
+  generatedThrough DateTime? @map("generated_through") @db.Date
+  /// Простые id: `users` синхронизируется.
+  createdBy        String?   @map("created_by") @db.Uuid
+  updatedBy        String?   @map("updated_by") @db.Uuid
+  archivedAt       DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  branch   Branch?         @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  category ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  expenses Expense[]
+
+  @@index([tenantId, branchId], map: "expense_templates_tenant_branch_idx")
+  @@map("expense_templates")
+}
+
+model Expense {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  branchId    String?   @map("branch_id") @db.Uuid
+  categoryId  String    @map("category_id") @db.Uuid
+  amount      Decimal   @db.Decimal(14, 2)
+  paidOn      DateTime  @map("paid_on") @db.Date
+  periodMonth DateTime  @map("period_month") @db.Date
+  comment     String?   @db.VarChar(500)
+  templateId  String?   @map("template_id") @db.Uuid
+  createdBy   String?   @map("created_by") @db.Uuid
+  updatedBy   String?   @map("updated_by") @db.Uuid
+  deletedBy   String?   @map("deleted_by") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant   Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  branch   Branch?          @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  category ExpenseCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  template ExpenseTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  /// The salary payout that made this expense («Бухгалтерия → Зарплата»).
+  salaryEntry SalaryEntry?
+
+  @@unique([templateId, periodMonth], map: "expenses_template_period_key")
+  @@index([tenantId, branchId, periodMonth], map: "expenses_tenant_branch_period_idx")
+  @@index([tenantId, periodMonth], map: "expenses_tenant_period_idx")
+  @@map("expenses")
+}
+
+model AccountingEvent {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId   String   @map("tenant_id") @db.Uuid
+  /// EXPENSE, TEMPLATE, CATEGORY.
+  entityType String   @map("entity_type") @db.VarChar(32)
+  entityId   String   @map("entity_id") @db.Uuid
+  /// CREATE, UPDATE, DELETE, RESTORE, ARCHIVE.
+  action     String   @db.VarChar(32)
+  actorId    String?  @map("actor_id") @db.Uuid
+  before     Json?    @db.JsonB
+  after      Json?    @db.JsonB
+  at         DateTime @default(now()) @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([tenantId, entityId, at], map: "accounting_events_entity_idx")
+  @@map("accounting_events")
+}
+
+model SalaryRate {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId      String    @map("tenant_id") @db.Uuid
+  branchId      String    @map("branch_id") @db.Uuid
+  /// users синхронизируется — простой uuid, без FK.
+  userId        String    @map("user_id") @db.Uuid
+  /// MONTHLY | HOURLY | NONE (CHECK в миграции)
+  kind          String    @db.VarChar(16)
+  amount        Decimal   @db.Decimal(14, 2)
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  comment       String?   @db.VarChar(500)
+  createdBy     String?   @map("created_by") @db.Uuid
+  deletedBy     String?   @map("deleted_by") @db.Uuid
+  deletedAt     DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([tenantId, branchId, effectiveFrom], map: "salary_rates_tenant_branch_idx")
+  @@map("salary_rates")
+}
+
+model SalaryEntry {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  branchId    String    @map("branch_id") @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  periodMonth DateTime  @map("period_month") @db.Date
+  /// PAYOUT | BONUS | DEDUCTION (CHECK в миграции)
+  kind        String    @db.VarChar(16)
+  amount      Decimal   @db.Decimal(14, 2)
+  onDate      DateTime  @map("on_date") @db.Date
+  comment     String?   @db.VarChar(500)
+  expenseId   String?   @unique(map: "salary_entries_expense_id_key") @map("expense_id") @db.Uuid
+  createdBy   String?   @map("created_by") @db.Uuid
+  deletedBy   String?   @map("deleted_by") @db.Uuid
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant  Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  branch  Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  expense Expense? @relation(fields: [expenseId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([tenantId, branchId, periodMonth], map: "salary_entries_tenant_branch_period_idx")
+  @@map("salary_entries")
 }
