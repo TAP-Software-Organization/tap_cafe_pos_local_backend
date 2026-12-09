@@ -5,6 +5,9 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -13,6 +16,8 @@ import {
   changedItem,
 } from '../realtime/order-events.service';
 import { RequestContext } from '../../common/types/request-context';
+import { KitchenScreensService } from '../realtime/kitchen-screens.service';
+import { detached } from '../../common/detached';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
 import { KitchenOrderQueryDto } from './dto/kitchen-order-query.dto';
@@ -34,6 +39,7 @@ import {
   buildTestPage,
   buildTicket,
   buildCourierTicket,
+  buildServeTicket,
   probeStatus,
   sendTicket,
 } from './escpos-printer';
@@ -153,6 +159,21 @@ interface StationJob {
   /// (card #176): it gets the paper, and its screen shows the line for
   /// reading. The main station says when it is ready.
   shared?: boolean;
+  /// Эту строку станция получила как стол раздачи (printsAll), а не как
+  /// место, где её готовят. Раздача может отметить такую строку готовой,
+  /// если у станции, которая её готовит, экрана нет — иначе «готово» на
+  /// кухне с бумажными станциями сказать было бы некому.
+  pass?: boolean;
+}
+
+/// Станция, как её видят правила печати и экрана.
+type StationMode = { id: string; ticketMode: string };
+
+/// Сколько ждать после «готово», прежде чем печатать чек подачи. Повар,
+/// нажавший «всё готово» на тикете из пяти блюд, шлёт пять запросов подряд —
+/// это один чек, а не пять.
+function serveSlipDelayMs(): number {
+  return Number(process.env.KITCHEN_SERVE_SLIP_DELAY_MS ?? 2_000);
 }
 
 /// A line as it stands after a change, for the amendment slip.
@@ -275,13 +296,304 @@ function everyLockedLine(): typeof KITCHEN_TICKET_INCLUDE {
 }
 
 @Injectable()
-export class KitchenService {
+export class KitchenService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(KitchenService.name);
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: OrderEventsService,
+    // Какие станции сейчас на живом экране. Необязателен, чтобы сервис
+    // собирался и без сокетов (юнит-тесты): тогда экранов нет, всё как было.
+    @Optional() private readonly screens?: KitchenScreensService,
   ) {}
+
+  onModuleInit(): void {
+    // Экран станции пропал — то, что он так и не взял в работу, уходит на
+    // бумагу, чтобы заказ не потерялся.
+    this.screens?.onLost((stationId) =>
+      detached(this.logger, `paper for held lines of ${stationId}`, this.printHeldFor(stationId)),
+    );
+  }
+
+  onModuleDestroy(): void {
+    for (const entry of this.serveSlipQueue.values()) clearTimeout(entry.timer);
+    this.serveSlipQueue.clear();
+  }
+
+  // ---------------------------------------------------------------------
+  // Экран вместо бумаги (9 дек 2026, как в iiko)
+  // ---------------------------------------------------------------------
+
+  /// У станции открыт экран кухни, и её бумажный тикет на новый заказ не
+  /// нужен: повар видит заказ на экране, а бумага выйдет после «готово»
+  /// чеком подачи.
+  ///
+  /// Только для станции «Принтер». «Экран» бумаги и так не получает, а
+  /// «Принтер + экран» выбран нарочно — кухне нужна бумага и с экраном.
+  /// Станция без экрана печатает как всегда: для кафе без экранов не
+  /// меняется ничего.
+  private screenTakesPaper(station: StationMode): boolean {
+    return station.ticketMode === 'PRINTER' && this.screens?.isLive(station.id) === true;
+  }
+
+  /// Готовность на этой станции отмечают с экрана: режим «Экран» или
+  /// «Принтер + экран», либо прямо сейчас открыт экран.
+  private cooksOnScreen(station: StationMode | undefined): boolean {
+    if (!station) return false;
+    return station.ticketMode !== 'PRINTER' || this.screens?.isLive(station.id) === true;
+  }
+
+  /// «Готово» на этой станции печатает чек подачи: станция работает с
+  /// экрана без бумаги — режим «Экран» или «Принтер» с открытым экраном.
+  /// «Принтер + экран» бумагу на заказ уже получил, второй лист ему не нужен.
+  private servesBySlip(station: StationMode | undefined): boolean {
+    if (!station) return false;
+    return station.ticketMode === 'SCREEN' || this.screenTakesPaper(station);
+  }
+
+  /// Строки, чей тикет не напечатан, потому что их станция была на экране:
+  /// станция → строка → когда. Если экран пропадёт, а строку так никто и не
+  /// взял, она уйдёт на бумагу ([printHeldFor]). В памяти: после перезапуска
+  /// бокса это забывается, но и экраны тогда переподключаются заново.
+  private readonly heldForScreen = new Map<string, Map<string, number>>();
+
+  private hold(stationId: string, itemIds: string[]): void {
+    const cutoff = Date.now() - KitchenService.PASS_WINDOW_MS;
+    for (const [id, lines] of this.heldForScreen) {
+      for (const [itemId, at] of lines) if (at < cutoff) lines.delete(itemId);
+      if (lines.size === 0) this.heldForScreen.delete(id);
+    }
+    const lines = this.heldForScreen.get(stationId) ?? new Map<string, number>();
+    for (const itemId of itemIds) lines.set(itemId, Date.now());
+    this.heldForScreen.set(stationId, lines);
+  }
+
+  /// Экран станции пропал: печатает обычный тикет на то, что он держал и что
+  /// повар так и не взял в работу. Строка, которую повар уже начал или
+  /// закончил на экране, известна кухне — её не печатаем. Возвращает, сколько
+  /// тикетов вышло.
+  async printHeldFor(stationId: string): Promise<number> {
+    const held = this.heldForScreen.get(stationId);
+    if (!held || held.size === 0) return 0;
+    const station = await this.prisma.kitchenStation.findUnique({ where: { id: stationId } });
+    if (!station || station.ticketMode === 'SCREEN' || !station.printerIp) {
+      this.heldForScreen.delete(stationId);
+      return 0;
+    }
+    // Экран успел вернуться — печатать нечего.
+    if (this.screenTakesPaper(station)) return 0;
+
+    const orders = await this.prisma.order.findMany({
+      where: {
+        ...this.onThePass(station.branchId),
+        items: { some: { id: { in: [...held.keys()] } } },
+      },
+      include: {
+        items: {
+          where: {
+            id: { in: [...held.keys()] },
+            cancelledAt: null,
+            kitchenStatus: 'PENDING',
+            lockedAt: { not: null },
+          },
+          include: {
+            extras: true,
+            comboSlots: { include: { options: { include: { extras: true } } } },
+          },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        },
+        table: { select: { name: true, hall: { select: { name: true } } } },
+      },
+      orderBy: { sentAt: 'asc' },
+    });
+
+    const severalHalls = await this.hasSeveralHalls(station.branchId);
+    const lang = this.langOf(station);
+    let printed = 0;
+    const done = new Set<string>();
+    for (const order of orders) {
+      if (order.items.length === 0) continue;
+      await this.fillMissingNames(order.items);
+      const routed = await this.routeToStations(order.branchId, order.items);
+      const jobs = order.items
+        .map((i) => routed.get(i.id)?.get(stationId))
+        .filter((j): j is StationJob => !!j);
+      if (jobs.length === 0) continue;
+      const where = order.table
+        ? severalHalls
+          ? `${order.table.hall.name} / ${order.table.name}`
+          : order.table.name
+        : undefined;
+      const result = await this.printTo(
+        station,
+        buildTicket({
+          paperWidth: station.paperWidth,
+          stationName: station.name,
+          orderNumber: order.orderNumber,
+          lang,
+          tableLabel: where,
+          orderType: order.orderType,
+          orderNote: order.note,
+          items: jobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
+        }),
+      );
+      if (result.success) {
+        printed += 1;
+        for (const job of jobs) done.add(job.item.id);
+        this.logger.log(
+          `Screen of "${station.name}" is gone — order #${order.orderNumber} printed on paper`,
+        );
+      } else {
+        this.logger.error(
+          `Screen of "${station.name}" is gone and order #${order.orderNumber} did not print: ${result.error}`,
+        );
+      }
+    }
+    // Что напечатано, и что уже не ждёт (взято, готово, отменено, унесено), —
+    // больше не держим. Не напечатанное из-за принтера остаётся до следующей
+    // пропажи экрана: повторять печать здесь в цикле некому.
+    const stillWaiting = new Set(
+      orders.flatMap((o) => o.items.map((i) => i.id)).filter((id) => !done.has(id)),
+    );
+    for (const itemId of [...held.keys()]) if (!stillWaiting.has(itemId)) held.delete(itemId);
+    if (held.size === 0) this.heldForScreen.delete(stationId);
+    return printed;
+  }
+
+  /// Строки, отмеченные «готово», ждут чека подачи по заказу.
+  private readonly serveSlipQueue = new Map<
+    string,
+    { items: Set<string>; timer: NodeJS.Timeout }
+  >();
+
+  /// Строка стала готовой — через короткую паузу выйдет чек подачи. Несколько
+  /// «готово» по одному заказу подряд собираются в один чек.
+  private queueServeSlip(orderId: string, itemId: string): void {
+    const entry = this.serveSlipQueue.get(orderId);
+    const items = entry?.items ?? new Set<string>();
+    if (entry) clearTimeout(entry.timer);
+    items.add(itemId);
+    const timer = setTimeout(() => {
+      this.serveSlipQueue.delete(orderId);
+      detached(this.logger, `serve slip ${orderId}`, this.printServeSlips(orderId, [...items]));
+    }, serveSlipDelayMs());
+    timer.unref();
+    this.serveSlipQueue.set(orderId, { items, timer });
+  }
+
+  /// Печатает накопленные чеки подачи сразу, не дожидаясь паузы. Для тестов
+  /// и для остановки.
+  async flushServeSlips(): Promise<number> {
+    const queued = [...this.serveSlipQueue];
+    this.serveSlipQueue.clear();
+    let printed = 0;
+    for (const [orderId, entry] of queued) {
+      clearTimeout(entry.timer);
+      printed += await this.printServeSlips(orderId, [...entry.items]);
+    }
+    return printed;
+  }
+
+  /// Чек подачи на строки заказа, которые повар отметил готовыми.
+  ///
+  /// Только для строк, чья станция работает с экрана без бумаги
+  /// ([servesBySlip]): у бумажной станции тикет уже на руках, а «Принтер +
+  /// экран» его тоже получил. Куда печатать: на принтер стола раздачи — там
+  /// заказ собирают и оттуда уносят; если раздачи с принтером нет — на
+  /// принтер самой станции. Строки бара — на принтер бара: бар отдаёт
+  /// напитки сам и на раздачу их не носят.
+  ///
+  /// Как любая печать — без гарантии: сломанный принтер не мешает кухне.
+  /// Возвращает, сколько чеков вышло.
+  async printServeSlips(orderId: string, itemIds: string[]): Promise<number> {
+    if (itemIds.length === 0) return 0;
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        items: {
+          where: { id: { in: itemIds }, kitchenStatus: 'READY', cancelledAt: null },
+          include: {
+            extras: true,
+            comboSlots: { include: { options: { include: { extras: true } } } },
+          },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        },
+        table: { select: { name: true, hall: { select: { name: true } } } },
+      },
+    });
+    if (!order || order.orderStatus === 'CANCELLED' || order.items.length === 0) return 0;
+
+    const stations = await this.prisma.kitchenStation.findMany({
+      where: { branchId: order.branchId },
+    });
+    const byId = new Map(stations.map((st) => [st.id, st]));
+    const printable = (st: (typeof stations)[number]) =>
+      st.isActive && st.ticketMode !== 'SCREEN' && !!st.printerIp;
+    const passPrinters = stations.filter((st) => st.printsAll && printable(st));
+
+    await this.fillMissingNames(order.items);
+    const routed = await this.routeToStations(order.branchId, order.items);
+    const slips = new Map<string, { jobs: StationJob[]; cooks: Set<string> }>();
+    for (const item of order.items) {
+      for (const [cookId, job] of routed.get(item.id) ?? []) {
+        if (job.shared) continue;
+        const cook = byId.get(cookId);
+        if (!cook || !this.servesBySlip(cook)) continue;
+        const own = printable(cook) ? [cook] : [];
+        const targets = cook.isBar || passPrinters.length === 0 ? own : passPrinters;
+        for (const target of targets) {
+          const slip = slips.get(target.id) ?? { jobs: [], cooks: new Set<string>() };
+          slip.jobs.push(job);
+          slip.cooks.add(cook.name);
+          slips.set(target.id, slip);
+        }
+      }
+    }
+    if (slips.size === 0) return 0;
+
+    const waiter =
+      order.orderType !== 'DELIVERY' && order.servedBy
+        ? ((
+            await this.prisma.user.findUnique({
+              where: { id: order.servedBy },
+              select: { username: true },
+            })
+          )?.username ?? null)
+        : null;
+    const where = order.table
+      ? (await this.hasSeveralHalls(order.branchId))
+        ? `${order.table.hall.name} / ${order.table.name}`
+        : order.table.name
+      : undefined;
+
+    let printed = 0;
+    for (const [targetId, slip] of slips) {
+      const target = byId.get(targetId)!;
+      const lang = this.langOf(target);
+      const result = await this.printTo(
+        target,
+        buildServeTicket({
+          paperWidth: target.paperWidth,
+          orderNumber: order.orderNumber,
+          lang,
+          tableLabel: where,
+          orderType: order.orderType,
+          waiterName: waiter,
+          readyAt: [...slip.cooks],
+          items: slip.jobs.flatMap((job) => this.kitchenLinesFor(job, lang)),
+        }),
+      );
+      if (result.success) {
+        printed += 1;
+        this.logger.log(`Serve slip for order #${order.orderNumber} printed on "${target.name}"`);
+      } else {
+        this.logger.warn(
+          `Serve slip for order #${order.orderNumber} did not reach "${target.name}": ${result.error}`,
+        );
+      }
+    }
+    return printed;
+  }
 
   /// Which stations already have a line's ticket on paper, while the line as
   /// a whole is not yet printed.
@@ -459,7 +771,9 @@ export class KitchenService {
     const stations = [...cooking, ...pass];
 
     for (const station of stations) {
-      if (station.ticketMode === 'SCREEN' || !station.printerIp) continue;
+      if (station.ticketMode === 'SCREEN' || this.screenTakesPaper(station) || !station.printerIp) {
+        continue;
+      }
       const result = await this.printTo(station, buildMoveTicket({
           stationName: station.name,
           orderNumber: order.orderNumber,
@@ -641,6 +955,14 @@ export class KitchenService {
     includeShared = false,
   ) {
     const severalHalls = await this.hasSeveralHalls(branchId);
+    const modes = new Map(
+      (
+        await this.prisma.kitchenStation.findMany({
+          where: { branchId },
+          select: { id: true, ticketMode: true },
+        })
+      ).map((st) => [st.id, st]),
+    );
     const tickets: {
       id: string;
       orderNumber: number;
@@ -680,14 +1002,27 @@ export class KitchenService {
         // Routes to no station at all — a bottle of water the kitchen never
         // sees. It is on the bill, not on this screen.
         if (!destinations) continue;
+        // Станции, которые эту строку готовят, и есть ли у кого-то из них
+        // экран, чтобы сказать «готово» самим.
+        const cooks = [...destinations].filter(([, j]) => !j.shared).map(([id]) => id);
+        const cookOnScreen = cooks.some((id) => this.cooksOnScreen(modes.get(id)));
         for (const [lineStationId, job] of destinations) {
           if (stationId && lineStationId !== stationId) continue;
+          // Экран «все станции» уже видит строку у станции, которая её
+          // готовит: копия раздачи там была бы повтором.
+          if (!stationId && job.pass) continue;
+          // Раздача отмечает готовность сама, если у станции, которая
+          // готовит, экрана нет (бумажная кухня, Lounge Bar 9 дек 2026):
+          // иначе «готово» сказать было бы некому, а экран раздачи стоял
+          // пустым — старый экран про «только для просмотра» не знает и
+          // таких строк не просил.
+          const viewOnly = job.shared === true && !(job.pass && !cookOnScreen);
           // A screen from before #176 would let a cook mark ready a line
           // another station is cooking, so it is never shown one.
-          if (job.shared && !includeShared) continue;
+          if (viewOnly && !includeShared) continue;
           items.push({
             ...this.queueLine(item, lineStationId, job.slots, linePrepMinutes(item)),
-            viewOnly: job.shared === true,
+            viewOnly,
           });
         }
       }
@@ -1001,6 +1336,12 @@ export class KitchenService {
     );
     // And for the other screens: two cooks on one station both see it taken.
     this.events.kitchenQueueChanged(ctx.branchId, item.orderId);
+    // Как в iiko: «готово» на экране — чек подачи (если станция работает с
+    // экрана без бумаги; это решает printServeSlips). Только при переходе в
+    // READY: повторное нажатие второй чек не печатает.
+    if (status === 'READY' && item.kitchenStatus !== 'READY') {
+      this.queueServeSlip(item.orderId, itemId);
+    }
     return order;
   }
 
@@ -1302,8 +1643,10 @@ export class KitchenService {
       where: { id: stationId },
     });
     // A screen station is told by its queue going quiet — the line simply
-    // leaves it. Nothing to print, and nothing wrong.
+    // leaves it. Nothing to print, and nothing wrong. Так же и станция, у
+    // которой сейчас открыт экран: тикета у неё на бумаге не было.
     if (station?.ticketMode === 'SCREEN') return;
+    if (station && this.screenTakesPaper(station)) return;
     if (!station?.printerIp) {
       this.logger.warn(
         `Station "${station?.name ?? stationId}" has no printerIp — ` +
@@ -1397,7 +1740,7 @@ export class KitchenService {
 
     let printed = 0;
     for (const station of stations) {
-      if (station.ticketMode === 'SCREEN') continue;
+      if (station.ticketMode === 'SCREEN' || this.screenTakesPaper(station)) continue;
       if (!station.printerIp) {
         this.logger.warn(
           `Station "${station.name}" has no printerIp — ` +
@@ -1462,6 +1805,7 @@ export class KitchenService {
     // As with a cancellation: a screen station sees the new quantity the next
     // time it reads its queue.
     if (station?.ticketMode === 'SCREEN') return;
+    if (station && this.screenTakesPaper(station)) return;
     if (!station?.printerIp) {
       this.logger.warn(
         `Station "${station?.name ?? stationId}" has no printerIp — ` +
@@ -1776,6 +2120,18 @@ export class KitchenService {
         continue;
       }
 
+      if (this.screenTakesPaper(station)) {
+        // У станции открыт экран кухни: повар видит заказ там, бумага выйдет
+        // после «готово» чеком подачи. Строки запоминаются — если экран
+        // пропадёт раньше, чем их возьмут, они уйдут на бумагу.
+        this.logger.log(
+          `Station "${station.name}" has a live screen — ${stationJobs.length} item(s) shown, not printed`,
+        );
+        this.hold(station.id, stationJobs.map((job) => job.item.id));
+        succeed();
+        continue;
+      }
+
       if (!station.printerIp) {
         // Counted as delivered on purpose. A station with no printer means
         // there is nowhere for this ticket to go, and holding the order back
@@ -2036,7 +2392,7 @@ export class KitchenService {
       if (destinations.size > 0) {
         for (const pass of barOnly ? [] : passIds) {
           if (!destinations.has(pass)) {
-            destinations.set(pass, { item, slots: [...item.comboSlots], shared: true });
+            destinations.set(pass, { item, slots: [...item.comboSlots], shared: true, pass: true });
           }
         }
         routed.set(item.id, destinations);
@@ -2172,6 +2528,12 @@ export class KitchenService {
         })),
       });
 
+      // Экран вместо бумаги: станция «Экран» и станция с открытым экраном.
+      if (station.ticketMode === 'SCREEN') continue;
+      if (this.screenTakesPaper(station)) {
+        this.hold(station.id, items.map((i) => i.id));
+        continue;
+      }
       if (!station.printerIp) {
         this.logger.warn(`Station "${station.name}" has no printerIp configured — skipping print`);
         continue;
