@@ -1,7 +1,10 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import {
+  ConnectedSocket,
+  MessageBody,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
@@ -10,6 +13,7 @@ import { Server, Socket } from 'socket.io';
 import { LocalBranchService } from '../../common/local-branch/local-branch.service';
 import { RequestContext } from '../../common/types/request-context';
 import { PresenceTracker } from '../staff-presence/presence-tracker.service';
+import { KitchenScreensService } from './kitchen-screens.service';
 
 /// Single-process equivalent of remote's realtime gateway (see
 /// call-waiter.md in the remote repo) — no Redis adapter needed since
@@ -31,6 +35,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     // Рабочее время (card #171): a socket signed in as a person keeps them
     // present for as long as it stays connected.
     @Optional() private readonly presence?: PresenceTracker,
+    // Какая станция у какого экрана кухни — чтобы не печатать бумагу туда,
+    // где заказ и так на экране (9 дек 2026).
+    @Optional() private readonly screens?: KitchenScreensService,
   ) {}
 
   async handleConnection(client: Socket): Promise<void> {
@@ -53,6 +60,12 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       // outside it. A screen that cannot name the branch simply does not
       // join: it will still poll, just without the nudge.
       if (client.handshake.auth?.role === 'kitchen') {
+        // Экран кухни с 1.1.3 называет свою станцию прямо при подключении.
+        // Старый экран её не называет — для него всё как было. До всякого
+        // await: экран может сменить станцию событием сразу после connect,
+        // и это более позднее слово не должно затереться рукопожатием.
+        const stationId = stationIdOf(client.handshake.auth?.stationId);
+        if (stationId) this.screens?.attach(client.id, stationId);
         try {
           const { branchId } = await this.localBranch.context();
           await client.join(kitchenRoom(branchId));
@@ -88,6 +101,19 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   handleDisconnect(client: Socket): void {
     this.presence?.socketDisconnected(client.id);
+    this.screens?.detach(client.id);
+  }
+
+  /// Повар выбрал на экране другую станцию (или «все станции» — null).
+  /// Только для сокета, который при подключении назвался экраном кухни.
+  @SubscribeMessage('kitchen-station')
+  kitchenStation(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: { stationId?: unknown } | null,
+  ): { ok: boolean } {
+    if (client.handshake.auth?.role !== 'kitchen') return { ok: false };
+    this.screens?.attach(client.id, stationIdOf(body?.stationId));
+    return { ok: true };
   }
 
   /// Push to connected staff rooms. Clients discriminate on payload.type
@@ -142,3 +168,9 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
 const PUBLIC_TABLES_ROOM = 'public:tables';
 
 const kitchenRoom = (branchId: string) => `kitchen:${branchId}`;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/// Станция, которую назвал экран, — только если это похоже на id станции.
+const stationIdOf = (value: unknown): string | null =>
+  typeof value === 'string' && UUID_RE.test(value) ? value : null;

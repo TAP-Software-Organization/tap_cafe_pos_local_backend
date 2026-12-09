@@ -93,7 +93,11 @@ describe('the pass, the courier slip and the bill QR', () => {
       expect(order.items[0].kitchenStationId).toBe(world.stationId);
     });
 
-    it('shows the pass screen every line, for looking only', async () => {
+    it('shows the pass screen every line, for looking only when its station has a screen', async () => {
+      await fixture.prisma.kitchenStation.update({
+        where: { id: world.stationId },
+        data: { ticketMode: 'BOTH' },
+      });
       await place({ orderType: 'DINE_IN', tableId: world.assignedTableId });
       const res = await api()
         .get(`/public/kitchen/queue?stationId=${passId}&includeShared=true`)
@@ -101,6 +105,16 @@ describe('the pass, the courier slip and the bill QR', () => {
       const lines = res.body.flatMap((t: { items: { viewOnly: boolean }[] }) => t.items);
       expect(lines.length).toBeGreaterThan(0);
       expect(lines.every((l: { viewOnly: boolean }) => l.viewOnly)).toBe(true);
+    });
+
+    /// Lounge Bar, 9 дек 2026: станции печатают на бумагу, экран только на
+    /// раздаче. «Готово» тогда сказать больше некому — раздача говорит сама.
+    it('lets the pass screen mark ready a dish whose station is on paper', async () => {
+      await place({ orderType: 'DINE_IN', tableId: world.assignedTableId });
+      const res = await api().get(`/public/kitchen/queue?stationId=${passId}`).expect(200);
+      const lines = res.body.flatMap((t: { items: { viewOnly: boolean }[] }) => t.items);
+      expect(lines).toHaveLength(1);
+      expect(lines[0].viewOnly).toBe(false);
     });
 
     it('a switched-off pass gets nothing', async () => {

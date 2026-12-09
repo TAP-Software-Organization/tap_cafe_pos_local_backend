@@ -184,6 +184,8 @@ const WORDS = {
   byCash: { en: 'cash', ru: 'наличными', tm: 'nagt' },
   byCard: { en: 'card', ru: 'картой', tm: 'kart bilen' },
   toRestaurant: { en: 'GIVE THE RESTAURANT', ru: 'ДАТЬ РЕСТОРАНУ', tm: 'RESTORANA BERMELI' },
+  serve: { en: '** TO SERVE **', ru: '** К ПОДАЧЕ **', tm: '** BERMELI **' },
+  readyLabel: { en: 'Ready', ru: 'Готово', tm: 'Taýýar' },
   replaces: {
     en: 'REPLACES THE EARLIER TICKET',
     ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
@@ -1273,6 +1275,46 @@ export function buildTicket(params: {
     }
   }
 
+  lines.push(KITCHEN_END);
+  return lines.join('\n');
+}
+
+/// Чек подачи — бумага, которая выходит, когда повар на экране нажал
+/// «готово» (9 дек 2026, как в iiko).
+///
+/// Станция с открытым экраном кухни не получает тикет на новый заказ: повар
+/// читает его с экрана. Бумага нужна потом — тому, кто несёт тарелку: какой
+/// заказ, куда, чей официант, что именно готово. Поэтому номер крупно, как
+/// на кухонном тикете, и та же шапка (стол или вид заказа, время), а над
+/// блюдами — «К ПОДАЧЕ» и кто приготовил.
+export function buildServeTicket(params: {
+  orderNumber: number;
+  lang: TicketLang;
+  tableLabel?: string;
+  orderType?: TicketOrderType;
+  /// Официант заказа. У доставки его нет — не печатается.
+  waiterName?: string | null;
+  /// Станции, которые это приготовили, — «Готово: Гриль».
+  readyAt?: string[];
+  items: KitchenLine[];
+  paperWidth?: number | null;
+}): string {
+  const lang = params.lang;
+  const L = layoutFor(params.paperWidth);
+  const lines = kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType);
+  // Шапка кончается чертой; «К подаче» встаёт над ней, под номером, — это
+  // первое, что отличает чек подачи от тикета на готовку.
+  const ruleLine = lines.pop()!;
+  lines.push(...tallLines(L, word('serve', lang)));
+  const waiter = clean(params.waiterName);
+  if (waiter) lines.push(...wrap(`${word('waiter', lang)}: ${waiter}`, L.width));
+  const cooks = (params.readyAt ?? []).map((n) => clean(n)).filter((n): n is string => !!n);
+  if (cooks.length > 0) {
+    lines.push(...wrap(`${word('readyLabel', lang)}: ${cooks.join(', ')}`, L.width));
+  }
+  lines.push(ruleLine);
+  lines[0] = START + ALIGN_LEFT + lines[0];
+  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
   lines.push(KITCHEN_END);
   return lines.join('\n');
 }
