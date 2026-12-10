@@ -36,21 +36,21 @@ export class StockCatalogController {
   // ----- categories -----
 
   @Get('categories')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'The groups the catalogue is sorted into' })
   categories(@CurrentContext() ctx: RequestContext, @Query('includeInactive') includeInactive?: string) {
     return this.catalog.listCategories(ctx.branchId, includeInactive === 'true');
   }
 
   @Post('categories')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Name a new group' })
   createCategory(@CurrentContext() ctx: RequestContext, @Body() dto: CreateStockCategoryDto) {
     return this.catalog.createCategory(ctx.branchId, ctx.tenantId, dto);
   }
 
   @Patch('categories/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Rename a group or move it in the list' })
   updateCategory(
     @CurrentContext() ctx: RequestContext,
@@ -61,7 +61,7 @@ export class StockCatalogController {
   }
 
   @Delete('categories/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Retire a group — its products move to «Остальные» and keep their place in it' })
   retireCategory(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.catalog.retireCategory(ctx.branchId, id);
@@ -70,28 +70,28 @@ export class StockCatalogController {
   // ----- products -----
 
   @Get('products')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Ingredients and semi-finished goods, with cost and what is on hand' })
   products(@CurrentContext() ctx: RequestContext, @Query('includeInactive') includeInactive?: string) {
     return this.catalog.listProducts(ctx.branchId, includeInactive === 'true');
   }
 
   @Get('products/:id/usage')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Where this product stands: the dishes, extras, combos and batches that take it' })
   productUsage(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.catalog.productUsage(ctx.branchId, id);
   }
 
   @Post('products')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Name a new ingredient or semi-finished good' })
   createProduct(@CurrentContext() ctx: RequestContext, @Body() dto: CreateProductDto) {
     return this.catalog.createProduct(ctx.branchId, ctx.tenantId, dto);
   }
 
   @Patch('products/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Rename it, change what it is counted in, or set its low-stock warning' })
   updateProduct(
     @CurrentContext() ctx: RequestContext,
@@ -102,14 +102,14 @@ export class StockCatalogController {
   }
 
   @Delete('products/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Retire it — the ledger keeps every movement that names it' })
   retireProduct(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.catalog.retireProduct(ctx.branchId, id);
   }
 
   @Post('products/:id/units')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'How it is bought: a case, a sack, and what that is in base units' })
   addUnit(
     @CurrentContext() ctx: RequestContext,
@@ -120,7 +120,7 @@ export class StockCatalogController {
   }
 
   @Delete('units/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Stop offering that purchase unit' })
   removeUnit(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.catalog.removeUnit(ctx.branchId, id);
@@ -129,20 +129,20 @@ export class StockCatalogController {
   // ----- suppliers and places -----
 
   @Get('suppliers')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Whose name goes on a delivery note' })
   suppliers(@CurrentContext() ctx: RequestContext) {
     return this.catalog.listSuppliers(ctx.branchId);
   }
 
   @Post('suppliers')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   createSupplier(@CurrentContext() ctx: RequestContext, @Body() dto: CreateSupplierDto) {
     return this.catalog.createSupplier(ctx.branchId, dto);
   }
 
   @Patch('suppliers/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   updateSupplier(
     @CurrentContext() ctx: RequestContext,
     @Param('id') id: string,
@@ -152,20 +152,20 @@ export class StockCatalogController {
   }
 
   @Get('places')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'The store room, the kitchen, the bar' })
   places(@CurrentContext() ctx: RequestContext) {
     return this.catalog.listPlaces(ctx.branchId);
   }
 
   @Post('places')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   createPlace(@CurrentContext() ctx: RequestContext, @Body() dto: CreateStoragePlaceDto) {
     return this.catalog.createPlace(ctx.branchId, dto);
   }
 
   @Patch('places/:id')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   updatePlace(
     @CurrentContext() ctx: RequestContext,
     @Param('id') id: string,
@@ -177,7 +177,7 @@ export class StockCatalogController {
   // ----- recipes -----
 
   @Get('recipes/:ownerKind/:ownerId')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'What one of them takes out of the store room' })
   recipe(
     @CurrentContext() ctx: RequestContext,
@@ -188,7 +188,7 @@ export class StockCatalogController {
   }
 
   @Post('recipes')
-  @RequirePermission('stock.manage', 'menu.manage')
+  @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'Replace a tech card — the whole card, never half of one' })
   setRecipe(@CurrentContext() ctx: RequestContext, @Body() dto: SetRecipeDto) {
     return this.catalog.setRecipe(ctx.branchId, dto);

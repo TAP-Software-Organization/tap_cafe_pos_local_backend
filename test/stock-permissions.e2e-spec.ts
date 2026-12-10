@@ -216,13 +216,13 @@ describe('who may do what to the store room', () => {
     expect(refused.status).toBe(403);
   });
 
-  it('an old install still runs on menu.manage until its roles are re-seeded', async () => {
-    // Every stock route answered to `menu.manage` before this card. A branch
-    // whose roles have not been updated must not find its store room locked.
-    const legacy = await userWith('LEGACY_ADMIN', ['menu.manage']);
+  /// Rasul, 11 Dec 2026: a branch admin edits the menu but does not see the
+  /// store room — menu.manage on its own no longer opens it.
+  it('menu.manage alone does not open the store room', async () => {
+    const admin = await userWith('MENU_ONLY_ADMIN', ['menu.manage']);
 
-    await as(request(server()).get('/stock/balances'), legacy).expect(200);
-    const created = await as(request(server()).post('/stock/products'), legacy).send(newProduct);
-    expect(created.status).toBe(201);
+    await as(request(server()).get('/stock/balances'), admin).expect(403);
+    const created = await as(request(server()).post('/stock/products'), admin).send(newProduct);
+    expect(created.status).toBe(403);
   });
 });

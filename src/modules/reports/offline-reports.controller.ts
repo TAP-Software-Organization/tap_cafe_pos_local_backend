@@ -166,7 +166,7 @@ export class OfflineReportsController {
   // ---------------------------------------------------------------- stock
 
   @Get('stock/balances')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Остатки по местам хранения' })
   async stockBalances(@CurrentContext() ctx: RequestContext) {
     return this.stock.balancesByPlace(ctx.branchId, await this.access.placesFor(ctx.userId, ctx.branchId));
@@ -174,7 +174,7 @@ export class OfflineReportsController {
 
   /** Every movement in a period: what it was, what caused it, who was there. */
   @Get('stock/movements')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Движения склада за период' })
   async stockMovements(
     @CurrentContext() ctx: RequestContext,
@@ -203,7 +203,7 @@ export class OfflineReportsController {
 
   /** What was thrown away, by reason — the number a fridge gets fixed over. */
   @Get('stock/waste')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Списания по причинам' })
   async stockWaste(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
     return this.stock.waste(ctx.branchId, day(from), day(to), await this.access.placesFor(ctx.userId, ctx.branchId));
@@ -211,7 +211,7 @@ export class OfflineReportsController {
 
   /** Opening, in, out and closing per product for a period (оборотная ведомость). */
   @Get('stock/turnover')
-  @RequirePermission('stock.view', 'stock.manage', 'menu.manage')
+  @RequirePermission('stock.view', 'stock.manage')
   @ApiOperation({ summary: 'Оборотная ведомость' })
   async stockTurnover(@CurrentContext() ctx: RequestContext, @Query('from') from?: string, @Query('to') to?: string) {
     return this.stock.turnover(ctx.branchId, day(from), day(to), await this.access.placesFor(ctx.userId, ctx.branchId));

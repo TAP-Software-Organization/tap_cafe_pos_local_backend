@@ -29,7 +29,8 @@ describe('offline reports (the cabinet reports on the box)', () => {
     world = await buildWorld(fixture.prisma);
     const prisma = fixture.prisma;
     await prisma.branch.update({ where: { id: world.branchId }, data: { timezone: 'Asia/Ashgabat' } });
-    for (const name of ['reports.view', 'stock.view']) {
+    // stock.view the shared fixture already gives the till role.
+    for (const name of ['reports.view']) {
       const permission = await prisma.permission.create({ data: { name, groupName: name.split('.')[0] } });
       await prisma.rolePermission.create({ data: { roleId: world.cashierCtx.roleId, permissionId: permission.id } });
     }

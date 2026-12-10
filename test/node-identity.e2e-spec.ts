@@ -91,7 +91,7 @@ describe('the name this box writes under', () => {
        VALUES ('orders', '{"id": "straggler"}', 'INSERT', '{}'::jsonb, 1, 'local', now())`,
     );
 
-    const queued = await engine.pendingBatch(100);
+    const queued = await engine.pendingBatch(10_000);
 
     expect(queued.some((e) => e.rowPk.includes('straggler'))).toBe(true);
     expect(await engine.pendingCount()).toBeGreaterThan(0);

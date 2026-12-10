@@ -78,6 +78,11 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'delivery.assign',
     'delivery.update_status',
     'iam.manage_users',
+    // The store room is its own right now: menu.manage stopped opening it
+    // (Rasul, 11 Dec 2026). The tests that walk stock hold it explicitly.
+    'stock.view',
+    'stock.move',
+    'stock.manage',
   ];
   const kitchenPermissionNames = ['kitchen.view', 'kitchen.update_status'];
   const permissions = await Promise.all(
