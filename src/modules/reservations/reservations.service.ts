@@ -15,6 +15,8 @@ import { RequestContext } from '../../common/types/request-context';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { TablesService } from '../tables/tables.service';
 import { PreordersService } from './preorders.service';
+import { OrdersService } from '../orders/orders.service';
+import { AddItemDto } from '../orders/dto/add-item.dto';
 import {
   LAST_SEATING_MINUTES,
   bookingSlotProblem,
@@ -77,7 +79,34 @@ export class ReservationsService {
     private readonly tables: TablesService,
     private readonly preorders: PreordersService,
     private readonly journal: OrderJournalService,
+    private readonly orders: OrdersService,
   ) {}
+
+  /// Предзаказ к брони с кассы: дописать блюда, снять строки. Кухня получит
+  /// их, когда гостей посадят (Расул, 10 Dec 2026).
+  async changePreorder(ctx: RequestContext, id: string, add: AddItemDto[], remove: string[]) {
+    const booking = await this.findOwned(id, ctx.branchId);
+    this.requireOpen(booking);
+    const orderId = await this.orders.changeBookingPreorder(
+      ctx,
+      {
+        status: booking.status,
+        orderId: booking.orderId,
+        customerName: booking.customerNameSnapshot ?? booking.customer?.fullName ?? null,
+        customerPhone: booking.customerPhoneSnapshot ?? booking.customer?.phone ?? null,
+        guestsCount: booking.guestsCount ?? null,
+      },
+      add,
+      remove,
+    );
+    const updated = await this.prisma.reservation.update({
+      where: { id },
+      data: { orderId },
+      include: RESERVATION_INCLUDE,
+    });
+    await this.announce(updated, 'RESERVATION_UPDATED');
+    return this.present(await this.findOwned(id, ctx.branchId));
+  }
 
   /// The book, oldest booking first. Defaults to everything from the start of
   /// today: yesterday's dinner is not what a floor is working on, and a book

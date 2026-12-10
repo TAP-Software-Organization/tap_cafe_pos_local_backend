@@ -1012,6 +1012,91 @@ export class OrdersService {
   /// Adds several items in one go. Same rules as [addItem], applied once for
   /// the batch so a tray of dishes costs one status check, one totals
   /// recalculation and one kitchen ticket.
+  /// Предзаказ к брони, набранный на кассе (Расул, 10 Dec 2026).
+  ///
+  /// Тот же вид, что у предзаказа гостя с сайта: заказ «в зал» без стола,
+  /// строки не приняты (lockedAt пусто), поэтому кухня о них не слышит, пока
+  /// гостей не посадят — тогда PreordersService отдаёт стол и отправляет
+  /// строки на кухню. `add` дописывает блюда, `remove` снимает строки по id;
+  /// предзаказ без строк отменяется. Возвращает id заказа или null.
+  async changeBookingPreorder(
+    ctx: RequestContext,
+    booking: { status: string; orderId: string | null; customerName: string | null; customerPhone: string | null; guestsCount: number | null },
+    add: AddItemDto[],
+    remove: string[],
+  ): Promise<string | null> {
+    const existing = booking.orderId
+      ? await this.prisma.order.findUnique({ where: { id: booking.orderId } })
+      : null;
+    const live =
+      existing && existing.branchId === ctx.branchId && ['PENDING', 'OPEN'].includes(existing.orderStatus)
+        ? existing
+        : null;
+    if (live?.sentAt) {
+      httpFail(400, 'The preorder is already in the kitchen — add dishes to the table order');
+    }
+    if (add.length > 0) await this.assertItemsOrderable(ctx.branchId, add);
+
+    let orderId = live?.id ?? null;
+    if (orderId && remove.length > 0) {
+      await this.prisma.orderItem.deleteMany({ where: { orderId, id: { in: remove }, lockedAt: null } });
+    }
+    if (!orderId && add.length > 0) {
+      const shift = await this.prisma.shift.findFirst({
+        where: { branchId: ctx.branchId, status: 'OPEN' },
+      });
+      if (!shift) httpFail(400, 'No open shift — open a shift before creating orders');
+      const created = await this.insertNewOrder(shift!, {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        orderType: 'DINE_IN',
+        // Не принятая бронь — ждущий заказ, как у предзаказа с сайта.
+        orderStatus: booking.status === 'PENDING' ? 'PENDING' : 'OPEN',
+        guestsCount: booking.guestsCount ?? undefined,
+        customerName: booking.customerName,
+        customerPhone: booking.customerPhone,
+        note: 'Preorder for a reservation',
+        createdBy: ctx.userId,
+        servedBy: ctx.userId,
+      });
+      orderId = created.id;
+    }
+    if (!orderId) return null;
+
+    const sort = await this.nextSort(orderId);
+    for (const [index, item] of add.entries()) {
+      const quantity = item.quantity ?? 1;
+      // acceptedAt null: строка ждёт посадки гостей, кухня её не видит.
+      if (item.itemType === 'DISH') {
+        await this.addDishItem(ctx.branchId, orderId, item, quantity, null, 1, sort + index, ctx.userId);
+      } else {
+        await this.addComboItem(ctx.branchId, orderId, item, quantity, null, 1, sort + index, ctx.userId);
+      }
+    }
+
+    const left = await this.prisma.orderItem.count({ where: { orderId, cancelledAt: null } });
+    if (left === 0) {
+      await this.prisma.order.update({
+        where: { id: orderId },
+        data: { orderStatus: 'CANCELLED', cancelledAt: new Date(), cancelledReason: 'Предзаказ снят' },
+      });
+      const gone = await this.findOwned(orderId, ctx.branchId);
+      await this.notifyOrderChanged(gone, 'ORDER_UPDATED', gone);
+      return null;
+    }
+    await this.recomputeTotals(orderId);
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    if (add.length > 0) {
+      await this.journal.recordAfter(ctx, {
+        action: 'order.items_added',
+        order: { id: updated.id, orderNumber: updated.orderNumber },
+        details: { preorder: true, items: briefItems(updated.items) },
+      });
+    }
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return orderId;
+  }
+
   async addItems(ctx: RequestContext, orderId: string, dto: AddItemsDto) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');

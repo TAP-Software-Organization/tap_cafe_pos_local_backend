@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { PreorderChangeDto } from './dto/preorder.dto';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
@@ -78,6 +79,13 @@ export class ReservationsController {
   @ApiOperation({ summary: 'The guests have arrived and are at the table' })
   seat(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.reservations.seat(ctx, id);
+  }
+
+  @Post(':id/preorder')
+  @RequirePermission('tables.set_status')
+  @ApiOperation({ summary: 'Add dishes to the booking preorder, or take lines off it; the kitchen hears at seating' })
+  changePreorder(@CurrentContext() ctx: RequestContext, @Param('id') id: string, @Body() dto: PreorderChangeDto) {
+    return this.reservations.changePreorder(ctx, id, dto.add ?? [], dto.remove ?? []);
   }
 
   @Post(':id/no-show')

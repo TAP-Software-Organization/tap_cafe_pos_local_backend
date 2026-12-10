@@ -625,4 +625,64 @@ describe('reservations', () => {
     const [card] = (await list()) as unknown as { preorderDueAt: string | null }[];
     expect(card.preorderDueAt).toBeNull();
   });
+  describe('preorder taken at the till', () => {
+    const preorder = (id: string, body: { add?: unknown[]; remove?: string[] }) =>
+      request(server())
+        .post(`/reservations/${id}/preorder`)
+        .set('Authorization', `Bearer ${token}`)
+        .send(body);
+
+    it('adds dishes to a booking and holds them till the guests sit', async () => {
+      const { body: booking } = await book({ tableId: world.assignedTableId }).expect(201);
+      const res = await preorder(booking.id, { add: [{ itemType: 'DISH', dishId: world.dishId, quantity: 2 }] }).expect(201);
+      expect(res.body.order.items).toHaveLength(1);
+      const order = await orderNow(res.body.order.id);
+      expect(order.tableId).toBeNull();
+      expect(order.sentAt).toBeNull();
+      const items = await fixture.prisma.orderItem.findMany({ where: { orderId: order.id } });
+      expect(items.every((i) => i.lockedAt === null)).toBe(true);
+
+      await request(server())
+        .post(`/reservations/${booking.id}/seat`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+      const seated = await orderNow(order.id);
+      expect(seated.tableId).toBe(world.assignedTableId);
+      expect(seated.orderStatus).toBe('SENT_TO_KITCHEN');
+    });
+
+    it('adds to the same order, takes lines off, and drops it when empty', async () => {
+      const { body: booking } = await book().expect(201);
+      const first = await preorder(booking.id, { add: [{ itemType: 'DISH', dishId: world.dishId }] }).expect(201);
+      const second = await preorder(booking.id, { add: [{ itemType: 'DISH', dishId: world.altDishId, quantity: 3 }] }).expect(201);
+      expect(second.body.order.id).toBe(first.body.order.id);
+      expect(second.body.order.items).toHaveLength(2);
+
+      const firstLine = first.body.order.items[0].id;
+      const third = await preorder(booking.id, { remove: [firstLine] }).expect(201);
+      expect(third.body.order.items).toHaveLength(1);
+
+      const off = await preorder(booking.id, { remove: [third.body.order.items[0].id] }).expect(201);
+      expect(off.body.order).toBeNull();
+      expect((await orderNow(first.body.order.id)).orderStatus).toBe('CANCELLED');
+    });
+
+    it('adds to a preorder that came from the website', async () => {
+      const { booking, order } = await arriveWithPreorder();
+      const res = await preorder(booking.id, { add: [{ itemType: 'DISH', dishId: world.altDishId }] }).expect(201);
+      expect(res.body.order.id).toBe(order.id);
+      expect(res.body.order.items).toHaveLength(2);
+    });
+
+    it('cancels the food with the booking', async () => {
+      const { body: booking } = await book().expect(201);
+      const res = await preorder(booking.id, { add: [{ itemType: 'DISH', dishId: world.dishId }] }).expect(201);
+      await request(server())
+        .post(`/reservations/${booking.id}/cancel`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ reason: 'x' })
+        .expect(201);
+      expect((await orderNow(res.body.order.id)).orderStatus).toBe('CANCELLED');
+    });
+  });
 });
