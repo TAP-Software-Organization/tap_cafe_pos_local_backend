@@ -71,4 +71,44 @@ describe('telling the waiter their order moved', () => {
     );
     expect(withOrder).toBeDefined();
   });
+  /// Rasul, 10 Dec 2026: a table the till opened has no waiter on it, and
+  /// «готово» used to reach nobody. Now every waiter on the floor hears it.
+  const cookUp = async (tableId: string, as: TestWorld['cashierCtx']) => {
+    const orderId = await orderAs(as, {
+      orderType: 'DINE_IN',
+      tableId,
+      items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }],
+    });
+    const token = fixture.tokenFor(as);
+    await request(server())
+      .post(`/orders/${orderId}/send-to-kitchen`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(201);
+    const item = await fixture.prisma.orderItem.findFirstOrThrow({ where: { orderId } });
+    pushed = [];
+    await request(server())
+      .patch(`/kitchen/items/${item.id}/status`)
+      .set('Authorization', `Bearer ${fixture.tokenFor(world.kitchenCtx)}`)
+      .send({ status: 'READY' })
+      .expect(200);
+    return pushed.filter((p) => (p.payload as { type?: string }).type === 'ORDER_ITEM_READY');
+  };
+
+  it('tells every waiter a dish is up on a table nobody is assigned to', async () => {
+    const ready = await cookUp(world.otherTableId, world.cashierCtx);
+    expect(ready.some((p) => p.ids.includes(world.waiterCtx.userId))).toBe(true);
+  });
+
+  it('keeps it to the table waiter when the table has one', async () => {
+    const other = await fixture.prisma.user.create({
+      data: { tenantId: world.tenantId, username: 'Other waiter', phone: `+9936${Date.now() % 10000000}` },
+    });
+    const role = await fixture.prisma.role.findFirstOrThrow({ where: { name: 'WAITER' } });
+    await fixture.prisma.userRole.create({
+      data: { userId: other.id, roleId: role.id, branchId: world.branchId, isActive: true },
+    });
+    const ready = await cookUp(world.assignedTableId, world.cashierCtx);
+    expect(ready.some((p) => p.ids.includes(world.waiterCtx.userId))).toBe(true);
+    expect(ready.some((p) => p.ids.includes(other.id))).toBe(false);
+  });
 });

@@ -118,9 +118,29 @@ export class OrderEventsService {
       })
     ).map((r) => r.userId);
 
+    // «Готово» должен услышать тот, кто понесёт блюдо (Расул, 10 Dec 2026).
+    // Стол без закреплённого официанта — заказ открыла касса, а не официант, —
+    // оставлял «готово» без адресата, и блюдо остывало на раздаче. Тогда его
+    // слышат все официанты филиала: кто свободен, тот и идёт.
+    const floorWaiterIds =
+      type === 'ORDER_ITEM_READY' && assignedWaiterIds.length === 0
+        ? (
+            await this.prisma.userRole.findMany({
+              where: {
+                branchId: order.branchId,
+                isActive: true,
+                role: { isActive: true, name: 'WAITER' },
+                user: { isActive: true },
+              },
+              select: { userId: true },
+            })
+          ).map((r) => r.userId)
+        : [];
+
     const recipientIds = [
       ...new Set([
         ...assignedWaiterIds,
+        ...floorWaiterIds,
         ...deskStaffIds,
         // The person actually working this order, whoever that is.
         ...[order.servedBy, order.createdBy].filter(
