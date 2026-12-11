@@ -57,13 +57,48 @@ describe('joining tables', () => {
     );
   });
 
-  it('will not join a table that still has a bill', async () => {
-    await order(world.otherTableId).expect(201);
+  // Rasul, 11 Dec 2026: «объединение столов если даже стол занят или
+  // забронирован». The bill comes along as a bill of its own.
+  it('joins a busy table and brings its bill to the head as a separate bill', async () => {
+    const theirs = (await order(world.otherTableId).expect(201)).body;
 
-    const res = await join(world.assignedTableId, [world.otherTableId]).expect(400);
+    await join(world.assignedTableId, [world.otherTableId]).expect(201);
 
-    expect(res.body.message).toContain('open bill');
-    expect((await table(world.otherTableId)).parentTableId).toBeNull();
+    expect((await table(world.otherTableId)).parentTableId).toBe(world.assignedTableId);
+    const moved = await fixture.prisma.order.findUniqueOrThrow({ where: { id: theirs.id } });
+    expect(moved.tableId).toBe(world.assignedTableId);
+    // The head had no bill: the moved one becomes the party's bill.
+    expect(moved.splitFromOrderId).toBeNull();
+  });
+
+  it('keeps two busy tables\' bills apart when they join', async () => {
+    const head = (await order(world.assignedTableId).expect(201)).body;
+    const theirs = (await order(world.otherTableId).expect(201)).body;
+
+    await join(world.assignedTableId, [world.otherTableId]).expect(201);
+
+    const moved = await fixture.prisma.order.findUniqueOrThrow({ where: { id: theirs.id } });
+    expect(moved.tableId).toBe(world.assignedTableId);
+    expect(moved.splitFromOrderId).toBe(head.id);
+    const kept = await fixture.prisma.order.findUniqueOrThrow({ where: { id: head.id } });
+    expect(Number(kept.total)).toBeGreaterThan(0);
+    expect(kept.splitFromOrderId).toBeNull();
+  });
+
+  it('joins a table held by a booking', async () => {
+    await fixture.prisma.reservation.create({
+      data: {
+        branchId: world.branchId,
+        tableId: world.otherTableId,
+        customerNameSnapshot: 'Guest',
+        customerPhoneSnapshot: '+99365000000',
+        reservedFor: new Date(Date.now() + 30 * 60_000),
+        status: 'CONFIRMED',
+      },
+    });
+
+    await join(world.assignedTableId, [world.otherTableId]).expect(201);
+    expect((await table(world.otherTableId)).parentTableId).toBe(world.assignedTableId);
   });
 
   it('will not join a table from another hall', async () => {

@@ -1883,14 +1883,26 @@ export class OrdersService {
   /// стол больше не отказ: переехавший заказ встаёт рядом с его счётом
   /// отделённым (`split_from_order_id`), как при делении. Автоуслуги — нового
   /// места (см. [reseatAutoServices]).
-  async moveToTable(ctx: RequestContext, orderId: string, dto: MoveOrderDto) {
+  ///
+  /// [joining]: the move is part of pushing tables together (Rasul, 11 Dec
+  /// 2026 — «объединение столов если даже стол занят или забронирован»). The
+  /// person joining the tables decided where the party sits, so neither the
+  /// waiter's section nor a booking hold on the head stops it.
+  async moveToTable(
+    ctx: RequestContext,
+    orderId: string,
+    dto: MoveOrderDto,
+    opts: { joining?: boolean } = {},
+  ) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed');
     const fromTable = order.orderType === 'DINE_IN' && !!order.tableId;
     // A waiter may move their own tables' guests; where those guests end up
     // may well be another waiter's section, which is what actually happens
     // when a party moves. An order with no table is the cashier's to seat.
-    await this.assertWaiterAssignedToOrderTable(ctx, fromTable ? order.tableId : null);
+    if (!opts.joining) {
+      await this.assertWaiterAssignedToOrderTable(ctx, fromTable ? order.tableId : null);
+    }
 
     if (!fromTable) {
       // Заказ без стола садится за стол: доставка уходит из счёта, услуги
@@ -1937,7 +1949,11 @@ export class OrdersService {
     // к ним ничего у брони не отнимает.
     const hold = main
       ? null
-      : await this.assertBookable(ctx, target!.id, dto.overrideBookingHold === true);
+      : await this.assertBookable(
+          ctx,
+          target!.id,
+          dto.overrideBookingHold === true || opts.joining === true,
+        );
 
     const fromName = fromTable
       ? (

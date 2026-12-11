@@ -5,7 +5,7 @@ import { ArrayMaxSize, ArrayMinSize, IsArray, IsOptional, IsUUID } from 'class-v
 export class JoinTablesDto {
   @ApiProperty({
     type: [String],
-    description: 'Tables to join to this one. They must be free and in the same hall.',
+    description: 'Tables to join to this one, in the same hall. A live bill at one of them moves to this table as a separate bill.',
   })
   @IsArray()
   @ArrayMinSize(1)

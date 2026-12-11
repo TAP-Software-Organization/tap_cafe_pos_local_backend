@@ -1,3 +1,4 @@
+import { ModuleRef } from '@nestjs/core';
 import { OrderJournalService } from '../order-journal/order-journal.service';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
@@ -119,6 +120,7 @@ export class TablesService {
     private readonly prisma: PrismaService,
     private readonly realtime: RealtimeGateway,
     private readonly journal: OrderJournalService,
+    private readonly moduleRef: ModuleRef,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -301,31 +303,46 @@ export class TablesService {
       if (carries > 0) {
         httpFail(400, `"${table.name}" already has tables joined to it`);
       }
-      // Money is the reason this is refused rather than merged: a live bill
-      // belongs to the people sitting there, and moving it into someone
-      // else's banquet is a decision no button should make quietly.
-      const live = await this.prisma.order.count({
-        where: {
-          tableId: id,
-          orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] },
-        },
-      });
-      if (live > 0) {
-        httpFail(400, `"${table.name}" still has an open bill — settle it first`);
+    }
+
+    // Rasul, 11 Dec 2026: busy and booked tables join too. A live bill at a
+    // table that joins moves to the head as a bill of its own — beside the
+    // head's, never into it — so nobody's money is mixed with anybody's and
+    // the cashier still settles each party apart. Done before the join: a
+    // move refuses a target that is itself joined, and the head never is.
+    const live = await this.prisma.order.findMany({
+      where: {
+        tableId: { in: ids },
+        orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] },
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    if (live.length > 0) {
+      // Loaded here, not at the top: orders.service imports this file, and a
+      // static import both ways leaves one of the two undefined at boot.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { OrdersService } = require('../orders/orders.service') as typeof import('../orders/orders.service');
+      const orders = this.moduleRef.get(OrdersService, { strict: false });
+      for (const order of live) {
+        await orders.moveToTable(ctx, order.id, { tableId: headId }, { joining: true });
       }
     }
+    // The head may have been free a moment ago; with a bill moved onto it the
+    // party is sitting, and the joined tables take that state below.
+    const headNow = live.length > 0 ? await this.findOwnedTable(headId, ctx.branchId) : head;
 
     await this.prisma.diningTable.updateMany({
       where: { id: { in: ids } },
       // A joined table takes the head's state: the party is sitting at all of
       // them, whatever the floor plan said a minute ago.
-      data: { parentTableId: headId, status: head.status },
+      data: { parentTableId: headId, status: headNow.status },
     });
-    for (const id of ids) this.realtime.notifyTableStatus(id, head.status);
-    this.realtime.notifyTableStatus(headId, head.status);
+    for (const id of ids) this.realtime.notifyTableStatus(id, headNow.status);
+    this.realtime.notifyTableStatus(headId, headNow.status);
     await this.journal.recordAfter(ctx, {
       action: 'tables.joined',
-      details: { head: head.name, headId, tableIds: ids },
+      details: { head: head.name, headId, tableIds: ids, movedOrders: live.length },
     });
 
     return this.tableWithJoined(headId);
