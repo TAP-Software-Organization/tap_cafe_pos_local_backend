@@ -22,6 +22,11 @@ export interface ShiftDrawer {
   expenses: string;
   salaryAdvances: string;
   cashOut: string;
+  /// Переводы между кассами (11 дек 2026): отдано из ящика (ждёт или
+  /// принято) и принято в ящик в эту смену. Поля добавлены — касса, которая
+  /// их не знает, читает ящик как раньше: ожидаемые наличные уже их учли.
+  transfersOut: string;
+  transfersIn: string;
   /// opening + payments − refunds + debts repaid + cash in − expenses −
   /// advances − cash out.
   expectedCash: string;
@@ -59,7 +64,7 @@ export class ShiftDrawerService {
     const window = { gte: shift.openedAt, lte: until };
     // Four grouped queries for the whole drawer, whatever the methods —
     // never one per method.
-    const [payments, refunds, debts, moves] = await Promise.all([
+    const [payments, refunds, debts, moves, tOut, tIn] = await Promise.all([
       db.orderPayment.groupBy({
         by: ['type'],
         where: { shiftId: shift.id, status: 'CAPTURED', refundOf: null },
@@ -85,6 +90,14 @@ export class ShiftDrawerService {
         where: { shiftId: shift.id },
         _sum: { amount: true },
       }),
+      db.cashTransfer.aggregate({
+        where: { fromShiftId: shift.id, fromDeskId: null, status: { in: ['PENDING', 'ACCEPTED'] } },
+        _sum: { amount: true },
+      }),
+      db.cashTransfer.aggregate({
+        where: { toShiftId: shift.id, toDeskId: null, status: 'ACCEPTED' },
+        _sum: { amount: true },
+      }),
     ]);
     type Row = { type: string; _sum: { amount: Prisma.Decimal | null } };
     const of = (rows: Row[], type: string) =>
@@ -103,6 +116,8 @@ export class ShiftDrawerService {
     const expenses = kind('EXPENSE');
     const salaryAdvances = kind('SALARY_ADVANCE');
     const cashOut = kind('CASH_OUT');
+    const transfersOut = tOut._sum.amount ?? ZERO;
+    const transfersIn = tIn._sum.amount ?? ZERO;
     const expected = opening
       .add(cashPayments)
       .sub(cashRefunds)
@@ -110,7 +125,9 @@ export class ShiftDrawerService {
       .add(cashIn)
       .sub(expenses)
       .sub(salaryAdvances)
-      .sub(cashOut);
+      .sub(cashOut)
+      .sub(transfersOut)
+      .add(transfersIn);
     const cardPayments = of(payments as Row[], 'CARD');
     const cardRefunds = of(refunds as Row[], 'CARD');
     const debtRepaidCard = of(debts as Row[], 'CARD');
@@ -125,6 +142,8 @@ export class ShiftDrawerService {
       expenses: expenses.toFixed(2),
       salaryAdvances: salaryAdvances.toFixed(2),
       cashOut: cashOut.toFixed(2),
+      transfersOut: transfersOut.toFixed(2),
+      transfersIn: transfersIn.toFixed(2),
       expectedCash: expected.toFixed(2),
       cardPayments: cardPayments.toFixed(2),
       cardRefunds: cardRefunds.toFixed(2),

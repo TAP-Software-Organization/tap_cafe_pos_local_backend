@@ -184,8 +184,8 @@ model Tenant {
   orders    Order[]
   userRoles UserRole[]
 
-  warehouses      Warehouse[]
-  stockCategories StockCategory[]
+  warehouses        Warehouse[]
+  stockCategories   StockCategory[]
   expenseCategories ExpenseCategory[]
   expenseTemplates  ExpenseTemplate[]
   expenses          Expense[]
@@ -200,24 +200,24 @@ model Tenant {
 /// (rather than folded into a config file) so the schema stays byte-for-byte
 /// compatible with remote's Branch model for whenever sync starts.
 model Branch {
-  id                      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId                String  @map("tenant_id") @db.Uuid
+  id                      String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId                String     @map("tenant_id") @db.Uuid
   /// A cafe sells; a warehouse only keeps and hands out (card #138).
   kind                    BranchKind @default(CAFE)
-  name                    String  @db.VarChar(250)
-  address                 String? @db.VarChar(250)
+  name                    String     @db.VarChar(250)
+  address                 String?    @db.VarChar(250)
   latitude                Float?
   longitude               Float?
-  phone                   String? @db.VarChar(20)
-  isActive                Boolean @default(true) @map("is_active")
-  allowMixedPayments      Boolean @default(true) @map("allow_mixed_payments")
-  takeawayEnabled         Boolean @default(true) @map("takeaway_enabled")
-  deliveryEnabled         Boolean @default(false) @map("delivery_enabled")
-  serviceTaxPercent       Float?  @map("service_tax_percent")
+  phone                   String?    @db.VarChar(20)
+  isActive                Boolean    @default(true) @map("is_active")
+  allowMixedPayments      Boolean    @default(true) @map("allow_mixed_payments")
+  takeawayEnabled         Boolean    @default(true) @map("takeaway_enabled")
+  deliveryEnabled         Boolean    @default(false) @map("delivery_enabled")
+  serviceTaxPercent       Float?     @map("service_tax_percent")
   /// Upper bound on the total promotion discount per order, as a percent of
   /// the order subtotal. 100 = no extra cap (discount still can't exceed the
   /// subtotal). Lower it (e.g. 80) to stop overlapping promos gutting a bill.
-  maxOrderDiscountPercent Int     @default(100) @map("max_order_discount_percent")
+  maxOrderDiscountPercent Int        @default(100) @map("max_order_discount_percent")
 
   /// What holding a table costs the guest. Charged once per booking, on top
   /// of the food and never discounted. 0 turns it off.
@@ -275,7 +275,7 @@ model Branch {
   /// 0 — после кухни отменяет только администратор. Доставки окно не держит:
   /// «клиент не взял заказ» выясняется через час, а не через пять минут.
   /// Парная миграция 20261204130000_kitchen_cancel_window в облаке.
-  kitchenCancelMinutes Int @default(5) @map("kitchen_cancel_minutes")
+  kitchenCancelMinutes Int      @default(5) @map("kitchen_cancel_minutes")
   /// «На проверке»: скидки от этой суммы видит администратор; пусто — каждую
   /// ручную. Пишет кабинет, читают бокс и кабинет. Парная миграция
   /// 20261208120000_review_discount_from (облако держит её в HELD_COLUMNS).
@@ -378,6 +378,8 @@ model Branch {
   debts                   Debt[]
   debtPayments            DebtPayment[]
   cashMovements           CashMovement[]
+  cashDesks               CashDesk[]
+  cashTransfers           CashTransfer[]
   expenseTemplates        ExpenseTemplate[]
   expenses                Expense[]
   salaryRates             SalaryRate[]
@@ -389,13 +391,13 @@ model Branch {
   stockCategories StockCategory[]
   warehouseAccess WarehouseAccess[]
 
-  pageSettings BranchPageSettings?
-
-  @@map("branches")
+  pageSettings    BranchPageSettings?
   /// Ведёт ли этот филиал склад. Выключено по умолчанию: правило «блюдо без
   /// техкарты не бывает» осмысленно только там, где склад и правда ведут.
-  stockEnabled         Boolean   @default(false) @map("stock_enabled")
+  stockEnabled    Boolean             @default(false) @map("stock_enabled")
   receiptPrinters ReceiptPrinter[]
+
+  @@map("branches")
 }
 
 model User {
@@ -436,12 +438,12 @@ model User {
   auditLogs                     AuditLog[]
   notifications                 Notification[]
 
-  storagePlacesResponsible StoragePlace[]       @relation("StoragePlaceResponsible")
-  supplyInvoicesCreated    SupplyInvoice[]      @relation("SupplyInvoiceAuthor")
-  productionActsCreated    ProductionAct[]      @relation("ProductionAuthor")
-  stockMovementsCreated    StockMovement[]      @relation("StockMovementAuthor")
-  stockCountsCreated       StockCount[]         @relation("StockCountAuthor")
-  stockCountsPosted        StockCount[]         @relation("StockCountPoster")
+  storagePlacesResponsible StoragePlace[]  @relation("StoragePlaceResponsible")
+  supplyInvoicesCreated    SupplyInvoice[] @relation("SupplyInvoiceAuthor")
+  productionActsCreated    ProductionAct[] @relation("ProductionAuthor")
+  stockMovementsCreated    StockMovement[] @relation("StockMovementAuthor")
+  stockCountsCreated       StockCount[]    @relation("StockCountAuthor")
+  stockCountsPosted        StockCount[]    @relation("StockCountPoster")
 
   warehouseAccess WarehouseAccess[] @relation("WarehouseAccessUser")
 
@@ -463,15 +465,15 @@ model OtpCode {
 }
 
 model RefreshToken {
-  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId    String   @map("user_id") @db.Uuid
-  tokenHash String   @unique @map("token_hash") @db.VarChar(255)
-  expiresAt DateTime @map("expires_at") @db.Timestamptz(6)
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(255)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
   /// Когда по этой строке уже выдали следующую пару. Строка при этом не
   /// удаляется: ответ мог не доехать до телефона, и тогда предъявить её
   /// можно ещё раз — см. AuthService.refresh.
   replacedAt DateTime? @map("replaced_at") @db.Timestamptz(6)
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -647,18 +649,18 @@ model Category {
   nameRu           String? @map("name_ru") @db.VarChar(50)
   nameTm           String? @map("name_tm") @db.VarChar(50)
   nameTr           String? @map("name_tr") @db.VarChar(50)
-  
+
   /// Папка «Другие», которую завёл сам код: в неё уходит всё, что не
   /// разложили руками, когда в меню появилась первая папка. Признаком, а
   /// не именем — иначе переименованная папка превращается во вторую.
-  isAutoFolder     Boolean @default(false) @map("is_auto_folder")
-  sortOrder        Int     @default(0) @map("sort_order")
-  isActive         Boolean @default(true) @map("is_active")
+  isAutoFolder Boolean @default(false) @map("is_auto_folder")
+  sortOrder    Int     @default(0) @map("sort_order")
+  isActive     Boolean @default(true) @map("is_active")
 
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  imageWide Image?            @relation("CategoryImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
+  imageWide        Image?            @relation("CategoryImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   parentCategory   Category?         @relation("CategoryParent", fields: [parentCategoryId], references: [id], onDelete: SetNull)
   childCategories  Category[]        @relation("CategoryParent")
   dishCategories   DishCategory[]
@@ -751,7 +753,7 @@ model Dish {
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image                     Image?                     @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  imageWide Image?            @relation("DishImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
+  imageWide                 Image?                     @relation("DishImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   kitchenStation            KitchenStation             @relation(fields: [kitchenStationId], references: [id], onDelete: Restrict)
   dishCategories            DishCategory[]
   dishesExtras              DishExtra[]
@@ -848,7 +850,7 @@ model Combo {
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   image            Image?            @relation(fields: [imageId], references: [id], onDelete: SetNull)
-  imageWide Image?            @relation("ComboImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
+  imageWide        Image?            @relation("ComboImageWide", fields: [imageWideId], references: [id], onDelete: SetNull)
   slots            ComboSlot[]
   orderItems       OrderItem[]
   comboCategories  ComboCategory[]
@@ -907,33 +909,33 @@ model ComboSlotOption {
 }
 
 model KitchenStation {
-  id          String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId    String            @map("branch_id") @db.Uuid
-  name        String            @db.VarChar(50)
-  printerIp   String?           @map("printer_ip") @db.VarChar(50)
-  printerPort Int               @default(9100) @map("printer_port")
-  isActive    Boolean           @default(true) @map("is_active")
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String            @map("branch_id") @db.Uuid
+  name         String            @db.VarChar(50)
+  printerIp    String?           @map("printer_ip") @db.VarChar(50)
+  printerPort  Int               @default(9100) @map("printer_port")
+  isActive     Boolean           @default(true) @map("is_active")
   /// What language this station's tickets print in. Per station, not per
   /// branch: the bar and the kitchen can be staffed by different people.
-  language    String            @default("en") @map("language") @db.VarChar(2)
+  language     String            @default("en") @map("language") @db.VarChar(2)
   /// Where this station's tickets go. A kitchen with a printer takes paper; a
   /// kitchen with a tablet takes them on screen and answers back — accepted,
   /// cooking, ready. BOTH is for a screen kitchen that wants paper as well,
   /// so a tablet that dies mid-service does not take the orders with it.
-  ticketMode  KitchenTicketMode @default(PRINTER) @map("ticket_mode")
+  ticketMode   KitchenTicketMode @default(PRINTER) @map("ticket_mode")
   /// Paper the printer takes, in mm: 80 (48 columns) or 58 (32). Anything
   /// else prints as 80.
-  paperWidth  Int               @default(80) @map("paper_width") @db.SmallInt
+  paperWidth   Int               @default(80) @map("paper_width") @db.SmallInt
   /// Make of the printer: 'xprinter' or 'zywell' — they number code pages
   /// differently. Anything else prints as xprinter.
-  printerModel String           @default("xprinter") @map("printer_model") @db.VarChar(16)
+  printerModel String            @default("xprinter") @map("printer_model") @db.VarChar(16)
   /// Стол раздачи: получает каждое блюдо заказа, где бы оно ни готовилось —
   /// там заказ собирают целиком. Для повара на раздаче строки только для
   /// просмотра: готовность отмечает станция, которая готовит.
-  printsAll    Boolean          @default(false) @map("prints_all")
+  printsAll    Boolean           @default(false) @map("prints_all")
   /// Бар: напитки отдаёт сам, поэтому строки, которые готовит только он, не
   /// печатаются на столе раздачи.
-  isBar        Boolean          @default(false) @map("is_bar")
+  isBar        Boolean           @default(false) @map("is_bar")
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]
@@ -981,67 +983,67 @@ model Shift {
 }
 
 model Order {
-  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  tenantId         String        @map("tenant_id") @db.Uuid
-  branchId         String        @map("branch_id") @db.Uuid
-  shiftId          String?       @map("shift_id") @db.Uuid
-  tableId          String?       @map("table_id") @db.Uuid
-  orderNumber      Int           @map("order_number")
-  orderType        OrderType     @map("order_type")
-  orderStatus      OrderStatus   @default(OPEN) @map("order_status")
-  guestsCount      Int?          @map("guests_count")
-  customerName     String?       @map("customer_name") @db.VarChar(50)
-  customerPhone    String?       @map("customer_phone") @db.VarChar(20)
+  id                  String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId            String        @map("tenant_id") @db.Uuid
+  branchId            String        @map("branch_id") @db.Uuid
+  shiftId             String?       @map("shift_id") @db.Uuid
+  tableId             String?       @map("table_id") @db.Uuid
+  orderNumber         Int           @map("order_number")
+  orderType           OrderType     @map("order_type")
+  orderStatus         OrderStatus   @default(OPEN) @map("order_status")
+  guestsCount         Int?          @map("guests_count")
+  customerName        String?       @map("customer_name") @db.VarChar(50)
+  customerPhone       String?       @map("customer_phone") @db.VarChar(20)
   /// Where a DELIVERY order is going. Required for DELIVERY, null otherwise —
   /// a courier needs somewhere to take it.
-  deliveryAddress  String?       @map("delivery_address") @db.VarChar(250)
+  deliveryAddress     String?       @map("delivery_address") @db.VarChar(250)
   /// What the guest is charged for the delivery itself. Counted into the
   /// total alongside the service charge.
-  deliveryFee      Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
+  deliveryFee         Decimal       @default(0) @map("delivery_fee") @db.Decimal(10, 2)
   /// Цена поездки, которую кассир поставил руками для этого заказа. Пусто —
   /// цену назначает филиал, и пересчёт читает её заново (порог бесплатной
   /// доставки). `deliveryFee` держит ту цену, которую платят, в обоих случаях.
-  deliveryFeeOverride Decimal?   @map("delivery_fee_override") @db.Decimal(10, 2)
+  deliveryFeeOverride Decimal?      @map("delivery_fee_override") @db.Decimal(10, 2)
   /// What this order was charged for holding the table, snapshotted the way
   /// the delivery fee is: the branch's price can change tomorrow and a bill
   /// printed today must not change with it.
-  bookingFee       Decimal       @default(0) @map("booking_fee") @db.Decimal(10, 2)
+  bookingFee          Decimal       @default(0) @map("booking_fee") @db.Decimal(10, 2)
   /// The booking it was charged for, so a second trip to the same table
   /// inside one booking is not charged twice. No foreign key on purpose —
   /// sync applies rows with triggers off and in no guaranteed order, and a
   /// booking that has not landed yet must not refuse the order naming it.
-  reservationId    String?       @map("reservation_id") @db.Uuid
+  reservationId       String?       @map("reservation_id") @db.Uuid
   /// Where the courier is actually going, when the guest dropped a pin rather
   /// than only typing an address.
-  deliveryLat      Float?        @map("delivery_lat")
-  deliveryLng      Float?        @map("delivery_lng")
-  deliveryNote     String?       @map("delivery_note") @db.VarChar(250)
+  deliveryLat         Float?        @map("delivery_lat")
+  deliveryLng         Float?        @map("delivery_lng")
+  deliveryNote        String?       @map("delivery_note") @db.VarChar(250)
   /// C-11: the rest of the address, in parts (remote parity).
-  deliveryEntrance String?       @map("delivery_entrance") @db.VarChar(20)
-  deliveryFloor    String?       @map("delivery_floor") @db.VarChar(20)
-  deliveryFlat     String?       @map("delivery_flat") @db.VarChar(20)
+  deliveryEntrance    String?       @map("delivery_entrance") @db.VarChar(20)
+  deliveryFloor       String?       @map("delivery_floor") @db.VarChar(20)
+  deliveryFlat        String?       @map("delivery_flat") @db.VarChar(20)
   /// W-011: the number guests and couriers see (#1042), per branch.
-  publicNumber     Int?          @map("public_number")
+  publicNumber        Int?          @map("public_number")
   /// When the cafe expects the order to be ready or delivered.
-  estimatedAt      DateTime?     @map("estimated_at") @db.Timestamptz(6)
+  estimatedAt         DateTime?     @map("estimated_at") @db.Timestamptz(6)
   /// The time the order is to be ready by («к 18:30») — at a table, to take
   /// away or for delivery; null = as soon as
   /// possible. The kitchen hears 30 minutes before it, not when it is taken.
-  scheduledFor     DateTime?     @map("scheduled_for") @db.Timestamptz(6)
+  scheduledFor        DateTime?     @map("scheduled_for") @db.Timestamptz(6)
   /// The bill this one was split off (#split, 7 Dec 2026). A split-off bill
   /// stays at the same table beside the main one; only main bills (null here)
   /// hold the table's one-open-order slot.
-  splitFromOrderId String?       @map("split_from_order_id") @db.Uuid
+  splitFromOrderId    String?       @map("split_from_order_id") @db.Uuid
   /// An order-level discount, distinct from discountTotal, which is the money
   /// that promotions and this discount together took off.
-  discountType     DiscountType? @map("discount_type")
-  discountValue    Decimal?      @map("discount_value") @db.Decimal(10, 2)
-  subtotal         Decimal       @default(0) @db.Decimal(10, 2)
-  discountTotal    Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
-  taxPercent       Float?        @map("tax_percent")
-  taxTotal         Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
-  total            Decimal       @default(0) @db.Decimal(10, 2)
-  amountPaid       Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
+  discountType        DiscountType? @map("discount_type")
+  discountValue       Decimal?      @map("discount_value") @db.Decimal(10, 2)
+  subtotal            Decimal       @default(0) @db.Decimal(10, 2)
+  discountTotal       Decimal       @default(0) @map("discount_total") @db.Decimal(10, 2)
+  taxPercent          Float?        @map("tax_percent")
+  taxTotal            Decimal       @default(0) @map("tax_total") @db.Decimal(10, 2)
+  total               Decimal       @default(0) @db.Decimal(10, 2)
+  amountPaid          Decimal       @default(0) @map("amount_paid") @db.Decimal(10, 2)
 
   /// What the branch decided not to collect, and why.
   ///
@@ -1056,7 +1058,7 @@ model Order {
   note            String?   @db.Text
   /// Почему кассир снял с заказа услуги. Строки снятых услуг удаляются, а
   /// причина должна пережить их.
-  serviceNote String? @map("service_note") @db.VarChar(400)
+  serviceNote     String?   @map("service_note") @db.VarChar(400)
   cancelledReason String?   @map("cancelled_reason") @db.Text
   /// Null for orders submitted from the unauthenticated table tablet — a
   /// customer isn't a User. servedBy is the waiter handling the order: the
@@ -2186,9 +2188,9 @@ model StoragePlace {
   createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  branch          Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  warehouse       Warehouse            @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
-  responsibleUser User?                @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
+  branch          Branch          @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  warehouse       Warehouse       @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  responsibleUser User?           @relation("StoragePlaceResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
   movements       StockMovement[]
   supplyInvoices  SupplyInvoice[]
   productionActs  ProductionAct[]
@@ -2248,38 +2250,38 @@ model StockCategory {
 /// on the stocktake. Signing for a place and being allowed into it are two
 /// different statements.
 model StockProduct {
-  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  branchId     String    @map("branch_id") @db.Uuid
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId       String    @map("branch_id") @db.Uuid
   /// The network this product belongs to. The catalogue is per branch in 1.1
   /// (a box is served only its own branch's rows, so a network-wide row would
   /// never reach it), but reports across a network must group by an id rather
   /// than by a matching name.
-  tenantId     String    @map("tenant_id") @db.Uuid
-  nameEn       String    @map("name_en") @db.VarChar(120)
-  nameRu       String?   @map("name_ru") @db.VarChar(120)
-  nameTm       String?   @map("name_tm") @db.VarChar(120)
-  baseUnit     StockUnit @map("base_unit")
+  tenantId       String    @map("tenant_id") @db.Uuid
+  nameEn         String    @map("name_en") @db.VarChar(120)
+  nameRu         String?   @map("name_ru") @db.VarChar(120)
+  nameTm         String?   @map("name_tm") @db.VarChar(120)
+  baseUnit       StockUnit @map("base_unit")
   /// Группа в справочнике. Пусто — позиция в «Остальных», и ссылка на
   /// исчезнувшую категорию читается так же. Внешнего ключа нет намеренно: на
   /// бокс позиция может приехать раньше своей категории (R3).
-  categoryId   String?   @map("category_id") @db.Uuid
+  categoryId     String?   @map("category_id") @db.Uuid
   /// Где кафе эту позицию держит. Не остаток и не ограничение: остаток
   /// по-прежнему сумма движений, и позиция, пришедшая не в своё место, лежит
   /// не дома, а не пропадает. Пусто — «кафе не сказало». Внешнего ключа нет
   /// по той же причине, что и у categoryId (R3).
-  storagePlaceId String? @map("storage_place_id") @db.Uuid
+  storagePlaceId String?   @map("storage_place_id") @db.Uuid
   /// Below this the branch is warned. Null: no warning.
-  minQty       Decimal?  @map("min_qty") @db.Decimal(18, 6)
+  minQty         Decimal?  @map("min_qty") @db.Decimal(18, 6)
   /// What a single run of this product's recipe is expected to yield — «3 kg
   /// of bones make 10 kg of broth». Filled in on the production screen and
   /// corrected there when the cook weighs the pot. Null for anything with no
   /// recipe.
-  plannedYield Decimal?  @map("planned_yield") @db.Decimal(18, 6)
+  plannedYield   Decimal?  @map("planned_yield") @db.Decimal(18, 6)
   /// Typical trimming loss, in percent — filled into a new tech card line.
-  wastePercent Decimal?  @map("waste_percent") @db.Decimal(5, 2)
-  isActive     Boolean   @default(true) @map("is_active")
-  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  wastePercent   Decimal?  @map("waste_percent") @db.Decimal(5, 2)
+  isActive       Boolean   @default(true) @map("is_active")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   branch         Branch              @relation(fields: [branchId], references: [id], onDelete: Cascade)
   units          StockProductUnit[]
@@ -2577,24 +2579,24 @@ model ServiceCharge {
 /// PERCENT); [total] — во что она обошлась счёту, уже в деньгах и всегда
 /// неотрицательная. Знак несёт [direction].
 model OrderServiceCharge {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orderId         String    @map("order_id") @db.Uuid
-  serviceChargeId String?   @map("service_charge_id") @db.Uuid
-  nameSnapshot    String    @map("name_snapshot") @db.VarChar(120)
-  nameRuSnapshot  String?   @map("name_ru_snapshot") @db.VarChar(120)
-  nameTmSnapshot  String?   @map("name_tm_snapshot") @db.VarChar(120)
-  nameTrSnapshot  String?   @map("name_tr_snapshot") @db.VarChar(120)
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId         String   @map("order_id") @db.Uuid
+  serviceChargeId String?  @map("service_charge_id") @db.Uuid
+  nameSnapshot    String   @map("name_snapshot") @db.VarChar(120)
+  nameRuSnapshot  String?  @map("name_ru_snapshot") @db.VarChar(120)
+  nameTmSnapshot  String?  @map("name_tm_snapshot") @db.VarChar(120)
+  nameTrSnapshot  String?  @map("name_tr_snapshot") @db.VarChar(120)
   /// Снимок ServiceCharge.atCost: итог строки = счёт − себестоимость.
-  atCost          Boolean   @default(false) @map("at_cost")
+  atCost          Boolean  @default(false) @map("at_cost")
   /// CHARGE | DISCOUNT (CHECK в миграции)
-  direction       String    @default("CHARGE") @db.VarChar(16)
+  direction       String   @default("CHARGE") @db.VarChar(16)
   /// FIXED | PERCENT (CHECK в миграции)
-  chargeType      String    @default("FIXED") @map("charge_type") @db.VarChar(16)
-  amount          Decimal   @default(0) @db.Decimal(10, 2)
-  total           Decimal   @default(0) @db.Decimal(10, 2)
-  createdBy       String?   @map("created_by") @db.Uuid
-  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  chargeType      String   @default("FIXED") @map("charge_type") @db.VarChar(16)
+  amount          Decimal  @default(0) @db.Decimal(10, 2)
+  total           Decimal  @default(0) @db.Decimal(10, 2)
+  createdBy       String?  @map("created_by") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   order         Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   serviceCharge ServiceCharge? @relation(fields: [serviceChargeId], references: [id], onDelete: SetNull)
@@ -2673,6 +2675,8 @@ model CashMovement {
   staffId    String?  @map("staff_id") @db.Uuid
   /// Строка, которую эта сторнирует.
   reversalOf String?  @unique(map: "cash_movements_reversal_of_key") @map("reversal_of") @db.Uuid
+  /// Касса, из которой (в которую) деньги; NULL — ящик смены (20261211210000_cash_desks).
+  cashDeskId String?  @map("cash_desk_id") @db.Uuid
   createdBy  String?  @map("created_by") @db.Uuid
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -2681,7 +2685,57 @@ model CashMovement {
 
   @@index([branchId, createdAt], map: "cash_movements_branch_created_idx")
   @@index([shiftId], map: "cash_movements_shift_idx")
+  @@index([cashDeskId], map: "cash_movements_desk_idx")
   @@map("cash_movements")
+}
+
+/// Касса филиала кроме ящика смены: сейф, касса управляющего, банк
+/// (20261211210000_cash_desks). Пишет только облако; бокс читает.
+model CashDesk {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId     String    @map("branch_id") @db.Uuid
+  name         String    @db.VarChar(80)
+  /// CASH | BANK (CHECK в миграции)
+  kind         String    @default("CASH") @db.VarChar(8)
+  /// Ответственный: принимает переводы в эту кассу.
+  holderUserId String?   @map("holder_user_id") @db.Uuid
+  sortOrder    Int       @default(0) @map("sort_order")
+  archivedAt   DateTime? @map("archived_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId], map: "cash_desks_branch_idx")
+  @@map("cash_desks")
+}
+
+/// Перевод денег между кассами (20261211210000_cash_desks). Пишет только бокс.
+/// NULL вместо кассы — ящик смены. Из источника уходит сразу, в получатель
+/// приходит, когда ответственный принял.
+model CashTransfer {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId    String    @map("branch_id") @db.Uuid
+  fromDeskId  String?   @map("from_desk_id") @db.Uuid
+  fromShiftId String?   @map("from_shift_id") @db.Uuid
+  toDeskId    String?   @map("to_desk_id") @db.Uuid
+  toShiftId   String?   @map("to_shift_id") @db.Uuid
+  amount      Decimal   @db.Decimal(10, 2)
+  comment     String?   @db.VarChar(500)
+  /// PENDING | ACCEPTED | REJECTED | CANCELLED (CHECK в миграции)
+  status      String    @default("PENDING") @db.VarChar(12)
+  createdBy   String?   @map("created_by") @db.Uuid
+  decidedBy   String?   @map("decided_by") @db.Uuid
+  decidedAt   DateTime? @map("decided_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, createdAt], map: "cash_transfers_branch_created_idx")
+  @@index([fromShiftId], map: "cash_transfers_from_shift_idx")
+  @@index([toShiftId], map: "cash_transfers_to_shift_idx")
+  @@map("cash_transfers")
 }
 
 model StaffPresence {
@@ -2877,6 +2931,8 @@ model Expense {
   periodMonth DateTime  @map("period_month") @db.Date
   comment     String?   @db.VarChar(500)
   templateId  String?   @map("template_id") @db.Uuid
+  /// Из какой кассы оплачен (20261211210000_cash_desks); NULL — не сказано.
+  cashDeskId  String?   @map("cash_desk_id") @db.Uuid
   createdBy   String?   @map("created_by") @db.Uuid
   updatedBy   String?   @map("updated_by") @db.Uuid
   deletedBy   String?   @map("deleted_by") @db.Uuid
@@ -2884,10 +2940,10 @@ model Expense {
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  tenant   Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  branch   Branch?          @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  category ExpenseCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  template ExpenseTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  tenant      Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  branch      Branch?          @relation(fields: [branchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  category    ExpenseCategory  @relation(fields: [categoryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  template    ExpenseTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   /// The salary payout that made this expense («Бухгалтерия → Зарплата»).
   salaryEntry SalaryEntry?
 

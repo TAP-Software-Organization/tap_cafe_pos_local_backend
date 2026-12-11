@@ -241,6 +241,7 @@ export class AccountingService {
           paidOn: dateOf(dto.paidOn),
           periodMonth: dateOf(periodMonth),
           comment: dto.comment ?? null,
+          cashDeskId: await this.deskOf(tx, branchId, dto.cashDeskId),
           createdBy: actor,
         },
         include: { category: true, branch: { select: { id: true, name: true } } },
@@ -248,6 +249,15 @@ export class AccountingService {
       await this.event(tx, scope.tenantId, 'EXPENSE', row.id, 'CREATE', actor, null, rawExpense(row));
       return expenseOut(row, new Map());
     });
+  }
+
+  /** Касса этого филиала, живая; null — не сказано. Расход без филиала кассы не имеет. */
+  private async deskOf(tx: Tx, branchId: string | null, deskId: string | null | undefined): Promise<string | null> {
+    if (!deskId) return null;
+    if (!branchId) throw new BadRequestException('A company-wide expense is not paid from a cash desk');
+    const d = await tx.cashDesk.findFirst({ where: { id: deskId, branchId, archivedAt: null }, select: { id: true } });
+    if (!d) throw new BadRequestException('No such cash desk in this branch');
+    return d.id;
   }
 
   private async ownExpense(tx: Tx, scope: AccountingScope, id: string) {
@@ -275,6 +285,9 @@ export class AccountingService {
       if (dto.paidOn !== undefined) data.paidOn = dateOf(dto.paidOn);
       if (dto.periodMonth !== undefined) data.periodMonth = dateOf(`${dto.periodMonth}-01`);
       if (dto.comment !== undefined) data.comment = dto.comment;
+      if (dto.cashDeskId !== undefined) {
+        data.cashDeskId = await this.deskOf(tx, (data.branchId as string | null | undefined) ?? before.branchId, dto.cashDeskId);
+      }
       const row = await tx.expense.update({ where: { id }, data, include: { category: true, branch: { select: { id: true, name: true } } } });
       await this.event(tx, scope.tenantId, 'EXPENSE', id, 'UPDATE', actor, rawExpense(before), rawExpense(row));
       return expenseOut(row, new Map());
@@ -464,6 +477,7 @@ function rawExpense(e: ExpensePlain) {
     paidOn: ymdOf(e.paidOn),
     periodMonth: ymdOf(e.periodMonth).slice(0, 7),
     comment: e.comment,
+    cashDeskId: e.cashDeskId ?? null,
     templateId: e.templateId,
     deletedAt: e.deletedAt,
   };

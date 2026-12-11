@@ -59,6 +59,12 @@ export class CreateCashMovementDto {
   @IsOptional()
   @IsUUID()
   staffId?: string;
+
+  /// Из какой кассы (11 дек 2026). Пусто — ящик открытой смены, как раньше.
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  cashDeskId?: string | null;
 }
 
 /// POST /cash-movements/:id/reverse — the correction of a mistake.
@@ -97,6 +103,12 @@ export class CashMovementQueryDto {
   @IsOptional()
   @IsIn(CASH_MOVEMENT_TYPES)
   type?: CashMovementType;
+
+  /// Движения одной кассы (11 дек 2026), за всё время или в окне from/to.
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  cashDeskId?: string;
 
   @ApiPropertyOptional({ minimum: 1, maximum: 500 })
   @IsOptional()

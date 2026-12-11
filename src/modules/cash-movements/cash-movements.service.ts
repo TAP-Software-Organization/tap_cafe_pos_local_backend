@@ -41,7 +41,9 @@ export class CashMovementsService {
       const same = await this.prisma.cashMovement.findUnique({ where: { id: dto.id } });
       if (same) return this.replay(ctx, same);
     }
-    const shift = await this.openShift(ctx);
+    // Из кассы (не из ящика) — смена не нужна: касса живёт сама по себе.
+    const desk = dto.cashDeskId ? await this.deskOfThisCafe(ctx, dto.cashDeskId) : null;
+    const shift = desk ? null : await this.openShift(ctx);
 
     let staffId: string | null = null;
     if (dto.type === 'SALARY_ADVANCE') {
@@ -57,7 +59,8 @@ export class CashMovementsService {
           data: {
             ...(dto.id ? { id: dto.id } : {}),
             branchId: ctx.branchId,
-            shiftId: shift.id,
+            shiftId: shift?.id ?? null,
+            cashDeskId: desk?.id ?? null,
             type: dto.type,
             amount: new Prisma.Decimal(dto.amount),
             comment: dto.comment,
@@ -69,7 +72,7 @@ export class CashMovementsService {
         await this.journal.record(tx, ctx, {
           action: 'cash.movement',
           amount: row.amount,
-          details: { id: row.id, shiftId: shift.id, type: row.type, comment: row.comment, staffId },
+          details: { id: row.id, shiftId: shift?.id ?? null, cashDeskId: desk?.id ?? null, type: row.type, comment: row.comment, staffId },
         });
         return view(row);
       });
@@ -96,7 +99,9 @@ export class CashMovementsService {
     if (original.reversalOf) httpFail(400, 'A reversal is not reversed — record the movement again');
     const already = await this.prisma.cashMovement.findUnique({ where: { reversalOf: id } });
     if (already) httpFail(409, 'This movement is already reversed');
-    const shift = await this.openShift(ctx);
+    // Сторно ложится туда же, откуда были деньги: в ту же кассу или в
+    // сегодняшний ящик.
+    const shift = original.cashDeskId ? null : await this.openShift(ctx);
 
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -104,7 +109,8 @@ export class CashMovementsService {
           data: {
             ...(dto.id ? { id: dto.id } : {}),
             branchId: ctx.branchId,
-            shiftId: shift.id,
+            shiftId: shift?.id ?? null,
+            cashDeskId: original.cashDeskId,
             type: original.type,
             amount: original.amount.neg(),
             comment: dto.comment,
@@ -117,7 +123,7 @@ export class CashMovementsService {
         await this.journal.record(tx, ctx, {
           action: 'cash.reversed',
           amount: row.amount,
-          details: { id: row.id, reversalOf: original.id, shiftId: shift.id, type: row.type, comment: row.comment },
+          details: { id: row.id, reversalOf: original.id, shiftId: shift?.id ?? null, cashDeskId: original.cashDeskId, type: row.type, comment: row.comment },
         });
         return view(row);
       });
@@ -134,7 +140,12 @@ export class CashMovementsService {
     const byWindow = !query.shiftId && (query.from || query.to);
     let shift: Shift | null = null;
     const where: Prisma.CashMovementWhereInput = { branchId: ctx.branchId };
-    if (query.shiftId) {
+    if (query.cashDeskId) {
+      where.cashDeskId = query.cashDeskId;
+      if (query.from || query.to) {
+        where.createdAt = { ...(query.from ? { gte: isoDate(query.from) } : {}), ...(query.to ? { lt: isoDate(query.to) } : {}) };
+      }
+    } else if (query.shiftId) {
       shift = await this.prisma.shift.findFirst({ where: { id: query.shiftId, branchId: ctx.branchId } });
       if (!shift) throw new NotFoundException('Shift not found');
       where.shiftId = shift.id;
@@ -251,6 +262,12 @@ export class CashMovementsService {
     return shift!;
   }
 
+  private async deskOfThisCafe(ctx: RequestContext, id: string) {
+    const desk = await this.prisma.cashDesk.findFirst({ where: { id, branchId: ctx.branchId, archivedAt: null } });
+    if (!desk) httpFail(400, 'No such cash desk in this cafe');
+    return desk!;
+  }
+
   private async staffOfThisCafe(ctx: RequestContext, userId: string): Promise<string> {
     const user = await this.prisma.user.findFirst({
       where: { id: userId, tenantId: ctx.tenantId, isPlatformUser: false },
@@ -282,6 +299,7 @@ function view(r: CashMovement) {
     categoryId: r.categoryId,
     staffId: r.staffId,
     reversalOf: r.reversalOf,
+    cashDeskId: r.cashDeskId,
     createdBy: r.createdBy,
     createdAt: r.createdAt,
   };

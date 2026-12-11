@@ -56,6 +56,11 @@ export const BOX_COMMAND_KINDS = [
   // Бокс 1.1.27 (9 дек 2026): долг — на другого человека или ни на кого.
   'debt.transfer',
   'debt.unlink',
+  // Бокс 1.1.35 (11 дек 2026): переводы между кассами.
+  'cash.transfer',
+  'cash.transfer_accept',
+  'cash.transfer_reject',
+  'cash.transfer_cancel',
 ] as const;
 
 export type BoxCommandKind = (typeof BOX_COMMAND_KINDS)[number];
@@ -71,6 +76,8 @@ export const NEW_TILL_KINDS_SINCE = '1.1.23';
 export const ALL_TILL_KINDS_SINCE = '1.1.24';
 /** Бокс 1.1.27: перенести долг на другого, отвязать долг от человека. */
 export const DEBT_TRANSFER_SINCE = '1.1.27';
+/** Бокс 1.1.35: кассы филиала и переводы между ними. */
+export const CASH_DESKS_SINCE = '1.1.35';
 export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'order.create': NEW_TILL_KINDS_SINCE,
   'order.add_items': NEW_TILL_KINDS_SINCE,
@@ -103,6 +110,10 @@ export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'table.split': ALL_TILL_KINDS_SINCE,
   'debt.transfer': DEBT_TRANSFER_SINCE,
   'debt.unlink': DEBT_TRANSFER_SINCE,
+  'cash.transfer': CASH_DESKS_SINCE,
+  'cash.transfer_accept': CASH_DESKS_SINCE,
+  'cash.transfer_reject': CASH_DESKS_SINCE,
+  'cash.transfer_cancel': CASH_DESKS_SINCE,
 };
 
 /** `have` >= `need` по MAJOR.MINOR.PATCH; пусто или не версия — нет. */
@@ -218,6 +229,10 @@ export const BOX_COMMAND_PERMISSION: Record<BoxCommandKind, string[]> = {
   // Кто должен — то же решение, что «в долг» (debts.controller кассы).
   'debt.transfer': ['orders.debt'],
   'debt.unlink': ['orders.debt'],
+  'cash.transfer': ['accounting.till_cash'],
+  'cash.transfer_accept': ['accounting.till_cash'],
+  'cash.transfer_reject': ['accounting.till_cash'],
+  'cash.transfer_cancel': ['accounting.till_cash'],
 };
 
 export interface CheckedCommand {
@@ -565,9 +580,31 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
           comment: text(p, 'comment', { max: 500, required: true }),
           categoryId: type === 'EXPENSE' ? uuid(p, 'categoryId', false) : undefined,
           staffId,
+          // Из кассы, не из ящика (бокс 1.1.35); старый бокс ключ не знает.
+          cashDeskId: uuid(p, 'cashDeskId', false),
         }),
       };
     }
+    case 'cash.transfer': {
+      const fromDeskId = uuid(p, 'fromDeskId', false);
+      const toDeskId = uuid(p, 'toDeskId', false);
+      if (!fromDeskId && !toDeskId) throw new BoxCommandShapeError('a transfer goes to or from a cash desk');
+      if (fromDeskId && fromDeskId === toDeskId) throw new BoxCommandShapeError('a transfer goes somewhere else');
+      return {
+        kind: k,
+        orderId: null,
+        payload: clean({
+          fromDeskId,
+          toDeskId,
+          amount: amount(p, 'amount', { min: 0.01, max: 99_999_999, required: true }),
+          comment: text(p, 'comment', { max: 500 }),
+        }),
+      };
+    }
+    case 'cash.transfer_accept':
+    case 'cash.transfer_reject':
+    case 'cash.transfer_cancel':
+      return { kind: k, orderId: null, payload: clean({ transferId: uuid(p, 'transferId'), comment: text(p, 'comment', { max: 500 }) }) };
     case 'cash.reverse':
       return { kind: k, orderId: null, payload: { movementId: uuid(p, 'movementId'), comment: text(p, 'comment', { max: 500, required: true }) } };
     case 'shift.open':

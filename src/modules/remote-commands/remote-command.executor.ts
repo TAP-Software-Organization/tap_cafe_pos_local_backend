@@ -30,6 +30,8 @@ import { RequestBillDto } from '../orders/dto/request-bill.dto';
 import { CouriersService } from '../couriers/couriers.service';
 import { CashMovementsService } from '../cash-movements/cash-movements.service';
 import { CreateCashMovementDto, ReverseCashMovementDto } from '../cash-movements/dto/cash-movement.dto';
+import { CreateCashTransferDto, DecideCashTransferDto } from '../cash-movements/dto/cash-desk.dto';
+import { CashDesksService } from '../cash-movements/cash-desks.service';
 import { ShiftsService } from '../shifts/shifts.service';
 import { OpenShiftDto } from '../shifts/dto/open-shift.dto';
 import { CloseShiftDto } from '../shifts/dto/close-shift.dto';
@@ -105,6 +107,7 @@ export class RemoteCommandExecutor {
     private readonly journal: OrderJournalService,
     private readonly couriers: CouriersService,
     private readonly cash: CashMovementsService,
+    private readonly desks: CashDesksService,
     private readonly shifts: ShiftsService,
     private readonly tables: TablesService,
   ) {}
@@ -133,7 +136,9 @@ export class RemoteCommandExecutor {
       kind = checked.kind;
       ctx = await this.actorContext(cmd.actorUserId);
       await this.assertAllowed(ctx, checked.kind);
-      if (NEEDS_OPEN_SHIFT.has(checked.kind)) await this.assertShiftOpen(ctx);
+      // Деньги кассы (не ящика) живут без смены (11 дек 2026).
+      const fromDesk = checked.kind === 'cash.create' && !!(checked.payload as Record<string, unknown>)?.cashDeskId;
+      if (NEEDS_OPEN_SHIFT.has(checked.kind) && !fromDesk) await this.assertShiftOpen(ctx);
       if (checked.orderId) {
         const o = await this.prisma.order.findFirst({ where: { id: checked.orderId, branchId: ctx.branchId }, select: { id: true, orderNumber: true } });
         if (!o && checked.kind !== 'review.mark') throw new CommandRefused('NOT_FOUND', 'Order not found on the box');
@@ -388,6 +393,20 @@ export class RemoteCommandExecutor {
         const dto = await this.dto(ReverseCashMovementDto, { id: commandId, comment: p.comment });
         const m: any = await this.cash.reverse(ctx, p.movementId, dto);
         return { movementId: m?.id ?? commandId, reversalOf: p.movementId };
+      }
+      // ----- бокс 1.1.35: переводы между кассами -----
+      case 'cash.transfer': {
+        const dto = await this.dto(CreateCashTransferDto, { id: commandId, ...p });
+        const t: any = await this.desks.create(ctx, dto);
+        return { transferId: t?.id ?? commandId, amount: Number(p.amount), status: t?.status ?? 'PENDING' };
+      }
+      case 'cash.transfer_accept':
+      case 'cash.transfer_reject':
+      case 'cash.transfer_cancel': {
+        const dto = await this.dto(DecideCashTransferDto, { comment: p.comment });
+        const how = kind === 'cash.transfer_accept' ? 'accept' : kind === 'cash.transfer_reject' ? 'reject' : 'cancel';
+        const t: any = await this.desks[how](ctx, p.transferId, dto);
+        return { transferId: p.transferId, status: t?.status };
       }
       case 'shift.open': {
         const dto = await this.dto(OpenShiftDto, { openingCash: p.openingCash });

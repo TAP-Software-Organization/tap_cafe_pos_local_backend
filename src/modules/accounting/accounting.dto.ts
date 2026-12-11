@@ -49,6 +49,8 @@ export class ExpenseDto {
   /** The month it belongs to, YYYY-MM. Omitted — the month it was paid in. */
   @IsOptional() @Matches(MONTH) periodMonth?: string;
   @IsOptional() @Transform(blankToNull) @ValidateIf((_, v) => v !== null) @IsString() @MaxLength(500) comment?: string | null;
+  /** Из какой кассы оплачен (11 Dec 2026); null — не сказано. */
+  @IsOptional() @ValidateIf((_, v) => v !== null) @IsUUID() cashDeskId?: string | null;
 }
 
 export class UpdateExpenseDto {
@@ -58,6 +60,8 @@ export class UpdateExpenseDto {
   @IsOptional() @Matches(DAY) paidOn?: string;
   @IsOptional() @Matches(MONTH) periodMonth?: string;
   @IsOptional() @Transform(blankToNull) @ValidateIf((_, v) => v !== null) @IsString() @MaxLength(500) comment?: string | null;
+  /** Из какой кассы оплачен (11 Dec 2026); null — не сказано. */
+  @IsOptional() @ValidateIf((_, v) => v !== null) @IsUUID() cashDeskId?: string | null;
 }
 
 export class TemplateDto {

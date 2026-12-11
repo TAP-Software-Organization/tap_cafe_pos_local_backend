@@ -79,7 +79,23 @@ describe('команды «как на кассе»: форма и версии'
     expect(kindsForBox('1.1.23')).toContain('payment.capture');
     expect(kindsForBox('1.1.23')).not.toContain('cash.create');
     expect(kindsForBox('1.1.24')).toContain('debt.repay');
-    expect(kindsForBox('1.1.27')).toEqual([...BOX_COMMAND_KINDS]);
+    expect(kindsForBox('1.1.27')).not.toContain('cash.transfer');
+    expect(kindsForBox('1.1.35')).toEqual([...BOX_COMMAND_KINDS]);
+  });
+
+  describe('бокс 1.1.35: переводы между кассами', () => {
+    const id = '11111111-1111-4111-8111-111111111111';
+    it('перевод называет хотя бы одну кассу и не идёт в себя же', () => {
+      expect(checkBoxCommand('cash.transfer', { toDeskId: id, amount: 10.005, comment: ' выручка ' })).toMatchObject({
+        orderId: null,
+        payload: { toDeskId: id, amount: 10.01, comment: 'выручка' },
+      });
+      expect(() => checkBoxCommand('cash.transfer', { amount: 10 })).toThrow(/cash desk/);
+      expect(() => checkBoxCommand('cash.transfer', { fromDeskId: id, toDeskId: id, amount: 10 })).toThrow(/somewhere else/);
+      expect(checkBoxCommand('cash.transfer_accept', { transferId: id }).payload).toEqual({ transferId: id });
+      expect(() => checkBoxCommand('cash.transfer_reject', {})).toThrow(/transferId/);
+      expect(checkBoxCommand('cash.create', { type: 'EXPENSE', amount: 5, comment: 'x', cashDeskId: id }).payload).toMatchObject({ cashDeskId: id });
+    });
   });
 
   describe('бокс 1.1.24: деньги ящика, смена, возвраты, долги, столы', () => {

@@ -31,6 +31,9 @@ describe('ShiftDrawerService', () => {
       cashMovement: {
         groupBy: jest.fn(async () => (o.moves ?? []).map(([type, v]) => ({ type, _sum: { amount: D(v) } }))),
       },
+      cashTransfer: {
+        aggregate: jest.fn(async () => ({ _sum: { amount: null } })),
+      },
     };
   }
 
@@ -51,6 +54,8 @@ describe('ShiftDrawerService', () => {
       expenses: '30.00',
       salaryAdvances: '50.00',
       cashOut: '70.00',
+      transfersOut: '0.00',
+      transfersIn: '0.00',
       // 200 + 310.50 − 10.25 + 40 + 100 − 30 − 50 − 70
       expectedCash: '490.25',
       cardPayments: '0.00',

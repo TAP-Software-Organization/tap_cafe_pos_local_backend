@@ -180,6 +180,9 @@ describe('касса не за заказ', () => {
       expenses: '30.00',
       salaryAdvances: '50.00',
       cashOut: '70.00',
+      // Переводов между кассами в этой смене не было (11 Dec 2026).
+      transfersOut: '0.00',
+      transfersIn: '0.00',
       expectedCash: expected,
       // Сверка смены (9 Dec 2026): the terminal on its own.
       cardPayments: '0.00',
