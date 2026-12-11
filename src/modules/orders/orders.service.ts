@@ -654,6 +654,44 @@ export class OrdersService {
     });
   }
 
+  /// «С собой» и доставка, пробитые с планшета этого стола и ещё не
+  /// закрытые. Официанту — когда стол его или ничей: так же, как он о таком
+  /// заказе и слышит.
+  async listFromTable(ctx: RequestContext, tableId: string) {
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      include: { hall: true },
+    });
+    if (!table || table.hall.branchId !== ctx.branchId) {
+      httpFail(400, 'tableId does not belong to this branch');
+    }
+    await this.assertWaiterMayTakeFromTable(ctx, tableId);
+    const rows = await this.prisma.order.findMany({
+      where: {
+        branchId: ctx.branchId,
+        tableId: null,
+        fromTableId: tableId,
+        orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
+      },
+      include: ORDER_INCLUDE,
+      orderBy: { createdAt: 'asc' },
+    });
+    return withAuthorNames(this.prisma, rows.map(withItemStatus));
+  }
+
+  /// Официант берёт заказ «со стола», если стол его — или ничей: о таком
+  /// заказе тогда слышат все официанты, и принять его должен мочь любой.
+  private async assertWaiterMayTakeFromTable(ctx: RequestContext, tableId: string) {
+    if (!(await this.isWaiterRole(ctx.roleId))) return;
+    const holders = await this.prisma.waiterTableAssignment.findMany({
+      where: { tableId },
+      select: { waiterId: true },
+    });
+    if (holders.length > 0 && !holders.some((h) => h.waiterId === ctx.userId)) {
+      httpFail(403, 'You are not assigned to this table');
+    }
+  }
+
   async getOrder(ctx: RequestContext, id: string) {
     return this.findOwned(id, ctx.branchId);
   }
@@ -3591,7 +3629,11 @@ export class OrdersService {
   async acceptOrder(ctx: RequestContext, orderId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, ['PENDING'], 'Only a PENDING order can be accepted');
-    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+    if (!order.tableId && order.fromTableId) {
+      await this.assertWaiterMayTakeFromTable(ctx, order.fromTableId);
+    } else {
+      await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+    }
 
     // Stamp what the guest ordered in the same transaction that accepts it,
     // so there is no window where the order is accepted but its items are
@@ -3855,6 +3897,8 @@ export class OrdersService {
           // 11 Dec 2026). В заметке: её показывают все приложения, и полей в
           // синхронизируемой таблице для этого не нужно.
           note: atTable ? dto.note : fromTableNote(tapped.name, dto.note),
+          // Стол, с которого пробили: по нему официант находит заказ.
+          fromTableId: atTable ? null : tapped.id,
           createdBy: null,
         });
         orderId = order.id;

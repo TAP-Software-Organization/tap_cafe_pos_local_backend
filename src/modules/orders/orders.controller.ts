@@ -35,6 +35,7 @@ import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
 import { RejectItemsDto } from './dto/reject-items.dto';
 import { OrderQueryDto } from './dto/order-query.dto';
+import { httpFail } from '../../common/utils/http-fail';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
 
 @ApiTags('orders')
@@ -96,6 +97,21 @@ export class OrdersController {
   ) {
     // Wrapped so the client never has to decode a bare `null` body.
     return { order: await this.ordersService.getActiveForTable(ctx, tableId) };
+  }
+
+  @Get('from-table')
+  @RequirePermission('orders.view')
+  @ApiOperation({
+    summary:
+      'Open takeaway/delivery orders a guest put through on this table\'s tablet (Rasul, 11 Dec 2026). ' +
+      'A waiter sees them when the table is theirs or nobody holds it.',
+  })
+  async listFromTable(
+    @CurrentContext() ctx: RequestContext,
+    @Query() query: PendingOrderQueryDto,
+  ) {
+    if (!query.tableId) httpFail(400, 'tableId is required');
+    return { orders: await this.ordersService.listFromTable(ctx, query.tableId!) };
   }
 
   @Get(':id')
