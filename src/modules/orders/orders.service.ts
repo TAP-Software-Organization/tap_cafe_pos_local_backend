@@ -3850,7 +3850,11 @@ export class OrdersService {
           customerPhone: dto.customerPhone,
           deliveryAddress:
             orderType === 'DELIVERY' ? dto.deliveryAddress!.trim() : null,
-          note: dto.note,
+          // «Со стола 4» — заказ с собой или доставку пробили с планшета за
+          // столом, и касса с официантом должны видеть, откуда он (Расул,
+          // 11 Dec 2026). В заметке: её показывают все приложения, и полей в
+          // синхронизируемой таблице для этого не нужно.
+          note: atTable ? dto.note : fromTableNote(tapped.name, dto.note),
           createdBy: null,
         });
         orderId = order.id;
@@ -3929,9 +3933,11 @@ export class OrdersService {
       device: 'guest',
     });
     await this.notifyOrderChanged(
-      created,
+      atTable ? created : { ...created, fromTableId: tapped.id },
       isNew ? 'NEW_ORDER_PENDING' : 'GUEST_ITEMS_ADDED',
-      created,
+      // fromTable — новое поле: старые приложения его не читают, новые
+      // пишут «Стол 4 · Новый заказ».
+      atTable ? created : { ...created, fromTable: { id: tapped.id, name: tapped.name } },
     );
 
     return created;
@@ -4940,7 +4946,7 @@ export class OrdersService {
   /// the same door when a dish is accepted or comes up ready, and neither
   /// module should have to reach into the other to do it.
   async notifyOrderChanged(
-    order: { id?: string; branchId: string; tableId: string | null },
+    order: { id?: string; branchId: string; tableId: string | null; fromTableId?: string | null },
     type: OrderEventType,
     payload: unknown,
   ): Promise<void> {
@@ -5078,4 +5084,14 @@ function briefItems(
       ...(portion ? { portion } : {}),
     };
   });
+}
+
+/// Заметка заказа «с собой»/доставки, пробитого с планшета за столом:
+/// «Со стола 4», а под ней — то, что написал гость.
+export function fromTableNote(tableName: string, guestNote?: string | null): string {
+  // Столы зовут и «4», и «Стол 4», и «VIP 1»: «Со стола Стол 4» не пишем.
+  const name = tableName.trim().replace(/^стол\s*/i, '');
+  const head = /^\d/.test(name) ? `Со стола ${name}` : `Со стола: ${name}`;
+  const rest = guestNote?.trim();
+  return (rest ? `${head}\n${rest}` : head).slice(0, MAX_NOTE_LENGTH);
 }

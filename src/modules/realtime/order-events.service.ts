@@ -84,6 +84,10 @@ export class OrderEventsService {
       /// about their own order and had to pull the list down by hand.
       servedBy?: string | null;
       createdBy?: string | null;
+      /// Стол, с планшета которого заказали «с собой» или доставку. Сам заказ
+      /// за стол не садится (tableId пуст), но официанты этого стола должны
+      /// о нём узнать (Расул, 11 Dec 2026).
+      fromTableId?: string | null;
     },
     type: OrderEventType,
     payload: unknown,
@@ -92,13 +96,14 @@ export class OrderEventsService {
     // tables and the order hangs off the head one, so a waiter whose table was
     // pushed into it would otherwise hear nothing about the guests in front of
     // them.
-    const assignedWaiterIds = order.tableId
+    const sectionTableId = order.tableId ?? order.fromTableId ?? null;
+    const assignedWaiterIds = sectionTableId
       ? (
           await this.prisma.waiterTableAssignment.findMany({
             where: {
               OR: [
-                { tableId: order.tableId },
-                { table: { parentTableId: order.tableId } },
+                { tableId: sectionTableId },
+                { table: { parentTableId: sectionTableId } },
               ],
             },
             select: { waiterId: true },
@@ -123,7 +128,11 @@ export class OrderEventsService {
     // оставлял «готово» без адресата, и блюдо остывало на раздаче. Тогда его
     // слышат все официанты филиала: кто свободен, тот и идёт.
     const floorWaiterIds =
-      type === 'ORDER_ITEM_READY' && assignedWaiterIds.length === 0
+      // И заказ «с собой»/доставка со стола, у которого нет закреплённого
+      // официанта: пакет со стола иначе слышала бы одна касса.
+      (type === 'ORDER_ITEM_READY' ||
+        (type === 'NEW_ORDER_PENDING' && !!order.fromTableId)) &&
+      assignedWaiterIds.length === 0
         ? (
             await this.prisma.userRole.findMany({
               where: {
