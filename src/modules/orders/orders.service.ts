@@ -30,7 +30,13 @@ import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
-import { CourierDueSource, deliveryFeeToCafeOf, withCourierDue } from './courier-due';
+import {
+  branchTakesDeliveryFee,
+  CourierDueSource,
+  deliveryFeeToCafeOf,
+  needsBranchFeeFlag,
+  withCourierDue,
+} from './courier-due';
 import { PUBLIC_ORDER_CYCLE, publicOrderNumber } from '../../common/utils/public-order-number';
 import { receiptTarget } from '../settings/receipt-printer-target';
 import {
@@ -223,15 +229,15 @@ function withItemStatus<
   };
 }
 
-/// withItemStatus over a list, with the branch's delivery-fee rule
-/// (`branches.delivery_fee_to_cafe`) read once for the whole list — and not
-/// at all when there is no delivery in it.
+/// withItemStatus over a list, with the branch's delivery-fee setting
+/// (`branches.delivery_fee_to_cafe`) read once for the whole list — and only
+/// for deliveries that carry no choice of their own.
 async function withItemStatuses<
   T extends { items: OrderItemRow[]; orderStatus: OrderStatus; branchId: string } & CourierDueSource,
 >(prisma: PrismaService, orders: T[]) {
   const keep = await deliveryFeeToCafeOf(
     prisma,
-    orders.filter((o) => o.orderType === 'DELIVERY').map((o) => o.branchId),
+    orders.filter(needsBranchFeeFlag).map((o) => o.branchId),
   );
   return orders.map((o) => withItemStatus(o, keep.has(o.branchId)));
 }
@@ -863,6 +869,9 @@ export class OrdersService {
         deliveryFee:
           dto.orderType === 'DELIVERY' ? (manualDeliveryFee ?? branchDeliveryFee) : 0,
         deliveryFeeOverride: dto.orderType === 'DELIVERY' ? manualDeliveryFee : null,
+        // Кому идёт доставка: что выбрал кассир, иначе снимок настройки
+        // филиала (insertNewOrder). Не доставка — NULL.
+        deliveryFeeToCafe: dto.orderType === 'DELIVERY' ? (dto.deliveryFeeToCafe ?? null) : null,
         // Ко времени: кухня получит заказ за полчаса до него (AutoPrintService).
         scheduledFor: dto.scheduledFor ? new Date(dto.scheduledFor) : null,
         // What the table cost, if it was held for this guest. Snapshotted
@@ -2411,6 +2420,8 @@ export class OrdersService {
             shiftId: shift!.id,
             orderNumber,
             orderType: order.orderType,
+            // Кому идёт доставка — как у исходного заказа.
+            deliveryFeeToCafe: order.orderType === 'DELIVERY' ? (order.deliveryFeeToCafe ?? null) : null,
             tableId: target?.id ?? (sameTable ? order.tableId : null),
             splitFromOrderId: sameTable ? order.id : null,
             // Заказ живёт там же, где жил исходный: кухня его уже знает.
@@ -2643,12 +2654,17 @@ export class OrdersService {
       : null;
     const from = await this.placementOf(order);
     const to: Placement = { orderType: dto.orderType, tableId: null, hallId: null };
+    // Кому идёт доставка (12 дек 2026): ставшая доставкой берёт снимок
+    // настройки филиала, как новая; переставшая — NULL.
+    const deliveryFeeToCafe =
+      dto.orderType === 'DELIVERY' ? await branchTakesDeliveryFee(this.prisma, order.branchId) : null;
 
     await this.prisma.$transaction(async (tx) => {
       await tx.order.update({
         where: { id: order.id },
         data: {
           orderType: dto.orderType,
+          deliveryFeeToCafe,
           // Адрес остаётся при заказе, даже когда его забирают сами: это то,
           // что гость продиктовал, и обратный перевод не должен спрашивать его
           // заново. На тикете и в чеке адрес печатается по типу заказа.
@@ -2721,6 +2737,10 @@ export class OrdersService {
     if (dto.deliveryFee !== undefined && !isDelivery) {
       httpFail(400, 'Only a delivery has a price for the trip');
     }
+    // Кому идёт плата за доставку — тоже только у доставки (12 дек 2026).
+    if (dto.deliveryFeeToCafe !== undefined && !isDelivery) {
+      httpFail(400, 'Only a delivery has a delivery fee to give to the cafe or the couriers');
+    }
 
     const data: Prisma.OrderUpdateInput = {};
     if (dto.customerName !== undefined) {
@@ -2743,6 +2763,12 @@ export class OrdersService {
     }
     if (dto.scheduledFor !== undefined) {
       data.scheduledFor = dto.scheduledFor ? new Date(dto.scheduledFor) : null;
+    }
+    // Кассир переключает, кому идёт доставка этого заказа: те же двери и тот
+    // же пересчёт, что у цены поездки. Меняет, сколько сдаёт курьер
+    // (courierDue) и что идёт в выручку и в ящик.
+    if (dto.deliveryFeeToCafe !== undefined) {
+      data.deliveryFeeToCafe = dto.deliveryFeeToCafe;
     }
 
     if (Object.keys(data).length === 0) return order;
@@ -4015,8 +4041,15 @@ export class OrdersService {
     this.licence.assertNewOrdersOpen(shift);
     return this.prisma.$transaction(async (tx) => {
       const orderNumber = await this.nextOrderNumber(tx, shift.id);
+      // Кому идёт доставка этого заказа (12 дек 2026): что прислал клиент,
+      // иначе снимок настройки филиала — её смена потом заказ не трогает.
+      // Не доставка — NULL.
+      const deliveryFeeToCafe =
+        data.orderType === 'DELIVERY'
+          ? (data.deliveryFeeToCafe ?? (await branchTakesDeliveryFee(tx, data.branchId)))
+          : null;
       return tx.order.create({
-        data: { ...data, shiftId: shift.id, orderNumber },
+        data: { ...data, deliveryFeeToCafe, shiftId: shift.id, orderNumber },
         include: ORDER_INCLUDE,
       });
     });

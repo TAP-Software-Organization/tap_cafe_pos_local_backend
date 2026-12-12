@@ -5,6 +5,9 @@ import {
   courierDueLeft,
   deliveryFeeToCafeOf,
   deliveryPaid,
+  effectiveFeeToCafe,
+  needsBranchFeeFlag,
+  orderFeeToCafe,
   withCourierDue,
   CourierDueSource,
 } from './courier-due';
@@ -159,5 +162,46 @@ describe('reading the branch flag', () => {
   it('reads one branch', async () => {
     expect(await branchTakesDeliveryFee(db(['b1']) as never, 'b1')).toBe(true);
     expect(await branchTakesDeliveryFee(db([]) as never, 'b1')).toBe(false);
+  });
+});
+
+describe('the order decides whose the delivery fee is (12 Dec 2026, part 2)', () => {
+  it('an order «to the cafe» in a branch that leaves the fee to couriers: the whole total', () => {
+    const o = order({ deliveryFeeToCafe: true });
+    expect(fixed(courierDue(o, false))).toBe('110.00');
+    expect(deliveryPaid(o, '100', false)).toBe(false);
+    expect(withCourierDue(o, false).deliveryFeeToCafe).toBe(true);
+  });
+
+  it('an order «to the couriers» in a branch that takes the fee: the bill without it', () => {
+    const o = order({ deliveryFeeToCafe: false });
+    expect(fixed(courierDue(o, true))).toBe('100.00');
+    expect(deliveryPaid(o, '100', true)).toBe(true);
+    expect(withCourierDue(o, true).deliveryFeeToCafe).toBe(false);
+  });
+
+  it('an order with no choice (NULL, older than the column) follows its branch', () => {
+    expect(fixed(courierDue(order({ deliveryFeeToCafe: null }), true))).toBe('110.00');
+    expect(fixed(courierDue(order({ deliveryFeeToCafe: null }), false))).toBe('100.00');
+    expect(withCourierDue(order({ deliveryFeeToCafe: null }), true).deliveryFeeToCafe).toBe(true);
+    expect(withCourierDue(order({ deliveryFeeToCafe: null })).deliveryFeeToCafe).toBe(false);
+    expect(effectiveFeeToCafe({}, false)).toBe(false);
+  });
+
+  it('says nothing (null) for an order that is not a delivery', () => {
+    expect(withCourierDue(order({ orderType: 'DINE_IN', deliveryFeeToCafe: null }), true).deliveryFeeToCafe).toBeNull();
+  });
+
+  it('asks the branch only for a delivery without a choice of its own', async () => {
+    const findMany = jest.fn(async () => [{ id: 'b1' }]);
+    const db = { branch: { findMany } } as never;
+    expect(needsBranchFeeFlag({ orderType: 'DELIVERY', deliveryFeeToCafe: null })).toBe(true);
+    expect(needsBranchFeeFlag({ orderType: 'DELIVERY', deliveryFeeToCafe: false })).toBe(false);
+    expect(needsBranchFeeFlag({ orderType: 'TAKEAWAY', deliveryFeeToCafe: null })).toBe(false);
+    expect(await orderFeeToCafe(db, { orderType: 'DELIVERY', branchId: 'b1', deliveryFeeToCafe: false })).toBe(false);
+    expect(await orderFeeToCafe(db, { orderType: 'TAKEAWAY', branchId: 'b1', deliveryFeeToCafe: null })).toBe(false);
+    expect(findMany).not.toHaveBeenCalled();
+    expect(await orderFeeToCafe(db, { orderType: 'DELIVERY', branchId: 'b1', deliveryFeeToCafe: null })).toBe(true);
+    expect(findMany).toHaveBeenCalledTimes(1);
   });
 });

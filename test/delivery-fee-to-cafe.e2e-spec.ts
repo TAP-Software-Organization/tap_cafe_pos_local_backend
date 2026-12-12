@@ -45,12 +45,13 @@ describe('delivery fee: the couriers\' or the restaurant\'s', () => {
     new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ashgabat' }).format(new Date());
 
   /// A delivery the kitchen has: 10 dishes plus a delivery fee of 10.
-  async function delivery(): Promise<{ id: string; total: number; fee: number }> {
+  async function delivery(extra: Record<string, unknown> = {}): Promise<{ id: string; total: number; fee: number }> {
     const res = await auth(request(server()).post('/orders'))
       .send({
         orderType: 'DELIVERY',
         deliveryAddress: 'Ashgabat, Oguzhan 12',
         items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 10 }],
+        ...extra,
       })
       .expect(201);
     const id = res.body.id as string;
@@ -178,6 +179,122 @@ describe('delivery fee: the couriers\' or the restaurant\'s', () => {
       const { body } = await auth(request(server()).get('/reports/summary?period=today')).expect(200);
       expect(Number(body.money.turnover)).toBeCloseTo(a.total, 2);
       expect(body.delivery.deliveryFeeToCafe).toBe(true);
+    });
+  });
+
+  /// Часть 2 (12 дек 2026): решает заказ. Снимок настройки филиала при
+  /// создании, кассир переключает; NULL — заказ старше, действует филиал.
+  describe('the order decides (part 2)', () => {
+    const getOrder = async (id: string) => (await auth(request(server()).get(`/orders/${id}`)).expect(200)).body;
+    const raw = async (id: string) =>
+      (await fixture.prisma.order.findUniqueOrThrow({ where: { id }, select: { deliveryFeeToCafe: true } })).deliveryFeeToCafe;
+    const sales = async () =>
+      (await auth(request(server()).get(`/reports/sales?from=${today()}&to=${today()}`)).expect(200)).body;
+
+    it('a new delivery keeps a snapshot of the branch setting; changing the setting later does not touch it', async () => {
+      const a = await delivery();
+      expect(await raw(a.id)).toBe(false);
+      expect((await getOrder(a.id)).deliveryFeeToCafe).toBe(false);
+      await setFeeToCafe(true);
+      const b = await delivery();
+      expect(await raw(b.id)).toBe(true);
+      // a was made while the couriers kept the fee, and still is theirs.
+      const ao = await getOrder(a.id);
+      expect(ao.deliveryFeeToCafe).toBe(false);
+      expect(Number(ao.courierDue)).toBeCloseTo(a.total - a.fee, 2);
+      expect(Number((await getOrder(b.id)).courierDue)).toBeCloseTo(b.total, 2);
+    });
+
+    it('an order «to the cafe» in a branch that leaves the fee to couriers', async () => {
+      const before = await drawer();
+      const a = await delivery({ deliveryFeeToCafe: true });
+      expect(await raw(a.id)).toBe(true);
+      const o = await getOrder(a.id);
+      expect(o.deliveryFeeToCafe).toBe(true);
+      expect(Number(o.courierDue)).toBeCloseTo(a.total, 2);
+      await pay(a.id, 'CASH', a.total);
+      const d = await drawer();
+      expect(d.deliveryFeesCash).toBe('0.00');
+      expect(Number(d.cashPayments) - Number(before.cashPayments)).toBeCloseTo(a.total, 2);
+      const r = await sales();
+      expect(r.summary.revenue).toBeCloseTo(a.total, 2);
+      expect(r.summary.paid).toBeCloseTo(a.total, 2);
+      const { body: dl } = await auth(request(server()).get(`/reports/delivery?from=${today()}&to=${today()}`)).expect(200);
+      expect(dl.deliveryFeeToCafe).toBe(false); // the branch's setting
+      expect(dl.summary.feesToCafe).toBeCloseTo(a.fee, 2);
+      await closeDelivered(a.id);
+      const { body: sum } = await auth(request(server()).get('/reports/summary?period=today')).expect(200);
+      expect(Number(sum.money.turnover)).toBeCloseTo(a.total, 2);
+    });
+
+    it('an order «to the couriers» in a branch that takes the fee', async () => {
+      await setFeeToCafe(true);
+      const a = await delivery({ deliveryFeeToCafe: false });
+      expect(await raw(a.id)).toBe(false);
+      const o = await getOrder(a.id);
+      expect(o.deliveryFeeToCafe).toBe(false);
+      expect(Number(o.courierDue)).toBeCloseTo(a.total - a.fee, 2);
+      await pay(a.id, 'CASH', a.total);
+      const d = await drawer();
+      expect(d.deliveryFeesCash).toBe('10.00');
+      const r = await sales();
+      expect(r.summary.revenue).toBeCloseTo(a.total - a.fee, 2);
+      expect(r.summary.paid).toBeCloseTo(a.total - a.fee, 2);
+      const { body: dash } = await auth(request(server()).get('/reports/dashboard?range=today')).expect(200);
+      expect(dash.channels.find((c: any) => c.type === 'DELIVERY').revenue).toBeCloseTo(a.total - a.fee, 2);
+      await closeDelivered(a.id);
+      const { body: sum } = await auth(request(server()).get('/reports/summary?period=today')).expect(200);
+      expect(Number(sum.money.turnover)).toBeCloseTo(a.total - a.fee, 2);
+    });
+
+    it('an order with no choice (NULL) follows the branch, in the order and in the reports', async () => {
+      const a = await delivery();
+      await fixture.prisma.order.update({ where: { id: a.id }, data: { deliveryFeeToCafe: null } });
+      expect((await getOrder(a.id)).deliveryFeeToCafe).toBe(false);
+      expect((await sales()).summary.revenue).toBeCloseTo(a.total - a.fee, 2);
+      await fixture.prisma.branch.update({ where: { id: world.branchId }, data: { deliveryFeeToCafe: true } });
+      const o = await getOrder(a.id);
+      expect(o.deliveryFeeToCafe).toBe(true);
+      expect(Number(o.courierDue)).toBeCloseTo(a.total, 2);
+      expect((await sales()).summary.revenue).toBeCloseTo(a.total, 2);
+      await pay(a.id, 'CASH', a.total);
+      expect((await drawer()).deliveryFeesCash).toBe('0.00');
+    });
+
+    it('the cashier switches it on the order; only a delivery has it', async () => {
+      const a = await delivery();
+      const res = await auth(request(server()).patch(`/orders/${a.id}/details`)).send({ deliveryFeeToCafe: true }).expect(200);
+      expect(res.body.deliveryFeeToCafe).toBe(true);
+      expect(Number(res.body.courierDue)).toBeCloseTo(a.total, 2);
+      expect(await raw(a.id)).toBe(true);
+      // After the courier paid, as with the trip's price: allowed, and what is
+      // still owed follows.
+      await pay(a.id, 'CASH', a.total - a.fee);
+      const back = await auth(request(server()).patch(`/orders/${a.id}/details`)).send({ deliveryFeeToCafe: false }).expect(200);
+      expect(Number(back.body.courierDueLeft)).toBe(0);
+      await auth(request(server()).patch(`/orders/${a.id}/details`)).send({ deliveryFeeToCafe: 'yes' }).expect(400);
+
+      const t = await auth(request(server()).post('/orders'))
+        .send({ orderType: 'TAKEAWAY', items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }], deliveryFeeToCafe: true })
+        .expect(201);
+      expect(t.body.deliveryFeeToCafe).toBeNull();
+      expect(await raw(t.body.id)).toBeNull();
+      await auth(request(server()).patch(`/orders/${t.body.id}/details`)).send({ deliveryFeeToCafe: true }).expect(400);
+    });
+
+    it('a takeaway that becomes a delivery takes the branch snapshot; back to takeaway it is NULL', async () => {
+      await setFeeToCafe(true);
+      const t = await auth(request(server()).post('/orders'))
+        .send({ orderType: 'TAKEAWAY', items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1 }] })
+        .expect(201);
+      const toDelivery = await auth(request(server()).patch(`/orders/${t.body.id}/type`))
+        .send({ orderType: 'DELIVERY', deliveryAddress: 'Mir 7' })
+        .expect(200);
+      expect(toDelivery.body.deliveryFeeToCafe).toBe(true);
+      expect(await raw(t.body.id)).toBe(true);
+      const back = await auth(request(server()).patch(`/orders/${t.body.id}/type`)).send({ orderType: 'TAKEAWAY' }).expect(200);
+      expect(back.body.deliveryFeeToCafe).toBeNull();
+      expect(await raw(t.body.id)).toBeNull();
     });
   });
 });

@@ -1,4 +1,4 @@
-import { branchTakesDeliveryFee, courierDue } from '../orders/courier-due';
+import { courierDue, orderFeeToCafe } from '../orders/courier-due';
 import {
   BadRequestException,
   ConflictException,
@@ -2126,8 +2126,8 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
 
     const lang = this.langOf({ language: printer.language });
     // «В ресторан» — what the courier hands over: the whole total where the
-    // branch takes the delivery fee itself (delivery_fee_to_cafe).
-    const feeToCafe = await branchTakesDeliveryFee(this.prisma, order.branchId);
+    // delivery fee is the cafe's (the order's choice, else its branch's).
+    const feeToCafe = await orderFeeToCafe(this.prisma, order);
     const slip = buildCourierTicket({
       orderNumber: order.orderNumber,
       lang,

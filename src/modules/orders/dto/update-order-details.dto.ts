@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsISO8601, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
+import { IsBoolean, IsISO8601, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { MAX_NOTE_LENGTH } from './add-item.dto';
 
 /**
@@ -55,6 +55,14 @@ export class UpdateOrderDetailsDto {
   @Min(0)
   @Max(10000)
   deliveryFee?: number | null;
+
+  /// Кому идёт плата за доставку этого заказа (12 дек 2026): true — ресторану
+  /// (курьер сдаёт всё, доставка — выручка), false — курьерам. Только у
+  /// доставки.
+  @ApiPropertyOptional({ description: 'Delivery fee to the cafe (true) or the couriers (false); deliveries only' })
+  @IsOptional()
+  @IsBoolean()
+  deliveryFeeToCafe?: boolean;
 
   @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()

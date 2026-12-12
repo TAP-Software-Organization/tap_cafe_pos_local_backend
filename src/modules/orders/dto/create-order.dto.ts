@@ -108,6 +108,14 @@ export class CreateOrderDto {
   @Max(10000)
   deliveryFee?: number;
 
+  /// Кому идёт плата за доставку этого заказа (12 дек 2026): true — ресторану
+  /// (курьер сдаёт всё), false — курьерам (сдаёт без доставки). Нет поля —
+  /// как настроен филиал (branches.delivery_fee_to_cafe). Только для доставки.
+  @ApiPropertyOptional({ description: 'Delivery fee to the cafe (true) or the couriers (false); the branch setting when absent' })
+  @IsOptional()
+  @IsBoolean()
+  deliveryFeeToCafe?: boolean;
+
 
   @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()

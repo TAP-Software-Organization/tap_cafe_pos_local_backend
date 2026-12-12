@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
-import { inHours, localDay, periodOut, type Period } from './sales-reports.service';
+import { inHours, localDay, orderFeeToCafe, periodOut, type Period } from './sales-reports.service';
 
 /**
  * «Отчёты → Доставка»: what guests paid for delivery and what of it the
@@ -22,13 +22,18 @@ import { inHours, localDay, periodOut, type Period } from './sales-reports.servi
  * Courier money comes from `deliveries` — only orders that went through the
  * courier flow have a row there. The rest show under «не назначен».
  *
- * `deliveryFeeToCafe` (12 Dec 2026, branches.delivery_fee_to_cafe) says whose
- * the fees are, so the screen can label them «ресторану» or «курьерам»; the
- * sums are the same either way.
+ * `deliveryFeeToCafe` is the branch's setting (12 Dec 2026): false — the
+ * couriers keep the fees (the default), true — the cafe takes them and pays
+ * its couriers a wage. Each order decides for itself (a snapshot of that
+ * setting, the cashier may switch it; NULL — the branch), so the totals also
+ * say how much of the fees went to the cafe (`feesToCafe`) — the rest went to
+ * the couriers. The fee sums themselves are the same either way.
  */
 export type DeliveryTotals = {
   orders: number;
   fees: number;
+  /** Of `fees`, what went to the cafe (orders whose fee is the cafe's). */
+  feesToCafe: number;
   freeOrders: number;
   closedOrders: number;
   closedFees: number;
@@ -122,6 +127,7 @@ export class DeliveryReportsService {
     const [r] = await this.prisma.$queryRaw<DeliveryTotals[]>`
       SELECT COUNT(o.id)::int AS orders,
              COALESCE(SUM(o.delivery_fee), 0)::float AS fees,
+             COALESCE(SUM(o.delivery_fee) FILTER (WHERE ${orderFeeToCafe('o')}), 0)::float AS "feesToCafe",
              COUNT(*) FILTER (WHERE o.delivery_fee = 0)::int AS "freeOrders",
              COUNT(*) FILTER (WHERE o.order_status = 'CLOSED')::int AS "closedOrders",
              COALESCE(SUM(o.delivery_fee) FILTER (WHERE o.order_status = 'CLOSED'), 0)::float AS "closedFees",
@@ -135,6 +141,7 @@ export class DeliveryReportsService {
     return {
       orders: r?.orders ?? 0,
       fees: num(r?.fees),
+      feesToCafe: num(r?.feesToCafe),
       freeOrders: r?.freeOrders ?? 0,
       closedOrders: r?.closedOrders ?? 0,
       closedFees: num(r?.closedFees),

@@ -147,7 +147,7 @@ describe('ShiftDrawerService', () => {
       await new ShiftDrawerService(db as never).drawer(shift);
       const q = db.sql.join('\n');
       expect(q).toContain('LEAST(o.delivery_fee, GREATEST(0, paid.cap - (o.total - o.delivery_fee)))');
-      expect(q).toContain('NOT b.delivery_fee_to_cafe');
+      expect(q).toContain('NOT COALESCE(o.delivery_fee_to_cafe, b.delivery_fee_to_cafe, false)');
       expect(q).toContain('CASE WHEN pw.id = fee.last_id THEN LEAST(fee.fee, pw.amount) ELSE 0 END AS fee_cut');
       expect(q).toContain('SUM(pn.fee_cut)');
       expect(q).toContain('op.shift_id = ');

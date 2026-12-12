@@ -170,7 +170,7 @@ describe('offline reports (the cabinet reports on the box)', () => {
     expect(() => periodOf('Asia/Ashgabat', '2026-02-30', undefined, now)).toThrow('YYYY-MM-DD');
     expect(() => periodOf('Asia/Ashgabat', '2026-11-10', '2026-11-09', now)).toThrow('starts after');
     expect(() => periodOf('Asia/Ashgabat', '2025-01-01', '2026-11-01', now)).toThrow('at most');
-    expect(summarize({ orders: 4, fees: 50, freeOrders: 1, closedOrders: 1, closedFees: 20, courierFees: 15, cashCollected: 120, cashHandedOver: 80 }))
+    expect(summarize({ orders: 4, fees: 50, feesToCafe: 0, freeOrders: 1, closedOrders: 1, closedFees: 20, courierFees: 15, cashCollected: 120, cashHandedOver: 80 }))
       .toMatchObject({ avgFee: 12.5, openOrders: 3, openFees: 30, cafeKeeps: 35, cashOnHand: 40 });
   });
 

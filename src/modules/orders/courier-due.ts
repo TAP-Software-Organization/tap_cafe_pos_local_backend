@@ -9,6 +9,22 @@ export interface CourierDueSource {
   deliveryFee: Prisma.Decimal.Value | null;
   amountPaid: Prisma.Decimal.Value;
   paymentMethod: string | null;
+  /// The order's own choice of whose the delivery fee is
+  /// (`orders.delivery_fee_to_cafe`, 12 Dec 2026); null — not set, the
+  /// branch's setting decides. Optional so a row read without it still works.
+  deliveryFeeToCafe?: boolean | null;
+}
+
+/// Whose the delivery fee of this order is (12 Dec 2026): the order's own
+/// choice, else `branchFeeToCafe` — its branch's setting
+/// (`branches.delivery_fee_to_cafe`), which the caller reads once per branch,
+/// not per order. The same rule as `feeToCafe` in the reports' SQL:
+/// COALESCE(orders.delivery_fee_to_cafe, branches.delivery_fee_to_cafe, false).
+export function effectiveFeeToCafe(
+  order: { deliveryFeeToCafe?: boolean | null },
+  branchFeeToCafe = false,
+): boolean {
+  return order.deliveryFeeToCafe ?? branchFeeToCafe;
 }
 
 /// What the courier pays the cafe at pickup for a delivery order.
@@ -29,22 +45,22 @@ export interface CourierDueSource {
 /// Null for anything that is not a delivery, so a client can tell "no courier
 /// involved" from "the courier owes nothing".
 ///
-/// `feeToCafe` is the branch's `delivery_fee_to_cafe` (12 Dec 2026): a
-/// restaurant that pays its couriers a wage takes the delivery fee itself, so
-/// the courier hands over the whole total. False — the fee is the courier's,
-/// as above. The caller reads the flag once per branch, not per order
-/// (`deliveryFeeToCafeOf`); the cloud's `paidAtTill` / `payAtPickup` follow
-/// the same rule.
-export function courierDue(order: CourierDueSource, feeToCafe = false): Money | null {
+/// Where the delivery fee is the cafe's (12 Dec 2026: the order's
+/// `deliveryFeeToCafe`, else `branchFeeToCafe` — see effectiveFeeToCafe) the
+/// cafe pays its couriers a wage and takes the fee, so the courier hands over
+/// the whole total. Otherwise the fee is the courier's, as above. The cloud's
+/// `paidAtTill` / `payAtPickup` follow the same rule.
+export function courierDue(order: CourierDueSource, branchFeeToCafe = false): Money | null {
   if (order.orderType !== 'DELIVERY') return null;
   if (order.paymentMethod === 'CARD') return ZERO;
-  const due = round2(money(order.total).sub(feeToCafe ? 0 : (order.deliveryFee ?? 0)));
+  const toCafe = effectiveFeeToCafe(order, branchFeeToCafe);
+  const due = round2(money(order.total).sub(toCafe ? 0 : (order.deliveryFee ?? 0)));
   return due.lt(0) ? ZERO : due;
 }
 
 /// What is still to take from the courier, given what has been paid.
-export function courierDueLeft(order: CourierDueSource, feeToCafe = false): Money | null {
-  const due = courierDue(order, feeToCafe);
+export function courierDueLeft(order: CourierDueSource, branchFeeToCafe = false): Money | null {
+  const due = courierDue(order, branchFeeToCafe);
   if (due === null) return null;
   const left = round2(due.sub(order.amountPaid));
   return left.lt(0) ? ZERO : left;
@@ -61,10 +77,10 @@ export function courierDueLeft(order: CourierDueSource, feeToCafe = false): Mone
 export function deliveryPaid(
   order: CourierDueSource,
   amountPaid: Prisma.Decimal.Value = order.amountPaid,
-  feeToCafe = false,
+  branchFeeToCafe = false,
 ): boolean {
   if (order.orderType !== 'DELIVERY') return false;
-  const needed = order.paymentMethod === 'CARD' ? money(order.total) : courierDue(order, feeToCafe)!;
+  const needed = order.paymentMethod === 'CARD' ? money(order.total) : courierDue(order, branchFeeToCafe)!;
   return money(amountPaid).gte(needed);
 }
 
@@ -101,13 +117,25 @@ export const CLOSABLE_DELIVERY_STATUSES = [
 
 /// The courier fields every order response carries, so the till can say
 /// "Курьер платит X TMT" without doing the sum itself.
-export function withCourierDue<T extends CourierDueSource>(order: T, feeToCafe = false) {
+///
+/// `deliveryFeeToCafe` goes out as the effective value (12 Dec 2026): never
+/// null on a delivery — an order older than the column reads its branch's
+/// setting — so the till shows its switch as it really counts; null on
+/// anything that is not a delivery.
+export function withCourierDue<T extends CourierDueSource>(order: T, branchFeeToCafe = false) {
   return {
     ...order,
-    courierDue: courierDue(order, feeToCafe),
-    courierDueLeft: courierDueLeft(order, feeToCafe),
+    deliveryFeeToCafe:
+      order.orderType === 'DELIVERY' ? effectiveFeeToCafe(order, branchFeeToCafe) : null,
+    courierDue: courierDue(order, branchFeeToCafe),
+    courierDueLeft: courierDueLeft(order, branchFeeToCafe),
   };
 }
+
+/// Whether the branch's setting is needed for this order: a delivery that has
+/// no choice of its own (made before the column, or by an old client).
+export const needsBranchFeeFlag = (order: { orderType: string; deliveryFeeToCafe?: boolean | null }) =>
+  order.orderType === 'DELIVERY' && order.deliveryFeeToCafe == null;
 
 type BranchReader = { branch: Pick<Prisma.TransactionClient['branch'], 'findMany'> };
 
@@ -139,6 +167,18 @@ export async function branchesTakingDeliveryFee(db: BranchReader): Promise<Set<s
 /// The same for one branch.
 export async function branchTakesDeliveryFee(db: BranchReader, branchId: string): Promise<boolean> {
   return (await deliveryFeeToCafeOf(db, [branchId])).has(branchId);
+}
+
+/// Whose the delivery fee of one order is, effective (effectiveFeeToCafe):
+/// false for anything that is not a delivery, the order's own choice when it
+/// has one, and only otherwise a lookup of its branch.
+export async function orderFeeToCafe(
+  db: BranchReader,
+  order: { orderType: string; branchId: string; deliveryFeeToCafe?: boolean | null },
+): Promise<boolean> {
+  if (order.orderType !== 'DELIVERY') return false;
+  if (order.deliveryFeeToCafe != null) return order.deliveryFeeToCafe;
+  return branchTakesDeliveryFee(db, order.branchId);
 }
 
 /// What has really been paid on an order: captured money less refunds.

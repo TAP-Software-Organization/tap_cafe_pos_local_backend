@@ -34,8 +34,9 @@ import { paymentsNetOfFee, periodOut, type Period } from './sales-reports.servic
  * правило, что tillPayments в «Отчётах» (`paymentsNetOfFee`): доставка
  * снимается с последней оплаты заказа и не больше, чем заплачено сверх еды.
  * Снятое отдаётся отдельно: deliveryFeesCash / deliveryFeesCard /
- * deliveryFeesOther («Доставка — курьерам»). Филиал, который забирает
- * доставку себе (branches.delivery_fee_to_cafe), ничего не снимает — поля 0.
+ * deliveryFeesOther («Доставка — курьерам»). Заказ, чья доставка идёт
+ * ресторану (orders.delivery_fee_to_cafe, NULL — настройка филиала), ничего
+ * не снимает.
  * Возвраты — в смене, из ящика которой они ушли (по времени,
  * как shift-drawer.service.ts на боксе). Смена без сохранённой сверки
  * (закрыта старым боксом) получает ожидаемое, посчитанное здесь, и разницу по

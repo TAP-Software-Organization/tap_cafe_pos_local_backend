@@ -4,10 +4,10 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { keepBoxMoney } from './box-owned-money';
 import {
   branchesTakingDeliveryFee,
-  branchTakesDeliveryFee,
   CLOSABLE_DELIVERY_STATUSES,
   courierDelivered,
   deliveryPaid,
+  orderFeeToCafe,
   paidFromPayments,
   withCourierDue,
 } from './courier-due';
@@ -303,9 +303,10 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
         const amountPaid = await paidFromPayments(tx, orderId);
         // Delivered with no money from the courier: left as it is, and the
         // till shows a delivered order still waiting to be paid.
-        const keep = feeToCafe
-          ? feeToCafe.has(order.branchId)
-          : await branchTakesDeliveryFee(tx, order.branchId);
+        // Whose the fee is: the order's own choice, else its branch's.
+        const keep =
+          order.deliveryFeeToCafe ??
+          (feeToCafe ? feeToCafe.has(order.branchId) : await orderFeeToCafe(tx, order));
         if (!deliveryPaid(order, amountPaid, keep)) return null;
 
         const now = new Date();

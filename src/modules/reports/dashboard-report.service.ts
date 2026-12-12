@@ -27,8 +27,21 @@ export class DashboardReportService {
     // and its database session run on UTC (see zoned-day.ts).
     const branchRow = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { timezone: true, deliveryFeeToCafe: true } });
     const tz = branchRow?.timezone ?? 'Asia/Ashgabat';
-    // The branch takes the delivery fee itself (12 Dec 2026): it is revenue too.
-    const feeOff = (fee: unknown) => (branchRow?.deliveryFeeToCafe ? 0 : Number(fee ?? 0));
+    // Whose the delivery fee is decides the order (12 Dec 2026), else the
+    // branch: when it is the cafe's it is revenue too. Groups come split by
+    // the order's choice and are folded back into one row per key.
+    const branchKeeps = branchRow?.deliveryFeeToCafe === true;
+    const fold = <K extends string | null>(
+      rows: { key: K; toCafe: boolean | null; count: number; total: unknown; fee: unknown }[],
+    ) => {
+      const out = new Map<K, { orders: number; revenue: number }>();
+      for (const r of rows) {
+        const cur = out.get(r.key) ?? { orders: 0, revenue: 0 };
+        const fee = (r.toCafe ?? branchKeeps) ? 0 : Number(r.fee ?? 0);
+        out.set(r.key, { orders: cur.orders + r.count, revenue: cur.revenue + Number(r.total ?? 0) - fee });
+      }
+      return [...out.entries()];
+    };
     const start = startOfDayIn(tz, now, days - 1);
     const prevStart = startOfDayIn(tz, now, 2 * days - 1);
     const ACTIVE = ['PENDING', 'OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY', 'SERVED', 'OUT_FOR_DELIVERY'];
@@ -89,13 +102,13 @@ export class DashboardReportService {
           WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED' AND created_at >= ${start}
           GROUP BY 1 ORDER BY 1`,
         this.prisma.order.groupBy({
-          by: ['orderType'],
+          by: ['orderType', 'deliveryFeeToCafe'],
           where: { branchId, orderStatus: { not: 'CANCELLED' }, createdAt: { gte: start } },
           _count: { _all: true },
           _sum: { total: true, deliveryFee: true },
         }),
         this.prisma.order.groupBy({
-          by: ['paymentMethod'],
+          by: ['paymentMethod', 'deliveryFeeToCafe'],
           where: { branchId, orderStatus: { not: 'CANCELLED' }, createdAt: { gte: start } },
           _count: { _all: true },
           _sum: { total: true, deliveryFee: true },
@@ -146,8 +159,12 @@ export class DashboardReportService {
         return { date: r.date, revenue: Number(m?.money ?? 0), orders: Number(m?.orders ?? 0) };
       }),
       ordersByHour,
-      channels: channels.map((c) => ({ type: c.orderType, orders: c._count._all, revenue: Number(c._sum.total ?? 0) - feeOff(c._sum.deliveryFee) })),
-      payments: payments.map((p) => ({ method: p.paymentMethod ?? 'UNKNOWN', orders: p._count._all, revenue: Number(p._sum.total ?? 0) - feeOff(p._sum.deliveryFee) })),
+      channels: fold(channels.map((c) => ({ key: c.orderType, toCafe: c.deliveryFeeToCafe, count: c._count._all, total: c._sum.total, fee: c._sum.deliveryFee }))).map(
+        ([type, v]) => ({ type, ...v }),
+      ),
+      payments: fold(payments.map((p) => ({ key: p.paymentMethod ?? 'UNKNOWN', toCafe: p.deliveryFeeToCafe, count: p._count._all, total: p._sum.total, fee: p._sum.deliveryFee }))).map(
+        ([method, v]) => ({ method, ...v }),
+      ),
       topDishes,
       statusCounts: statusRows.map((s) => ({ status: s.orderStatus, count: s._count._all })),
       recentOrders: recent.map((o) => ({

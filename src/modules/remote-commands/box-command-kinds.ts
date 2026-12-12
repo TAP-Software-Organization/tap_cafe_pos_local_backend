@@ -78,6 +78,12 @@ export const ALL_TILL_KINDS_SINCE = '1.1.24';
 export const DEBT_TRANSFER_SINCE = '1.1.27';
 /** Бокс 1.1.35: кассы филиала и переводы между ними. */
 export const CASH_DESKS_SINCE = '1.1.35';
+/**
+ * Бокс 1.1.39: кому идёт доставка — на заказе (deliveryFeeToCafe в
+ * order.create / order.details). Старый бокс поле отверг бы (whitelist), так
+ * что команда с ним ему не ставится; без поля — как раньше.
+ */
+export const ORDER_FEE_TYPE_SINCE = '1.1.39';
 export const BOX_COMMAND_SINCE: Partial<Record<BoxCommandKind, string>> = {
   'order.create': NEW_TILL_KINDS_SINCE,
   'order.add_items': NEW_TILL_KINDS_SINCE,
@@ -135,6 +141,9 @@ export function versionAtLeast(have: string | null | undefined, need: string): b
  * (`order.print_bill` с `lines`) старый бокс напечатал бы целиком — ему не шлём.
  */
 export function commandMinVersion(cmd: { kind: string; payload?: Record<string, unknown> | null }): string | null {
+  if ((cmd.kind === 'order.create' || cmd.kind === 'order.details') && typeof cmd.payload?.deliveryFeeToCafe === 'boolean') {
+    return ORDER_FEE_TYPE_SINCE;
+  }
   const since = BOX_COMMAND_SINCE[cmd.kind as BoxCommandKind];
   if (since) return since;
   if (cmd.kind === 'order.print_bill' && Array.isArray(cmd.payload?.lines)) return NEW_TILL_KINDS_SINCE;
@@ -471,6 +480,8 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
           customerPhone: text(p, 'customerPhone', { max: 20 }),
           deliveryAddress: orderType === 'DELIVERY' ? deliveryAddress : undefined,
           deliveryFee: orderType === 'DELIVERY' ? amount(p, 'deliveryFee', { min: 0, max: 10000 }) : undefined,
+          // Кому идёт доставка; нет поля — бокс берёт настройку филиала.
+          deliveryFeeToCafe: orderType === 'DELIVERY' && p.deliveryFeeToCafe != null ? bool(p, 'deliveryFeeToCafe') : undefined,
           note: text(p, 'note', { max: 500 }),
           scheduledFor: when(p, 'scheduledFor') ?? undefined,
           overrideBookingHold: p.overrideBookingHold === true ? true : undefined,
@@ -528,6 +539,8 @@ export function checkBoxCommand(kind: unknown, raw: unknown): CheckedCommand {
         customerPhone: str('customerPhone', 20),
         deliveryAddress: str('deliveryAddress', 250),
         deliveryFee: fee,
+        // Кому идёт доставка этого заказа (12 дек 2026); нет поля — не трогать.
+        deliveryFeeToCafe: p.deliveryFeeToCafe != null ? bool(p, 'deliveryFeeToCafe') : undefined,
         note: str('note', 500),
         scheduledFor: when(p, 'scheduledFor'),
       });

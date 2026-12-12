@@ -1010,6 +1010,14 @@ model Order {
   /// цену назначает филиал, и пересчёт читает её заново (порог бесплатной
   /// доставки). `deliveryFee` держит ту цену, которую платят, в обоих случаях.
   deliveryFeeOverride Decimal?      @map("delivery_fee_override") @db.Decimal(10, 2)
+  /// Кому идёт плата за доставку этого заказа (12 дек 2026, парная миграция
+  /// 20261212200000_order_delivery_fee_to_cafe): true — ресторану (курьер
+  /// сдаёт всё, доставка — выручка), false — курьерам (оставляют себе).
+  /// Снимок настройки филиала при создании доставки; кассир переключает на
+  /// заказе. NULL — заказ старше этой версии или не доставка: действует
+  /// branches.delivery_fee_to_cafe. Эффективно:
+  /// COALESCE(orders.delivery_fee_to_cafe, branches.delivery_fee_to_cafe, false).
+  deliveryFeeToCafe   Boolean?      @map("delivery_fee_to_cafe")
   /// What this order was charged for holding the table, snapshotted the way
   /// the delivery fee is: the branch's price can change tomorrow and a bill
   /// printed today must not change with it.

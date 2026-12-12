@@ -93,8 +93,9 @@ export class ReportsService {
   /// off — so only CLOSED counts, and it counts on the day it was closed.
   ///
   /// Turnover is the cabinet's revenue (NET_TOTAL, 12 Dec 2026): without the
-  /// delivery fee where the couriers keep it, the whole total where the
-  /// branch takes the fee itself (`feeToCafe`, branches.delivery_fee_to_cafe).
+  /// delivery fee where the couriers keep it, the whole total where the fee
+  /// is the cafe's — the order's own choice (orders.delivery_fee_to_cafe),
+  /// else the branch's setting (`feeToCafe`).
   private async money(branchId: string, from: Date, to: Date, feeToCafe = false) {
     const closed: Prisma.OrderWhereInput = {
       branchId,
@@ -102,11 +103,25 @@ export class ReportsService {
       closedAt: { gte: from, lte: to },
     };
 
-    const [totals, cancelled, services, atCost, debtsIssued, debtsRepaid] = await Promise.all([
+    const [totals, couriersFees, cancelled, services, atCost, debtsIssued, debtsRepaid] = await Promise.all([
       this.prisma.order.aggregate({
         where: closed,
-        _sum: { total: true, deliveryFee: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
+        _sum: { total: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
         _count: { _all: true },
+      }),
+      // The delivery fee the couriers keep: orders whose fee is not the
+      // cafe's — set so on the order, or left to a branch that leaves it to
+      // them.
+      this.prisma.order.aggregate({
+        where: {
+          AND: [
+            closed,
+            feeToCafe
+              ? { deliveryFeeToCafe: false }
+              : { OR: [{ deliveryFeeToCafe: false }, { deliveryFeeToCafe: null }] },
+          ],
+        },
+        _sum: { deliveryFee: true },
       }),
       this.prisma.order.count({
         where: {
@@ -150,9 +165,7 @@ export class ReportsService {
       services.find((row) => row.direction === direction)?._sum.total ?? ZERO;
 
     const orders = totals._count._all;
-    const turnover = (totals._sum.total ?? ZERO).sub(
-      feeToCafe ? ZERO : (totals._sum.deliveryFee ?? ZERO),
-    );
+    const turnover = (totals._sum.total ?? ZERO).sub(couriersFees._sum.deliveryFee ?? ZERO);
 
     return {
       turnover: turnover.toFixed(2),
@@ -435,7 +448,8 @@ export class ReportsService {
     const closedFees = num(t?.closed_fees);
     const closedOrders = t?.closed_orders ?? 0;
     return {
-      // Whose the fees are (branches.delivery_fee_to_cafe): the till labels
+      // The branch's default of whose the fees are (branches.delivery_fee_to_cafe;
+      // each order may say otherwise): the till labels
       // them «ресторану» / «курьерам». Added field, 12 Dec 2026.
       deliveryFeeToCafe: feeToCafe,
       orders,

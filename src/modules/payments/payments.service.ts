@@ -9,8 +9,8 @@ import { KitchenService } from '../kitchen/kitchen.service';
 import { CustomersService } from '../customers/customers.service';
 import { OrdersService } from '../orders/orders.service';
 import {
-  branchTakesDeliveryFee,
   courierDelivered,
+  orderFeeToCafe,
   deliveryPaid,
   paidFromPayments,
   withCourierDue,
@@ -628,14 +628,15 @@ export class PaymentsService {
   // Shared helpers
   // ---------------------------------------------------------------------
 
-  /// Whether the order's branch takes the delivery fee itself
-  /// (`branches.delivery_fee_to_cafe`): what the courier owes is the whole
-  /// total then. One lookup, and none for an order that is not a delivery.
+  /// Whether the delivery fee of this order is the cafe's (the order's own
+  /// choice, else its branch's setting): what the courier owes is the whole
+  /// total then. No lookup for an order that is not a delivery or that
+  /// carries its own choice.
   private async feeToCafe(
-    order: { orderType: string; branchId: string },
+    order: { orderType: string; branchId: string; deliveryFeeToCafe?: boolean | null },
     db: Prisma.TransactionClient = this.prisma,
   ): Promise<boolean> {
-    return order.orderType === 'DELIVERY' && branchTakesDeliveryFee(db, order.branchId);
+    return orderFeeToCafe(db, order);
   }
 
   private async syncAmountPaid(

@@ -5,6 +5,7 @@ import {
   BoxCommandShapeError,
   NEEDS_OPEN_SHIFT,
   NEW_TILL_KINDS_SINCE,
+  ORDER_FEE_TYPE_SINCE,
   boxKnowsCommand,
   checkBoxCommand,
   commandMinVersion,
@@ -171,5 +172,34 @@ describe('команды «как на кассе»: форма и версии'
       }
       expect(kindsForBox('1.1.25')).not.toContain('debt.transfer');
     });
+  });
+});
+
+describe('кому идёт доставка на заказе (12 дек 2026, бокс 1.1.39)', () => {
+  it('order.details берёт deliveryFeeToCafe да/нет и шлёт только боксу 1.1.39+', () => {
+    const on = checkBoxCommand('order.details', { orderId: id, deliveryFeeToCafe: true });
+    expect(on.payload).toEqual({ orderId: id, deliveryFeeToCafe: true });
+    expect(checkBoxCommand('order.details', { orderId: id, deliveryFeeToCafe: false }).payload).toEqual({ orderId: id, deliveryFeeToCafe: false });
+    expect(() => checkBoxCommand('order.details', { orderId: id, deliveryFeeToCafe: 'yes' })).toThrow(/true or false/);
+    expect(commandMinVersion(on)).toBe(ORDER_FEE_TYPE_SINCE);
+    expect(boxKnowsCommand('1.1.38', on)).toBe(false);
+    expect(boxKnowsCommand('1.1.39', on)).toBe(true);
+  });
+
+  it('без поля — команда та же, что и была, и её знает старый бокс', () => {
+    const c = checkBoxCommand('order.details', { orderId: id, note: 'x' });
+    expect(c.payload).not.toHaveProperty('deliveryFeeToCafe');
+    expect(commandMinVersion(c)).toBe(NEW_TILL_KINDS_SINCE);
+    expect(boxKnowsCommand('1.1.38', c)).toBe(true);
+  });
+
+  it('order.create: поле только у доставки', () => {
+    const items = [{ itemType: 'DISH', dishId: id2, quantity: 1 }];
+    const d = checkBoxCommand('order.create', { orderType: 'DELIVERY', deliveryAddress: 'Mir 7', deliveryFeeToCafe: true, items });
+    expect(d.payload).toMatchObject({ orderType: 'DELIVERY', deliveryFeeToCafe: true });
+    expect(commandMinVersion(d)).toBe(ORDER_FEE_TYPE_SINCE);
+    const t = checkBoxCommand('order.create', { orderType: 'TAKEAWAY', deliveryFeeToCafe: true, items });
+    expect(t.payload).not.toHaveProperty('deliveryFeeToCafe');
+    expect(commandMinVersion(t)).toBe(NEW_TILL_KINDS_SINCE);
   });
 });
