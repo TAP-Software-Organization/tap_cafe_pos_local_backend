@@ -1,8 +1,11 @@
 import {
+  branchTakesDeliveryFee,
   courierDelivered,
   courierDue,
   courierDueLeft,
+  deliveryFeeToCafeOf,
   deliveryPaid,
+  withCourierDue,
   CourierDueSource,
 } from './courier-due';
 
@@ -99,5 +102,62 @@ describe('whether the courier has handed it over', () => {
   it('goes by the order when there is no delivery row', () => {
     expect(courierDelivered({ orderStatus: 'DELIVERED' }, null)).toBe(true);
     expect(courierDelivered({ orderStatus: 'READY' }, null)).toBe(false);
+  });
+});
+
+describe('a branch that takes the delivery fee itself (delivery_fee_to_cafe, 12 Dec 2026)', () => {
+  it('has the courier hand over the whole total in cash', () => {
+    expect(fixed(courierDue(order(), true))).toBe('110.00');
+    expect(fixed(courierDueLeft(order({ amountPaid: '100' }), true))).toBe('10.00');
+    expect(fixed(courierDueLeft(order({ amountPaid: '110' }), true))).toBe('0.00');
+  });
+
+  it('still owes nothing at pickup for a card delivery', () => {
+    expect(fixed(courierDue(order({ paymentMethod: 'CARD' }), true))).toBe('0.00');
+  });
+
+  it('is paid for only once the fee is in too', () => {
+    expect(deliveryPaid(order(), '100', true)).toBe(false);
+    expect(deliveryPaid(order(), '110', true)).toBe(true);
+  });
+
+  it('decorates the order with the same figures', () => {
+    const d = withCourierDue(order(), true);
+    expect(fixed(d.courierDue)).toBe('110.00');
+    expect(fixed(d.courierDueLeft)).toBe('110.00');
+    expect(fixed(withCourierDue(order()).courierDue)).toBe('100.00');
+  });
+
+  it('is still not a thing for dine-in', () => {
+    expect(courierDue(order({ orderType: 'DINE_IN' }), true)).toBeNull();
+  });
+});
+
+describe('reading the branch flag', () => {
+  const db = (flagged: string[]) => {
+    const findMany = jest.fn(async ({ where }: { where: { id?: { in: string[] } } }) =>
+      flagged.filter((id) => !where.id || where.id.in.includes(id)).map((id) => ({ id })),
+    );
+    return { branch: { findMany } } as never as { branch: { findMany: jest.Mock } };
+  };
+
+  it('asks once for a whole list, whatever the number of orders', async () => {
+    const d = db(['b1']);
+    const keep = await deliveryFeeToCafeOf(d as never, ['b1', 'b1', 'b2', 'b1']);
+    expect(d.branch.findMany).toHaveBeenCalledTimes(1);
+    expect(d.branch.findMany.mock.calls[0][0].where).toEqual({ id: { in: ['b1', 'b2'] }, deliveryFeeToCafe: true });
+    expect(keep.has('b1')).toBe(true);
+    expect(keep.has('b2')).toBe(false);
+  });
+
+  it('does not ask at all when there is no delivery in the list', async () => {
+    const d = db(['b1']);
+    expect((await deliveryFeeToCafeOf(d as never, [])).size).toBe(0);
+    expect(d.branch.findMany).not.toHaveBeenCalled();
+  });
+
+  it('reads one branch', async () => {
+    expect(await branchTakesDeliveryFee(db(['b1']) as never, 'b1')).toBe(true);
+    expect(await branchTakesDeliveryFee(db([]) as never, 'b1')).toBe(false);
   });
 });

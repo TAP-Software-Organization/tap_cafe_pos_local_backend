@@ -30,7 +30,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { AutoPrintService } from '../kitchen/auto-print.service';
 import { ReceiptLogoService } from '../kitchen/receipt-logo.service';
 import { billStaff } from './bill-staff';
-import { CourierDueSource, withCourierDue } from './courier-due';
+import { CourierDueSource, deliveryFeeToCafeOf, withCourierDue } from './courier-due';
 import { PUBLIC_ORDER_CYCLE, publicOrderNumber } from '../../common/utils/public-order-number';
 import { receiptTarget } from '../settings/receipt-printer-target';
 import {
@@ -190,9 +190,9 @@ type ListedOrder = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
 /// to three separate apps is how they come to disagree.
 function withItemStatus<
   T extends { items: OrderItemRow[]; orderStatus: OrderStatus } & CourierDueSource,
->(order: T) {
+>(order: T, feeToCafe = false) {
   return {
-    ...withCourierDue(order),
+    ...withCourierDue(order, feeToCafe),
     // An order can be OPEN and still be waiting for someone here to take it.
     // That is not a contradiction: the status says the order is live, and this
     // says nobody on this floor has accepted its lines. An order arriving over
@@ -221,6 +221,19 @@ function withItemStatus<
       imageUrl: imageUrl(image ?? null),
     })),
   };
+}
+
+/// withItemStatus over a list, with the branch's delivery-fee rule
+/// (`branches.delivery_fee_to_cafe`) read once for the whole list — and not
+/// at all when there is no delivery in it.
+async function withItemStatuses<
+  T extends { items: OrderItemRow[]; orderStatus: OrderStatus; branchId: string } & CourierDueSource,
+>(prisma: PrismaService, orders: T[]) {
+  const keep = await deliveryFeeToCafeOf(
+    prisma,
+    orders.filter((o) => o.orderType === 'DELIVERY').map((o) => o.branchId),
+  );
+  return orders.map((o) => withItemStatus(o, keep.has(o.branchId)));
 }
 
 /// Имена тех, кто добавил подзаказ и кто закрыл заказ.
@@ -513,7 +526,7 @@ export class OrdersService {
     }
 
     return {
-      items: await withAuthorNames(this.prisma, items.map(withItemStatus)),
+      items: await withAuthorNames(this.prisma, await withItemStatuses(this.prisma, items)),
       total,
       page: safePage,
       limit,
@@ -676,7 +689,7 @@ export class OrdersService {
       include: ORDER_INCLUDE,
       orderBy: { createdAt: 'asc' },
     });
-    return withAuthorNames(this.prisma, rows.map(withItemStatus));
+    return withAuthorNames(this.prisma, await withItemStatuses(this.prisma, rows));
   }
 
   /// Официант берёт заказ «со стола», если стол его — или ничей: о таком
@@ -3688,7 +3701,7 @@ export class OrdersService {
     }
     // Accepting is what makes a guest's order the kitchen's business.
     this.autoPrint.schedule(accepted.id);
-    const [decorated] = await withAuthorNames(this.prisma, [withItemStatus(accepted)]);
+    const [decorated] = await withAuthorNames(this.prisma, await withItemStatuses(this.prisma, [accepted]));
     await this.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
     return decorated;
   }
@@ -5034,7 +5047,7 @@ export class OrdersService {
     // refused dish from a waiting one — this was the only endpoint returning
     // the raw row.
     if (!order) return null;
-    const [named] = await withAuthorNames(this.prisma, [withItemStatus(order)]);
+    const [named] = await withAuthorNames(this.prisma, await withItemStatuses(this.prisma, [order]));
     return named;
   }
 
@@ -5043,7 +5056,7 @@ export class OrdersService {
     if (!order || order.branchId !== branchId) {
       throw new NotFoundException('Order not found');
     }
-    const [named] = await withAuthorNames(this.prisma, [withItemStatus(order)]);
+    const [named] = await withAuthorNames(this.prisma, await withItemStatuses(this.prisma, [order]));
     return named;
   }
 

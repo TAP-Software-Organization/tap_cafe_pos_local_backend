@@ -28,16 +28,23 @@ export interface CourierDueSource {
 ///
 /// Null for anything that is not a delivery, so a client can tell "no courier
 /// involved" from "the courier owes nothing".
-export function courierDue(order: CourierDueSource): Money | null {
+///
+/// `feeToCafe` is the branch's `delivery_fee_to_cafe` (12 Dec 2026): a
+/// restaurant that pays its couriers a wage takes the delivery fee itself, so
+/// the courier hands over the whole total. False — the fee is the courier's,
+/// as above. The caller reads the flag once per branch, not per order
+/// (`deliveryFeeToCafeOf`); the cloud's `paidAtTill` / `payAtPickup` follow
+/// the same rule.
+export function courierDue(order: CourierDueSource, feeToCafe = false): Money | null {
   if (order.orderType !== 'DELIVERY') return null;
   if (order.paymentMethod === 'CARD') return ZERO;
-  const due = round2(money(order.total).sub(order.deliveryFee ?? 0));
+  const due = round2(money(order.total).sub(feeToCafe ? 0 : (order.deliveryFee ?? 0)));
   return due.lt(0) ? ZERO : due;
 }
 
 /// What is still to take from the courier, given what has been paid.
-export function courierDueLeft(order: CourierDueSource): Money | null {
-  const due = courierDue(order);
+export function courierDueLeft(order: CourierDueSource, feeToCafe = false): Money | null {
+  const due = courierDue(order, feeToCafe);
   if (due === null) return null;
   const left = round2(due.sub(order.amountPaid));
   return left.lt(0) ? ZERO : left;
@@ -54,9 +61,10 @@ export function courierDueLeft(order: CourierDueSource): Money | null {
 export function deliveryPaid(
   order: CourierDueSource,
   amountPaid: Prisma.Decimal.Value = order.amountPaid,
+  feeToCafe = false,
 ): boolean {
   if (order.orderType !== 'DELIVERY') return false;
-  const needed = order.paymentMethod === 'CARD' ? money(order.total) : courierDue(order)!;
+  const needed = order.paymentMethod === 'CARD' ? money(order.total) : courierDue(order, feeToCafe)!;
   return money(amountPaid).gte(needed);
 }
 
@@ -93,12 +101,44 @@ export const CLOSABLE_DELIVERY_STATUSES = [
 
 /// The courier fields every order response carries, so the till can say
 /// "Курьер платит X TMT" without doing the sum itself.
-export function withCourierDue<T extends CourierDueSource>(order: T) {
+export function withCourierDue<T extends CourierDueSource>(order: T, feeToCafe = false) {
   return {
     ...order,
-    courierDue: courierDue(order),
-    courierDueLeft: courierDueLeft(order),
+    courierDue: courierDue(order, feeToCafe),
+    courierDueLeft: courierDueLeft(order, feeToCafe),
   };
+}
+
+type BranchReader = { branch: Pick<Prisma.TransactionClient['branch'], 'findMany'> };
+
+/// The branches among these that take the delivery fee themselves
+/// (`branches.delivery_fee_to_cafe`) — one query for the whole set, however
+/// many orders it is asked for. A branch the box does not have counts as
+/// false, the default and the rule before the setting existed.
+export async function deliveryFeeToCafeOf(
+  db: BranchReader,
+  branchIds: Iterable<string>,
+): Promise<Set<string>> {
+  const ids = [...new Set(branchIds)];
+  if (!ids.length) return new Set();
+  const rows = await db.branch.findMany({
+    where: { id: { in: ids }, deliveryFeeToCafe: true },
+    select: { id: true },
+  });
+  return new Set(rows.map((r) => r.id));
+}
+
+/// Every branch on this box that takes the delivery fee itself — for a batch
+/// of orders whose branches are not at hand (a sync batch, the reconcile).
+/// A box holds one branch or a few, so this is one small query.
+export async function branchesTakingDeliveryFee(db: BranchReader): Promise<Set<string>> {
+  const rows = await db.branch.findMany({ where: { deliveryFeeToCafe: true }, select: { id: true } });
+  return new Set(rows.map((r) => r.id));
+}
+
+/// The same for one branch.
+export async function branchTakesDeliveryFee(db: BranchReader, branchId: string): Promise<boolean> {
+  return (await deliveryFeeToCafeOf(db, [branchId])).has(branchId);
 }
 
 /// What has really been paid on an order: captured money less refunds.

@@ -73,28 +73,55 @@ const LINE_LIVE = Prisma.sql`(oi.cancelled_at IS NULL OR oi.charge_guest)`;
 const num = (v: unknown) => Number(v ?? 0) || 0;
 
 /**
+ * The order's branch takes the delivery fee itself and pays its couriers a
+ * wage (`branches.delivery_fee_to_cafe`, 12 Dec 2026). `branchCol` is the
+ * order's branch_id as the outer query names it. A primary-key lookup, once
+ * per row; false (the default) for every branch that never set it.
+ */
+export const feeToCafe = (branchCol: Prisma.Sql) =>
+  Prisma.sql`EXISTS (SELECT 1 FROM branches fb WHERE fb.id = ${branchCol} AND fb.delivery_fee_to_cafe)`;
+
+/**
  * What an order earns the cafe: its total without the delivery fee. Couriers
  * keep the delivery fee (Rasul, 8 Dec 2026), so it is not the cafe's revenue;
- * «Отчёты → Доставка» shows it on its own.
+ * «Отчёты → Доставка» shows it on its own. A branch that takes the fee itself
+ * (`delivery_fee_to_cafe`, 12 Dec 2026) earns the whole total.
+ *
+ * NET_TOTAL reads the bare columns of `orders` (total, delivery_fee,
+ * branch_id): use it only where `orders` is the one table with those names.
+ * Копия облака: apps/gateway/src/modules/cafe/sales-reports.service.ts — то же правило.
  */
-export const NET_TOTAL = Prisma.sql`(total - COALESCE(delivery_fee, 0))`;
-export const NET_TOTAL_O = Prisma.sql`(o.total - COALESCE(o.delivery_fee, 0))`;
+export const NET_TOTAL = Prisma.sql`(total - CASE WHEN ${feeToCafe(Prisma.raw('branch_id'))} THEN 0 ELSE COALESCE(delivery_fee, 0) END)`;
+export const NET_TOTAL_O = Prisma.sql`(o.total - CASE WHEN ${feeToCafe(Prisma.raw('o.branch_id'))} THEN 0 ELSE COALESCE(o.delivery_fee, 0) END)`;
 
 /**
  * The till's payments in [from, to) as `pw`, each with `net`: the amount
  * less the part of it that was the delivery fee — money the courier keeps,
  * not money in the till. An order's fee comes off its latest payment, and
  * only as much of it as was really paid (a courier who hands over the order
- * price alone paid no fee through the till).
+ * price alone paid no fee through the till). A branch that takes the fee
+ * itself (`delivery_fee_to_cafe`) has nothing taken off: net = amount.
  */
 export function tillPayments(branchId: string, from: Date, to: Date, p?: Period) {
-  return Prisma.sql`
-    pw AS (
+  return paymentsNetOfFee(Prisma.sql`
       SELECT op.* FROM order_payments op
       WHERE op.branch_id = ${branchId}::uuid
         AND (op.status = 'CAPTURED' OR op.refund_of IS NOT NULL)
         AND ${p?.shifts ? paymentInShifts(p.shifts) : Prisma.sql`COALESCE(op.captured_at, op.created_at) >= ${from} AND COALESCE(op.captured_at, op.created_at) < ${to}
-        ${p ? inHours(p, Prisma.sql`COALESCE(op.captured_at, op.created_at)`) : Prisma.empty}`}
+        ${p ? inHours(p, Prisma.sql`COALESCE(op.captured_at, op.created_at)`) : Prisma.empty}`}`);
+}
+
+/**
+ * The CTEs `pw` (the payments `select` picks), `paid`, `fee` and `pn` (`pw`
+ * with `net` and `fee_cut`, the delivery fee taken off it). One rule for
+ * «Отчёты», «Прибыль» and the shift drawer (shift-cash.service.ts,
+ * shift-drawer.service.ts), so the till and the cabinet show the same money:
+ * an order's fee comes off its latest captured payment, at most what was paid
+ * over the food — and not at all in a branch that takes the fee itself.
+ */
+export function paymentsNetOfFee(select: Prisma.Sql) {
+  return Prisma.sql`
+    pw AS (${select}
     ),
     paid AS (
       SELECT p.order_id, SUM(p.amount) AS cap,
@@ -107,10 +134,12 @@ export function tillPayments(branchId: string, from: Date, to: Date, p?: Period)
       SELECT o.id AS order_id, paid.last_id,
              LEAST(o.delivery_fee, GREATEST(0, paid.cap - (o.total - o.delivery_fee))) AS fee
       FROM orders o JOIN paid ON paid.order_id = o.id
-      WHERE o.delivery_fee > 0
+      JOIN branches b ON b.id = o.branch_id
+      WHERE o.delivery_fee > 0 AND NOT b.delivery_fee_to_cafe
     ),
     pn AS (
-      SELECT pw.*, pw.amount - CASE WHEN pw.id = fee.last_id THEN LEAST(fee.fee, pw.amount) ELSE 0 END AS net
+      SELECT pw.*, pw.amount - CASE WHEN pw.id = fee.last_id THEN LEAST(fee.fee, pw.amount) ELSE 0 END AS net,
+             CASE WHEN pw.id = fee.last_id THEN LEAST(fee.fee, pw.amount) ELSE 0 END AS fee_cut
       FROM pw LEFT JOIN fee ON fee.order_id = pw.order_id
     )`;
 }

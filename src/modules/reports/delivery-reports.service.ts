@@ -21,6 +21,10 @@ import { inHours, localDay, periodOut, type Period } from './sales-reports.servi
  *
  * Courier money comes from `deliveries` — only orders that went through the
  * courier flow have a row there. The rest show under «не назначен».
+ *
+ * `deliveryFeeToCafe` (12 Dec 2026, branches.delivery_fee_to_cafe) says whose
+ * the fees are, so the screen can label them «ресторану» or «курьерам»; the
+ * sums are the same either way.
  */
 export type DeliveryTotals = {
   orders: number;
@@ -43,7 +47,7 @@ export class DeliveryReportsService {
     const { start, end, prevStart } = p;
     const C = Prisma.sql`created_at`;
     const OC = Prisma.sql`o.created_at`;
-    const [cur, prev, cancelled, byDay, byCourier, byFee] = await Promise.all([
+    const [cur, prev, cancelled, byDay, byCourier, byFee, branch] = await Promise.all([
       this.totals(branchId, start, end, inHours(p, OC)),
       this.totals(branchId, prevStart, start, inHours(p, OC)),
       this.prisma.$queryRaw<{ orders: number; fees: number }[]>`
@@ -87,11 +91,13 @@ export class DeliveryReportsService {
         WHERE branch_id = ${branchId}::uuid AND order_type = 'DELIVERY' AND order_status <> 'CANCELLED'
           AND created_at >= ${start} AND created_at < ${end} ${inHours(p, C)}
         GROUP BY delivery_fee ORDER BY delivery_fee DESC`,
+      this.prisma.branch.findUnique({ where: { id: branchId }, select: { deliveryFeeToCafe: true } }),
     ]);
 
     return {
       period: periodOut(p),
       currency: 'TMT',
+      deliveryFeeToCafe: branch?.deliveryFeeToCafe === true,
       summary: {
         ...summarize(cur),
         cancelledOrders: cancelled[0]?.orders ?? 0,

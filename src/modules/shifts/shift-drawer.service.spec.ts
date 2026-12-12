@@ -13,8 +13,16 @@ describe('ShiftDrawerService', () => {
   } as never;
 
   type ByType = Record<string, number>;
-  function fakeDb(o: { pay?: number | ByType; refund?: number | ByType; debt?: number | ByType; moves?: [string, number][] }) {
+  function fakeDb(o: {
+    pay?: number | ByType;
+    refund?: number | ByType;
+    debt?: number | ByType;
+    moves?: [string, number][];
+    /// The couriers' delivery fee in the shift's payments, by payment type (`fee_cut` summed).
+    fees?: ByType;
+  }) {
     const calls: Record<string, unknown>[] = [];
+    const sql: string[] = [];
     let n = 0;
     const rows = (v?: number | ByType) =>
       v == null ? [] : Object.entries(typeof v === 'number' ? { CASH: v } : v).map(([type, a]) => ({ type, _sum: { amount: D(a) } }));
@@ -34,6 +42,11 @@ describe('ShiftDrawerService', () => {
       cashTransfer: {
         aggregate: jest.fn(async () => ({ _sum: { amount: null } })),
       },
+      sql,
+      $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        sql.push(Prisma.sql(strings, ...(values as Prisma.Sql[])).sql);
+        return Object.entries(o.fees ?? {}).map(([type, a]) => ({ shiftId: 's1', type, amount: String(a) }));
+      }),
     };
   }
 
@@ -64,6 +77,9 @@ describe('ShiftDrawerService', () => {
       expectedCard: '0.00',
       otherPayments: '0.00',
       otherRefunds: '0.00',
+      deliveryFeesCash: '0.00',
+      deliveryFeesCard: '0.00',
+      deliveryFeesOther: '0.00',
     });
   });
 
@@ -99,5 +115,50 @@ describe('ShiftDrawerService', () => {
     expect(drawer.debtRepaidCard).toBe('70.00');
     expect(drawer.expectedCard).toBe('470.00'); // 450 − 50 + 70
     expect(drawer.otherPayments).toBe('30.00');
+  });
+
+  describe('the delivery fee the couriers keep (12 Dec 2026)', () => {
+    it('comes off the payments and out of the expected cash; the old lines still add up', async () => {
+      // Lounge Bar, 11 Dec: 41 392.30 in cash, 1 677.00 of it delivery fees.
+      const db = fakeDb({ pay: { CASH: 41392.3, CARD: 500 }, fees: { CASH: 1677, CARD: 20 } });
+      const drawer = await new ShiftDrawerService(db as never).drawer(shift);
+      expect(drawer.deliveryFeesCash).toBe('1677.00');
+      expect(drawer.deliveryFeesCard).toBe('20.00');
+      expect(drawer.cashPayments).toBe('39715.30'); // 41 392.30 − 1 677
+      // 200 + 39 715.30: 1 677 less than before the change.
+      expect(drawer.expectedCash).toBe('39915.30');
+      expect(drawer.cardPayments).toBe('480.00');
+      expect(drawer.expectedCard).toBe('480.00');
+      // A till that does not know deliveryFeesCash adds its lines as before.
+      expect(Number(drawer.openingCash) + Number(drawer.cashPayments)).toBeCloseTo(Number(drawer.expectedCash), 2);
+    });
+
+    it('takes nothing off for a branch that keeps the fee (the query returns no rows)', async () => {
+      const db = fakeDb({ pay: { CASH: 41392.3 } });
+      const drawer = await new ShiftDrawerService(db as never).drawer(shift);
+      expect(drawer.cashPayments).toBe('41392.30');
+      expect(drawer.expectedCash).toBe('41592.30');
+      expect(drawer.deliveryFeesCash).toBe('0.00');
+      expect(drawer.deliveryFeesCard).toBe('0.00');
+    });
+
+    it('asks for the fee with the cabinet\'s rule: latest payment, capped, not for a branch keeping it', async () => {
+      const db = fakeDb({});
+      await new ShiftDrawerService(db as never).drawer(shift);
+      const q = db.sql.join('\n');
+      expect(q).toContain('LEAST(o.delivery_fee, GREATEST(0, paid.cap - (o.total - o.delivery_fee)))');
+      expect(q).toContain('NOT b.delivery_fee_to_cafe');
+      expect(q).toContain('CASE WHEN pw.id = fee.last_id THEN LEAST(fee.fee, pw.amount) ELSE 0 END AS fee_cut');
+      expect(q).toContain('SUM(pn.fee_cut)');
+      expect(q).toContain('op.shift_id = ');
+    });
+
+    it('counts a gift-card fee under other payments', async () => {
+      const db = fakeDb({ pay: { GIFT_CARD: 60 }, fees: { GIFT_CARD: 10 } });
+      const drawer = await new ShiftDrawerService(db as never).drawer(shift);
+      expect(drawer.otherPayments).toBe('50.00');
+      expect(drawer.deliveryFeesOther).toBe('10.00');
+      expect(drawer.expectedCash).toBe('200.00');
+    });
   });
 });

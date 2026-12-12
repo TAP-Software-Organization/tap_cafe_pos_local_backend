@@ -191,6 +191,10 @@ describe('касса не за заказ', () => {
       expectedCard: '5.00',
       otherPayments: '0.00',
       otherRefunds: '0.00',
+      // Доставка — курьерам (12 Dec 2026): no delivery in this shift.
+      deliveryFeesCash: '0.00',
+      deliveryFeesCard: '0.00',
+      deliveryFeesOther: '0.00',
     });
     // The fields an older till reads are where they were.
     expect(current.body).toMatchObject({ id: world.shiftId, status: 'OPEN', debtRepaidCash: '20.00' });

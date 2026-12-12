@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { keepBoxMoney } from './box-owned-money';
 import {
+  branchesTakingDeliveryFee,
+  branchTakesDeliveryFee,
   CLOSABLE_DELIVERY_STATUSES,
   courierDelivered,
   deliveryPaid,
@@ -105,9 +107,11 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
       take: 500,
     });
     let closed = 0;
+    // The branch's delivery-fee rule, read once for the whole batch.
+    const feeToCafe = candidates.length ? await branchesTakingDeliveryFee(this.prisma) : new Set<string>();
     for (const { id } of candidates) {
       try {
-        if (await this.closeIfDelivered(id)) closed++;
+        if (await this.closeIfDelivered(id, feeToCafe)) closed++;
       } catch (err: any) {
         this.log.warn(`reconcile: could not close delivered order ${id}: ${err?.message ?? err}`);
       }
@@ -234,9 +238,10 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
         if (id) ids.add(id);
       }
     }
+    const feeToCafe = ids.size ? await branchesTakingDeliveryFee(this.prisma) : new Set<string>();
     for (const id of ids) {
       try {
-        await this.closeIfDelivered(id);
+        await this.closeIfDelivered(id, feeToCafe);
       } catch (err: any) {
         // Already retried on a serialization failure. Whatever is left is
         // picked up by reconcileDelivered; never stall replication over it.
@@ -264,13 +269,17 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
   /// is conditional on the order still being live, so a cashier's write in
   /// between wins over this one. The amount is recomputed from the payment
   /// rows, which only the box writes.
-  async closeIfDelivered(orderId: string) {
+  ///
+  /// `feeToCafe` — the branches that take the delivery fee themselves
+  /// (`branchesTakingDeliveryFee`), read once by a caller closing a batch;
+  /// without it the order's branch is asked.
+  async closeIfDelivered(orderId: string, feeToCafe?: Set<string>) {
     // Serializable, so two writers on one order — this and a cashier taking
     // the money — cannot both act; the loser gets P2034. Usually the cashier
     // won and closed it already, and the retry finds nothing to do.
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.tryClose(orderId);
+        return await this.tryClose(orderId, feeToCafe);
       } catch (err) {
         if (!isSerializationFailure(err) || attempt >= 3) throw err;
         await new Promise((r) => setTimeout(r, 50 * attempt));
@@ -278,7 +287,7 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async tryClose(orderId: string) {
+  private async tryClose(orderId: string, feeToCafe?: Set<string>) {
     const closed = await this.prisma.$transaction(
       async (tx) => {
         const order = await tx.order.findUnique({
@@ -294,7 +303,10 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
         const amountPaid = await paidFromPayments(tx, orderId);
         // Delivered with no money from the courier: left as it is, and the
         // till shows a delivered order still waiting to be paid.
-        if (!deliveryPaid(order, amountPaid)) return null;
+        const keep = feeToCafe
+          ? feeToCafe.has(order.branchId)
+          : await branchTakesDeliveryFee(tx, order.branchId);
+        if (!deliveryPaid(order, amountPaid, keep)) return null;
 
         const now = new Date();
         const { count } = await tx.order.updateMany({
@@ -311,15 +323,15 @@ export class SyncedOrdersService implements OnModuleInit, OnModuleDestroy {
         // the same transaction as the close; idempotent, so the reconcile
         // or a retry writes nothing twice.
         await this.stock.deductForOrder(tx, orderId);
-        return tx.order.findUniqueOrThrow({ where: { id: orderId } });
+        return { order: await tx.order.findUniqueOrThrow({ where: { id: orderId } }), keep };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );
     if (!closed) return null;
 
-    const decorated = withCourierDue(closed);
+    const decorated = withCourierDue(closed.order, closed.keep);
     await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
-    this.log.log(`Delivered order #${closed.orderNumber} was paid by the courier — closed`);
+    this.log.log(`Delivered order #${closed.order.orderNumber} was paid by the courier — closed`);
     return decorated;
   }
 

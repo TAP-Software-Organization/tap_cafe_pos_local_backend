@@ -31,3 +31,16 @@ export function deliveryFeeFor(b: DeliveryPricing, subtotal: number): number {
   const free = b.freeDeliveryFrom != null ? Number(b.freeDeliveryFrom.toString()) : null;
   return free != null && free > 0 && subtotal >= free ? 0 : fee;
 }
+
+/**
+ * Кому идёт плата за доставку — `branches.delivery_fee_to_cafe` (12 дек 2026,
+ * парная миграция 20261212120000_branch_delivery_fee_to_cafe):
+ *  - false (по умолчанию, как было всегда) — курьеры оставляют доставку себе:
+ *    курьер сдаёт в кассу заказ без доставки, доставка не выручка ресторана;
+ *  - true — ресторан платит курьерам сам и забирает доставку: курьер сдаёт
+ *    всё, доставка входит в выручку и в «Получено денег».
+ * Правило одно в кассе и в кабинете: courierDue (orders/courier-due.ts),
+ * NET_TOTAL и tillPayments (reports/sales-reports.service.ts), ящик смены.
+ */
+export const deliveryFeeToCafe = (b: { deliveryFeeToCafe?: boolean | null }): boolean =>
+  b.deliveryFeeToCafe === true;

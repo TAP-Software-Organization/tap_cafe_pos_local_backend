@@ -196,6 +196,8 @@ export class SettingsService {
         deliveryEtaMax: true,
         deliveryRadiusKm: true,
         courierFee: true,
+        // Кому идёт доставка (branch-settings.ts, deliveryFeeToCafe).
+        deliveryFeeToCafe: true,
         dineInEnabled: true,
         deliveryEnabled: true,
         takeawayEnabled: true,
@@ -492,6 +494,9 @@ export class SettingsService {
           ? { deliveryRadiusKm: dto.deliveryRadiusKm }
           : {}),
         ...(dto.courierFee !== undefined ? { courierFee: dto.courierFee } : {}),
+        ...(dto.deliveryFeeToCafe !== undefined
+          ? { deliveryFeeToCafe: dto.deliveryFeeToCafe }
+          : {}),
         ...(dto.dineInEnabled !== undefined
           ? { dineInEnabled: dto.dineInEnabled }
           : {}),

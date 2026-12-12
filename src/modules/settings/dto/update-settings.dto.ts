@@ -318,6 +318,18 @@ export class UpdateBranchSettingsDto {
   @Max(99999999)
   courierFee?: number | null;
 
+  /// Кому идёт плата за доставку (12 дек 2026): false — курьерам (курьеры
+  /// оставляют её себе, в кассу сдают заказ без доставки), true — ресторану
+  /// (ресторан платит курьерам сам, курьер сдаёт в кассу всё). Необязательное:
+  /// старая касса его не шлёт, и настройка остаётся как была.
+  @ApiPropertyOptional({
+    description:
+      'Who keeps the delivery fee: false — the couriers (default), true — the restaurant, which pays its couriers itself',
+  })
+  @IsOptional()
+  @IsBoolean()
+  deliveryFeeToCafe?: boolean;
+
   // --- Which orders the branch takes ---------------------------------------
 
   @ApiPropertyOptional({ description: 'Takes orders at the table' })

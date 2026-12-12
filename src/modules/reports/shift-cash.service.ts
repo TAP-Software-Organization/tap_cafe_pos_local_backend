@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
-import { periodOut, type Period } from './sales-reports.service';
+import { paymentsNetOfFee, periodOut, type Period } from './sales-reports.service';
 
 /**
  * «Касса за день / смену» — сверка реальных денег с системными (Rasul,
@@ -29,8 +29,14 @@ import { periodOut, type Period } from './sales-reports.service';
  * по кассе». Объяснённая часть в реальные деньги не идёт: то, что нашли, уже
  * записано там, где ему место (оплата — в своей смене, расход — в расходах).
  *
- * Деньги — как их видит ящик: полные суммы оплат (доставку курьер отдаёт
- * через кассу), возвраты — в смене, из ящика которой они ушли (по времени,
+ * Деньги — как их видит ящик: оплаты за вычетом доли доставки, которую
+ * оставляют себе курьеры (12 дек 2026: касса сходится с кабинетом) — то же
+ * правило, что tillPayments в «Отчётах» (`paymentsNetOfFee`): доставка
+ * снимается с последней оплаты заказа и не больше, чем заплачено сверх еды.
+ * Снятое отдаётся отдельно: deliveryFeesCash / deliveryFeesCard /
+ * deliveryFeesOther («Доставка — курьерам»). Филиал, который забирает
+ * доставку себе (branches.delivery_fee_to_cafe), ничего не снимает — поля 0.
+ * Возвраты — в смене, из ящика которой они ушли (по времени,
  * как shift-drawer.service.ts на боксе). Смена без сохранённой сверки
  * (закрыта старым боксом) получает ожидаемое, посчитанное здесь, и разницу по
  * наличным из closing_cash; разницы по карте у неё нет.
@@ -77,6 +83,7 @@ type ShiftRow = {
   day: string;
 };
 type Sum = { shiftId: string; type: string; amount: string };
+type PaymentSum = Sum & { fee: string };
 type ExplanationRow = {
   id: string;
   shiftId: string;
@@ -94,7 +101,12 @@ type ExplanationRow = {
 /** Money figures of one shift or of a sum of shifts. */
 export interface CashFigures {
   openingCash: string;
+  /** Captured payments less the delivery fee couriers keep. */
   payments: { cash: string; card: string; other: string };
+  /** The delivery fee taken off the payments: it went to the couriers, not into the drawer. */
+  deliveryFeesCash: string;
+  deliveryFeesCard: string;
+  deliveryFeesOther: string;
   refunds: { cash: string; card: string; other: string };
   debtsRepaid: { cash: string; card: string };
   system: { cash: string; card: string; other: string; total: string };
@@ -174,10 +186,14 @@ export async function shiftFigures(db: Db, shifts: ShiftRow[]) {
   if (!shifts.length) return out;
   const ids = shifts.map((s) => s.id);
   const [payments, refunds, debts, moves, explanations] = await Promise.all([
-    db.$queryRaw<Sum[]>`
-      SELECT op.shift_id::text AS "shiftId", op.type::text AS type, SUM(op.amount)::text AS amount
-      FROM order_payments op
-      WHERE op.shift_id = ANY(${ids}::uuid[]) AND op.status = 'CAPTURED' AND op.refund_of IS NULL
+    // Net of the delivery fee couriers keep, by the rule «Отчёты» use.
+    db.$queryRaw<PaymentSum[]>`
+      WITH ${paymentsNetOfFee(Prisma.sql`
+        SELECT op.* FROM order_payments op
+        WHERE op.shift_id = ANY(${ids}::uuid[]) AND op.status = 'CAPTURED' AND op.refund_of IS NULL`)}
+      SELECT pn.shift_id::text AS "shiftId", pn.type::text AS type,
+             SUM(pn.net)::text AS amount, SUM(pn.fee_cut)::text AS fee
+      FROM pn
       GROUP BY 1, 2`,
     // Refunds leave the drawer that is open when they are given, whatever
     // shift the payment was booked on.
@@ -212,10 +228,12 @@ export async function shiftFigures(db: Db, shifts: ShiftRow[]) {
   const pick = (rows: Sum[], id: string, type: string) => D(rows.find((r) => r.shiftId === id && r.type === type)?.amount);
   const others = (rows: Sum[], id: string) =>
     rows.filter((r) => r.shiftId === id && r.type !== 'CASH' && r.type !== 'CARD').reduce((a, r) => a.add(D(r.amount)), D(0));
+  const fees = payments.map((r) => ({ shiftId: r.shiftId, type: r.type, amount: r.fee }));
 
   for (const s of shifts) {
     const id = s.id;
     const pay = { cash: pick(payments, id, 'CASH'), card: pick(payments, id, 'CARD'), other: others(payments, id) };
+    const fee = { cash: pick(fees, id, 'CASH'), card: pick(fees, id, 'CARD'), other: others(fees, id) };
     const ref = { cash: pick(refunds, id, 'CASH'), card: pick(refunds, id, 'CARD'), other: others(refunds, id) };
     const debt = { cash: pick(debts, id, 'CASH'), card: pick(debts, id, 'CARD') };
     const till = {
@@ -254,6 +272,9 @@ export async function shiftFigures(db: Db, shifts: ShiftRow[]) {
       money: {
         openingCash: f2(opening),
         payments: { cash: f2(pay.cash), card: f2(pay.card), other: f2(pay.other) },
+        deliveryFeesCash: f2(fee.cash),
+        deliveryFeesCard: f2(fee.card),
+        deliveryFeesOther: f2(fee.other),
         refunds: { cash: f2(ref.cash), card: f2(ref.card), other: f2(ref.other) },
         debtsRepaid: { cash: f2(debt.cash), card: f2(debt.card) },
         system: { cash: f2(sys.cash), card: f2(sys.card), other: f2(sys.other), total: f2(sysTotal) },
@@ -336,6 +357,9 @@ export function addUp(list: CashFigures[]): Omit<CashFigures, 'counted' | 'diffe
   return {
     openingCash: sum((x) => x.openingCash),
     payments: { cash: sum((x) => x.payments.cash), card: sum((x) => x.payments.card), other: sum((x) => x.payments.other) },
+    deliveryFeesCash: sum((x) => x.deliveryFeesCash),
+    deliveryFeesCard: sum((x) => x.deliveryFeesCard),
+    deliveryFeesOther: sum((x) => x.deliveryFeesOther),
     refunds: { cash: sum((x) => x.refunds.cash), card: sum((x) => x.refunds.card), other: sum((x) => x.refunds.other) },
     debtsRepaid: { cash: sum((x) => x.debtsRepaid.cash), card: sum((x) => x.debtsRepaid.card) },
     system: { cash: sum((x) => x.system.cash), card: sum((x) => x.system.card), other: sum((x) => x.system.other), total: sum((x) => x.system.total) },

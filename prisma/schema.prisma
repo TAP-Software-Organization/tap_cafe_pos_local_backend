@@ -343,6 +343,12 @@ model Branch {
   /// Schema batch 3 — parity with tap_cafe_pos_backend (remote).
   /// C-10: what a courier earns per delivery; snapshotted on the delivery.
   courierFee              Decimal?                 @map("courier_fee") @db.Decimal(10, 2)
+  /// Кому идёт плата за доставку (12 дек 2026, парная миграция
+  /// 20261212120000_branch_delivery_fee_to_cafe): false — курьеры оставляют
+  /// доставку себе и сдают в кассу заказ без неё (как было всегда); true —
+  /// ресторан забирает доставку себе и платит курьерам сам, курьер сдаёт
+  /// в кассу всё, доставка входит в выручку.
+  deliveryFeeToCafe       Boolean                  @default(false) @map("delivery_fee_to_cafe")
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?

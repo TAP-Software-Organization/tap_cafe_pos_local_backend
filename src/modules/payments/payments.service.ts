@@ -9,8 +9,8 @@ import { KitchenService } from '../kitchen/kitchen.service';
 import { CustomersService } from '../customers/customers.service';
 import { OrdersService } from '../orders/orders.service';
 import {
+  branchTakesDeliveryFee,
   courierDelivered,
-  courierDue,
   deliveryPaid,
   paidFromPayments,
   withCourierDue,
@@ -214,7 +214,8 @@ export class PaymentsService {
         select: { id: true },
       })
     )?.id;
-    const courierPaidNothing = courierDue(order)?.isZero() ?? true;
+    // Read with the branch's delivery-fee rule (findOwnedOrder).
+    const courierPaidNothing = order.courierDue?.isZero() ?? true;
 
     await this.prisma.$transaction(
       async (tx) => {
@@ -463,8 +464,9 @@ export class PaymentsService {
 
     const { amountPaid } = await this.syncAmountPaid(payment.orderId);
     const isDelivery = order.orderType === 'DELIVERY';
+    const feeToCafe = await this.feeToCafe(order);
     const stillCovered = isDelivery
-      ? deliveryPaid(order, amountPaid)
+      ? deliveryPaid(order, amountPaid, feeToCafe)
       : amountPaid.gte(order.total);
     if (order.orderStatus === 'CLOSED' && !stillCovered) {
       // Voiding the payment that settled the bill puts the order back in
@@ -491,6 +493,7 @@ export class PaymentsService {
 
     const reopened = withCourierDue(
       await this.prisma.order.findUniqueOrThrow({ where: { id: payment.orderId } }),
+      feeToCafe,
     );
     await this.orders.notifyOrderChanged(reopened, 'ORDER_UPDATED', reopened);
 
@@ -616,7 +619,7 @@ export class PaymentsService {
     // stock (card #112).
     await this.stock.deductForOrder(this.prisma, orderId);
     await this.tables.releaseIfNoActiveOrders(order.tableId);
-    const decorated = withCourierDue(closed);
+    const decorated = withCourierDue(closed, await this.feeToCafe(closed));
     await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
     return decorated;
   }
@@ -624,6 +627,16 @@ export class PaymentsService {
   // ---------------------------------------------------------------------
   // Shared helpers
   // ---------------------------------------------------------------------
+
+  /// Whether the order's branch takes the delivery fee itself
+  /// (`branches.delivery_fee_to_cafe`): what the courier owes is the whole
+  /// total then. One lookup, and none for an order that is not a delivery.
+  private async feeToCafe(
+    order: { orderType: string; branchId: string },
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<boolean> {
+    return order.orderType === 'DELIVERY' && branchTakesDeliveryFee(db, order.branchId);
+  }
 
   private async syncAmountPaid(
     orderId: string,
@@ -646,7 +659,7 @@ export class PaymentsService {
       // is read off the delivery row (see courierDelivered): the order row
       // may still say READY when the courier delivered while this box was
       // offline.
-      const covered = deliveryPaid(order, amountPaid);
+      const covered = deliveryPaid(order, amountPaid, await this.feeToCafe(order, db));
       const delivery = await db.delivery.findUnique({
         where: { orderId },
         select: { status: true },
@@ -717,7 +730,7 @@ export class PaymentsService {
     if (!order || order.branchId !== branchId) {
       throw new NotFoundException('Order not found');
     }
-    return withCourierDue(order);
+    return withCourierDue(order, await this.feeToCafe(order));
   }
 
   private async findOwnedPayment(id: string, branchId: string) {

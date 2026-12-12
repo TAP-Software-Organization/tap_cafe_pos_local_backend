@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
-import { tillPayments } from './sales-reports.service';
+import { NET_TOTAL, tillPayments } from './sales-reports.service';
 import { startOfDayIn } from './zoned-day';
 
 /**
@@ -25,15 +25,17 @@ export class DashboardReportService {
     const now = new Date();
     // Days, hours and weekdays are the branch's, named explicitly — the server
     // and its database session run on UTC (see zoned-day.ts).
-    const tz =
-      (await this.prisma.branch.findUnique({ where: { id: branchId }, select: { timezone: true } }))?.timezone ??
-      'Asia/Ashgabat';
+    const branchRow = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { timezone: true, deliveryFeeToCafe: true } });
+    const tz = branchRow?.timezone ?? 'Asia/Ashgabat';
+    // The branch takes the delivery fee itself (12 Dec 2026): it is revenue too.
+    const feeOff = (fee: unknown) => (branchRow?.deliveryFeeToCafe ? 0 : Number(fee ?? 0));
     const start = startOfDayIn(tz, now, days - 1);
     const prevStart = startOfDayIn(tz, now, 2 * days - 1);
     const ACTIVE = ['PENDING', 'OPEN', 'SENT_TO_KITCHEN', 'COOKING', 'READY', 'SERVED', 'OUT_FOR_DELIVERY'];
 
     // Money really taken, by when it was taken (Rasul, 8 Dec 2026): the
-    // till's payments less the delivery fee couriers keep, less refunds, plus
+    // till's payments less the delivery fee couriers keep (none when the
+    // branch takes the fee itself), less refunds, plus
     // debts paid back. An unpaid order, a debt still owed or a write-off is
     // no money yet. Orders and guests are the orders that brought money in.
     const money = (from: Date, to: Date) =>
@@ -82,7 +84,7 @@ export class DashboardReportService {
           ORDER BY d.day`,
         this.prisma.$queryRaw<{ hour: number; orders: number; revenue: number }[]>`
           SELECT EXTRACT(HOUR FROM created_at AT TIME ZONE ${tz})::int AS hour, COUNT(*)::int AS orders,
-                 COALESCE(SUM(total - COALESCE(delivery_fee, 0)), 0)::float AS revenue
+                 COALESCE(SUM(${NET_TOTAL}), 0)::float AS revenue
           FROM orders
           WHERE branch_id = ${branchId}::uuid AND order_status <> 'CANCELLED' AND created_at >= ${start}
           GROUP BY 1 ORDER BY 1`,
@@ -144,8 +146,8 @@ export class DashboardReportService {
         return { date: r.date, revenue: Number(m?.money ?? 0), orders: Number(m?.orders ?? 0) };
       }),
       ordersByHour,
-      channels: channels.map((c) => ({ type: c.orderType, orders: c._count._all, revenue: Number(c._sum.total ?? 0) - Number(c._sum.deliveryFee ?? 0) })),
-      payments: payments.map((p) => ({ method: p.paymentMethod ?? 'UNKNOWN', orders: p._count._all, revenue: Number(p._sum.total ?? 0) - Number(p._sum.deliveryFee ?? 0) })),
+      channels: channels.map((c) => ({ type: c.orderType, orders: c._count._all, revenue: Number(c._sum.total ?? 0) - feeOff(c._sum.deliveryFee) })),
+      payments: payments.map((p) => ({ method: p.paymentMethod ?? 'UNKNOWN', orders: p._count._all, revenue: Number(p._sum.total ?? 0) - feeOff(p._sum.deliveryFee) })),
       topDishes,
       statusCounts: statusRows.map((s) => ({ status: s.orderStatus, count: s._count._all })),
       recentOrders: recent.map((o) => ({

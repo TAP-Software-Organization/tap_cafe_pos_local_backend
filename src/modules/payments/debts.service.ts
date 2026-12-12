@@ -7,7 +7,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { KitchenService } from '../kitchen/kitchen.service';
 import { CustomersService } from '../customers/customers.service';
 import { OrdersService } from '../orders/orders.service';
-import { withCourierDue } from '../orders/courier-due';
+import { branchTakesDeliveryFee, withCourierDue } from '../orders/courier-due';
 import { TablesService } from '../tables/tables.service';
 import { StockLedgerService } from '../stock/stock-ledger.service';
 import { OrderJournalService } from '../order-journal/order-journal.service';
@@ -126,9 +126,12 @@ export class DebtsService {
     // A delivery can go on a tab too (Rasul, 8 Dec 2026): the guest owes the
     // cafe the bill without the delivery fee — the fee is the courier's, the
     // same split as courierDue — and once on the tab the courier owes the
-    // cafe nothing for it.
+    // cafe nothing for it. A branch that takes the delivery fee itself
+    // (delivery_fee_to_cafe, 12 Dec 2026) is owed the whole total.
+    const feeToCafe =
+      order.orderType === 'DELIVERY' && (await branchTakesDeliveryFee(this.prisma, order.branchId));
     const cafeShare =
-      order.orderType === 'DELIVERY'
+      order.orderType === 'DELIVERY' && !feeToCafe
         ? money(order.total).sub(order.deliveryFee ?? 0)
         : money(order.total);
     const owed = round2(cafeShare.sub(order.amountPaid));
@@ -174,6 +177,7 @@ export class DebtsService {
     await this.tables.releaseIfNoActiveOrders(order.tableId);
     const closed = withCourierDue(
       await this.prisma.order.findUniqueOrThrow({ where: { id: order.id } }),
+      feeToCafe,
     );
     await this.orders.notifyOrderChanged(closed, 'ORDER_UPDATED', closed);
     return { order: closed, debt: await this.findOwned(debtId, ctx.branchId) };

@@ -8,6 +8,8 @@ import { RequestContext } from '../../common/types/request-context';
 import { ZERO } from '../../common/utils/money';
 import { ReportPeriod } from './dto/report-query.dto';
 import { windowFor } from './report-window';
+import { NET_TOTAL } from './sales-reports.service';
+import { deliveryFeeToCafe } from '../settings/branch-settings';
 
 dayjs.extend(utcPlugin);
 dayjs.extend(timezonePlugin);
@@ -28,22 +30,23 @@ export class ReportsService {
     // written before it existed.
     const branch = await this.prisma.branch.findUniqueOrThrow({
       where: { id: ctx.branchId },
-      select: { timezone: true },
+      select: { timezone: true, deliveryFeeToCafe: true },
     });
     const timezone = branch.timezone || 'Asia/Ashgabat';
+    const feeToCafe = deliveryFeeToCafe(branch);
 
     const { from, to } =
       period === 'all'
         ? await this.allTime(ctx.branchId, timezone)
         : windowFor(period, timezone);
     const [money, byHour, byWeekday, topDishes, kitchen, refusals, delivery, staff] = await Promise.all([
-      this.money(ctx.branchId, from, to),
+      this.money(ctx.branchId, from, to, feeToCafe),
       this.byHour(ctx.branchId, from, to, timezone),
       this.byWeekday(ctx.branchId, from, to, timezone),
       this.topDishes(ctx.branchId, from, to),
       this.kitchen(ctx.branchId, from, to),
       this.refusals(ctx.branchId, from, to),
-      this.delivery(ctx.branchId, from, to),
+      this.delivery(ctx.branchId, from, to, feeToCafe),
       this.staff(ctx.branchId, from, to),
     ]);
 
@@ -88,7 +91,11 @@ export class ReportsService {
   ///
   /// A live order is not money yet — it can still grow, shrink or be written
   /// off — so only CLOSED counts, and it counts on the day it was closed.
-  private async money(branchId: string, from: Date, to: Date) {
+  ///
+  /// Turnover is the cabinet's revenue (NET_TOTAL, 12 Dec 2026): without the
+  /// delivery fee where the couriers keep it, the whole total where the
+  /// branch takes the fee itself (`feeToCafe`, branches.delivery_fee_to_cafe).
+  private async money(branchId: string, from: Date, to: Date, feeToCafe = false) {
     const closed: Prisma.OrderWhereInput = {
       branchId,
       orderStatus: 'CLOSED',
@@ -98,7 +105,7 @@ export class ReportsService {
     const [totals, cancelled, services, atCost, debtsIssued, debtsRepaid] = await Promise.all([
       this.prisma.order.aggregate({
         where: closed,
-        _sum: { total: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
+        _sum: { total: true, deliveryFee: true, taxTotal: true, discountTotal: true, writeOffAmount: true },
         _count: { _all: true },
       }),
       this.prisma.order.count({
@@ -143,7 +150,9 @@ export class ReportsService {
       services.find((row) => row.direction === direction)?._sum.total ?? ZERO;
 
     const orders = totals._count._all;
-    const turnover = totals._sum.total ?? ZERO;
+    const turnover = (totals._sum.total ?? ZERO).sub(
+      feeToCafe ? ZERO : (totals._sum.deliveryFee ?? ZERO),
+    );
 
     return {
       turnover: turnover.toFixed(2),
@@ -189,7 +198,7 @@ export class ReportsService {
     >`
       SELECT EXTRACT(HOUR FROM closed_at AT TIME ZONE ${timezone})::int AS hour,
              COUNT(*)                          AS orders,
-             COALESCE(SUM(total), 0)           AS turnover
+             COALESCE(SUM(${NET_TOTAL}), 0)    AS turnover
       FROM orders
       WHERE branch_id = ${branchId}::uuid
         AND order_status = 'CLOSED'
@@ -216,7 +225,7 @@ export class ReportsService {
     >`
       SELECT EXTRACT(ISODOW FROM closed_at AT TIME ZONE ${timezone})::int AS weekday,
              COUNT(*)                            AS orders,
-             COALESCE(SUM(total), 0)             AS turnover
+             COALESCE(SUM(${NET_TOTAL}), 0)      AS turnover
       FROM orders
       WHERE branch_id = ${branchId}::uuid
         AND order_status = 'CLOSED'
@@ -350,7 +359,7 @@ export class ReportsService {
   /// (plenty of cafes never press «Доставлен»), and courier money comes
   /// from `deliveries` — orders that never went to a courier show under no
   /// courier at all.
-  private async delivery(branchId: string, from: Date, to: Date) {
+  private async delivery(branchId: string, from: Date, to: Date, feeToCafe = false) {
     const [totals, cancelled, byCourier] = await Promise.all([
       this.prisma.$queryRaw<
         {
@@ -426,6 +435,9 @@ export class ReportsService {
     const closedFees = num(t?.closed_fees);
     const closedOrders = t?.closed_orders ?? 0;
     return {
+      // Whose the fees are (branches.delivery_fee_to_cafe): the till labels
+      // them «ресторану» / «курьерам». Added field, 12 Dec 2026.
+      deliveryFeeToCafe: feeToCafe,
       orders,
       fees: money2(fees),
       avgFee: orders ? money2(fees / orders) : null,
