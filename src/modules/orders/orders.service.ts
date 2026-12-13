@@ -3680,6 +3680,17 @@ export class OrdersService {
     let accepted;
     try {
       accepted = await this.prisma.$transaction(async (tx) => {
+        // Принять заказ можно один раз (Расул, 13 Dec 2026: два официанта
+        // открыли один непринятый заказ, второй нажал «принять» после
+        // первого). Статус проверяется и меняется одним UPDATE: второй
+        // запрос ждёт строку, а дождавшись, видит уже не PENDING.
+        const claimed = await tx.order.updateMany({
+          where: { id: order.id, orderStatus: 'PENDING' },
+          data: { orderStatus: 'OPEN', servedBy: ctx.userId },
+        });
+        if (claimed.count === 0) {
+          httpFail(409, 'This order has already been accepted');
+        }
         await tx.orderItem.updateMany({
           // Снятая строка не принимается вместе с остальными. Раньше условие
           // было одно — «не принято», — и снятого «не принятого» не бывало.
@@ -3692,9 +3703,8 @@ export class OrdersService {
           action: 'order.accepted',
           order: { id: order.id, orderNumber: order.orderNumber },
         });
-        return tx.order.update({
+        return tx.order.findUniqueOrThrow({
           where: { id: order.id },
-          data: { orderStatus: 'OPEN', servedBy: ctx.userId },
           include: ORDER_INCLUDE,
         });
       });
@@ -3755,10 +3765,20 @@ export class OrdersService {
       httpFail(400, 'This order has no items waiting to be accepted');
     }
 
-    await this.prisma.orderItem.updateMany({
-      where: { id: { in: waiting.map((item) => item.id) } },
+    // Только ещё не принятые: если другой официант успел принять эти строки
+    // между чтением заказа и этой записью, второй приём ничего не трогает и
+    // так и говорит (13 Dec 2026, два официанта на одном заказе).
+    const taken = await this.prisma.orderItem.updateMany({
+      where: {
+        id: { in: waiting.map((item) => item.id) },
+        lockedAt: null,
+        cancelledAt: null,
+      },
       data: { lockedAt: new Date() },
     });
+    if (taken.count === 0) {
+      httpFail(409, 'These items have already been accepted');
+    }
 
     const updated = await this.findOwned(orderId, ctx.branchId);
     // Now, and only now, the kitchen may have them.
