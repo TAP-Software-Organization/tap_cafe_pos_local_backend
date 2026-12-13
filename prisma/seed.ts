@@ -107,6 +107,11 @@ const PERMISSIONS: { name: string; groupName: string }[] = [
   { name: 'orders.cost_price', groupName: 'orders' },
   // Закрыть заказ в долг на клиента или сотрудника.
   { name: 'orders.debt', groupName: 'orders' },
+  // Время стола: открыть и закрыть сеанс, продлить оплаченное время,
+  // перенести игру на другой стол (13 дек 2026, бильярдная).
+  { name: 'orders.table_time', groupName: 'orders' },
+  // Пауза и правка времени задним числом: по деньгам это ручная скидка.
+  { name: 'orders.table_time_fix', groupName: 'orders' },
   { name: 'payments.capture', groupName: 'payments' },
   { name: 'payments.refund', groupName: 'payments' },
   { name: 'payments.void', groupName: 'payments' },
@@ -147,6 +152,9 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'orders.waive_service',
     // Кассир записывает заказ в долг и принимает погашение (6 дек 2026).
     'orders.debt',
+    // Бильярд: гостя за стол сажает тот, кто стоит за стойкой. Паузу
+    // (orders.table_time_fix) кассиру не даём.
+    'orders.table_time',
     'payments.capture',
     'shifts.open',
     'shifts.close',

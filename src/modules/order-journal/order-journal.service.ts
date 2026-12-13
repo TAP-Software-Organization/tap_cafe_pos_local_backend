@@ -62,6 +62,16 @@ export type OrderEventAction =
   | 'debt.transferred'
   | 'debt.unlinked'
   | 'debt.linked'
+  // Время стола (13 дек 2026, бильярд): старт, пауза, возобновление,
+  // перенос игры на другой стол, продление оплаченного времени и закрытие
+  // сеанса. Пауза и правка времени по деньгам — та же ручная скидка,
+  // поэтому каждая попадает сюда и видна в «На проверке».
+  | 'table_time.started'
+  | 'table_time.paused'
+  | 'table_time.resumed'
+  | 'table_time.moved'
+  | 'table_time.extended'
+  | 'table_time.stopped'
   // «На проверке»: админ отметил пункт (ключ пункта в details.key).
   | 'review.checked'
   | 'review.question';

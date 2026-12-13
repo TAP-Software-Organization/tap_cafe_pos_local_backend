@@ -83,6 +83,10 @@ export async function buildWorld(prisma: PrismaClient): Promise<TestWorld> {
     'stock.view',
     'stock.move',
     'stock.manage',
+    // Время стола (13 дек 2026): сеанс и его правка. На проде паузу кассиру
+    // не дают, и тест на это живёт в своей спеке со своей ролью.
+    'orders.table_time',
+    'orders.table_time_fix',
   ];
   const kitchenPermissionNames = ['kitchen.view', 'kitchen.update_status'];
   const permissions = await Promise.all(
