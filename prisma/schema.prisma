@@ -315,6 +315,10 @@ model Branch {
   languages               String[]                 @default(["tk", "ru", "en"])
   defaultLanguage         String                   @default("tk") @map("default_language") @db.VarChar(5)
   themeColor              String                   @default("#E11D48") @map("theme_color") @db.VarChar(9)
+  /// Второй фирменный цвет: тёмный тон гостевой страницы — фон, линии,
+  /// подложка под фото, цвет текста. `themeColor` остаётся акцентом (кнопки).
+  /// NULL — страница берёт нейтральные тона из своего пресета, как раньше.
+  secondColor             String?                  @map("second_color") @db.VarChar(9)
   instagram               String?                  @db.VarChar(120)
   /// TikTok handle (no @). Parity with tap_cafe_pos_backend.
   tiktok                  String?                  @db.VarChar(120)

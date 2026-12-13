@@ -292,6 +292,50 @@ describe('стол продаётся часами', () => {
     expect(free.session).toBeNull();
   });
 
+  it('часы идут и на плане зала: стол отдаёт счётчик вместе с собой', async () => {
+    // План зала открывают чаще всего. Если счётчик виден только в своей
+    // вкладке, администратор узнаёт о кончившемся оплаченном времени
+    // последним.
+    await priceHour({ pricePerHour: 60 });
+    const session = await start(world.assignedTableId, { guestsCount: 2, prepaidMinutes: 60 });
+
+    const plan = await as(token)(request(server()).get('/tables/floor-plan')).expect(200);
+    const halls = plan.body.halls as { tables: { id: string; timer: Record<string, unknown> | null }[] }[];
+    const all = halls.flatMap((h) => h.tables);
+    const mine = all.find((t) => t.id === world.assignedTableId)!;
+    expect(mine.timer).toMatchObject({
+      id: session.id,
+      status: 'RUNNING',
+      minutes: expect.any(Number),
+      amount: expect.any(String),
+      prepaidOver: false,
+    });
+    expect(typeof mine.timer!.resumedAt).toBe('string');
+    // Свободный стол счётчика не несёт — карточка рисует его как раньше.
+    expect(all.find((t) => t.id === world.otherTableId)!.timer).toBeNull();
+
+    // Плоский список столов отдаёт то же: касса берёт зал то одним, то другим.
+    const flat = await as(token)(request(server()).get('/tables/tables')).expect(200);
+    const row = (flat.body as { id: string; timer: unknown }[]).find((t) => t.id === world.assignedTableId)!;
+    expect(row.timer).not.toBeNull();
+
+    // Игра кончилась — счётчик со стола уходит.
+    await as(token)(request(server()).post(`/table-time/sessions/${session.id}/stop`)).expect(201);
+    const after = await as(token)(request(server()).get('/tables/floor-plan')).expect(200);
+    const gone = (after.body.halls as { tables: { id: string; timer: unknown }[] }[])
+      .flatMap((h) => h.tables)
+      .find((t) => t.id === world.assignedTableId)!;
+    expect(gone.timer).toBeNull();
+  });
+
+  it('кафе без времени стола плана зала не замечает', async () => {
+    // Ни тарифа, ни сеанса: столы отдаются с timer === null у каждого.
+    const plan = await as(token)(request(server()).get('/tables/floor-plan')).expect(200);
+    const all = (plan.body.halls as { tables: { timer: unknown }[] }[]).flatMap((h) => h.tables);
+    expect(all.length).toBeGreaterThan(0);
+    expect(all.every((t) => t.timer === null)).toBe(true);
+  });
+
   it('бронь держит стол: чужого не сажают, пока администратор не скажет', async () => {
     await priceHour();
     await fixture.prisma.reservation.create({

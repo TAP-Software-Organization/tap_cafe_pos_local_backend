@@ -32,6 +32,26 @@ export const PREPAID_WARN_MINUTES = 5;
 type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
 
 /**
+ * Счётчик стола, как его рисует карточка на плане зала: ровно то, из чего
+ * складываются строка «1:40 · 170 м» и подсветка кончившегося оплаченного
+ * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
+ * секунды от `resumedAt` сама.
+ */
+export interface TableTimer {
+  id: string;
+  status: string;
+  startedAt: string;
+  resumedAt: string;
+  pausedMinutes: number;
+  minutes: number;
+  seconds: number;
+  amount: string;
+  prepaidEndsAt: string | null;
+  prepaidWarning: boolean;
+  prepaidOver: boolean;
+}
+
+/**
  * Время стола: бильярд и всё, что продаётся часами.
  *
  * Сеанс идёт на боксе, рядом со столом (R9 контракта): интернет в кафе
@@ -449,6 +469,49 @@ export class TableTimeService {
    * такой же житель, как играющий. Столы, у которых нет тарифа, попадают
    * сюда без счётчика: в них ничего не продаётся часами.
    */
+  /**
+   * Идущие сеансы по столам — чтобы часы тикали и на плане зала.
+   *
+   * План зала («Заказы») открывают чаще всего: администратор видит столы, а
+   * время стола до сих пор было видно только в своей вкладке. Поэтому
+   * счётчик отдаётся вместе со столами, а не вторым запросом.
+   *
+   * Кафе без бильярда платит за это один запрос: сеансов нет — карта пустая,
+   * и дальше ничего не считается. В бильярдной запросов столько, сколько
+   * идёт игр: считать отрезки сеанса иначе, чем это делает `liveOf`, значит
+   * держать вторую копию той же арифметики.
+   */
+  async timersByTable(branchId: string): Promise<Map<string, TableTimer>> {
+    const sessions = await this.prisma.tableSession.findMany({
+      where: { branchId, status: { not: 'CLOSED' } },
+    });
+    const out = new Map<string, TableTimer>();
+    if (!sessions.length) return out;
+
+    const tz = await this.timeZone(branchId);
+    const tariffs = await this.tariffsOf(branchId);
+    const now = new Date();
+    for (const session of sessions) {
+      const place = await this.placeOf(branchId, session.tableId).catch(() => null);
+      if (!place) continue;
+      const live = await this.liveOf(session, place, tariffs, tz, now);
+      out.set(session.tableId, {
+        id: live.id,
+        status: live.status,
+        startedAt: live.startedAt,
+        resumedAt: live.resumedAt,
+        pausedMinutes: live.pausedMinutes,
+        minutes: live.minutes,
+        seconds: live.seconds,
+        amount: live.amount,
+        prepaidEndsAt: live.prepaidEndsAt,
+        prepaidWarning: live.prepaidWarning,
+        prepaidOver: live.prepaidOver,
+      });
+    }
+    return out;
+  }
+
   async board(ctx: RequestContext) {
     const tz = await this.timeZone(ctx.branchId);
     const tariffs = await this.tariffsOf(ctx.branchId);
@@ -806,6 +869,9 @@ export class TableTimeService {
       pausedMinutes: Math.round(session.pausedSeconds / 60),
       guestsCount: session.guestsCount,
       minutes: Math.floor(minutes),
+      /// Те же минуты, но целыми секундами: касса рисует часы «1:40:05» и
+      /// без этого начинала бы счёт с круглой минуты, отставая до 59 секунд.
+      seconds: Math.floor(minutes * 60),
       amount: amount.toFixed(2),
       prepaidMinutes: session.prepaidMinutes,
       prepaidEndsAt: prepaidEndsAt?.toISOString() ?? null,
