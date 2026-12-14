@@ -1,6 +1,6 @@
 import { ModuleRef } from '@nestjs/core';
 import { OrderJournalService } from '../order-journal/order-journal.service';
-import type { TableTimer } from '../table-time/table-time.service';
+import type { TablePrice, TableTimer } from '../table-time/table-time.service';
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
@@ -185,7 +185,10 @@ export class TablesService {
       },
     });
     const bookings = await this.bookingsByTable(tables.map((t) => t.id));
-    const timers = await this.timersByTable(ctx.branchId);
+    const [timers, prices] = await Promise.all([
+      this.timersByTable(ctx.branchId),
+      this.pricesByTable(ctx.branchId),
+    ]);
     return tables
       .sort(
         (a, b) =>
@@ -193,7 +196,14 @@ export class TablesService {
           compareNatural(a.name, b.name) ||
           a.id.localeCompare(b.id),
       )
-      .map((t) => this.toTableResponse(t, bookings.get(t.id) ?? null, timers.get(t.id) ?? null));
+      .map((t) =>
+        this.toTableResponse(
+          t,
+          bookings.get(t.id) ?? null,
+          timers.get(t.id) ?? null,
+          prices.get(t.id) ?? null,
+        ),
+      );
   }
 
   async createTable(ctx: RequestContext, dto: CreateTableDto) {
@@ -812,11 +822,19 @@ export class TablesService {
     ]);
 
     const bookings = await this.bookingsByTable(tables.map((t) => t.id));
-    const timers = await this.timersByTable(ctx.branchId);
+    const [timers, prices] = await Promise.all([
+      this.timersByTable(ctx.branchId),
+      this.pricesByTable(ctx.branchId),
+    ]);
 
     const tablesByHall = new Map<string, ReturnType<typeof this.toTableResponse>[]>();
     for (const table of sortByName(tables)) {
-      const response = this.toTableResponse(table, bookings.get(table.id) ?? null, timers.get(table.id) ?? null);
+      const response = this.toTableResponse(
+        table,
+        bookings.get(table.id) ?? null,
+        timers.get(table.id) ?? null,
+        prices.get(table.id) ?? null,
+      );
       if (!tablesByHall.has(table.hallId)) tablesByHall.set(table.hallId, []);
       tablesByHall.get(table.hallId)!.push(response);
     }
@@ -843,6 +861,24 @@ export class TablesService {
    * Если модуль времени в сборке вообще не поднят, счётчиков просто нет —
    * план зала от этого не падает.
    */
+  /**
+   * Цена часа столов — тем же путём и с той же осторожностью, что счётчики.
+   *
+   * Без неё план зала не знает, какой стол продаётся часами, и предложить
+   * «Старт» на свободном столе ему нечем.
+   */
+  private async pricesByTable(branchId: string): Promise<Map<string, TablePrice>> {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { TableTimeService } = require('../table-time/table-time.service') as typeof import('../table-time/table-time.service');
+      const service = this.moduleRef.get(TableTimeService, { strict: false });
+      return await service.priceByTable(branchId);
+    } catch (e) {
+      this.logger.warn(`table prices unavailable: ${(e as Error)?.message ?? e}`);
+      return new Map();
+    }
+  }
+
   private async timersByTable(branchId: string): Promise<Map<string, TableTimer>> {
     try {
       // Как с заказами выше: модуль времени стола импортирует этот файл, и
@@ -876,6 +912,7 @@ export class TablesService {
     } & Record<string, unknown>,
     booking: TableBooking | null = null,
     timer: TableTimer | null = null,
+    price: TablePrice | null = null,
   ) {
     const {
       waiterAssignments,
@@ -933,6 +970,13 @@ export class TablesService {
       // Счётчик времени стола, если на нём идёт игра. Null на тех же путях,
       // что и booking, и у всякого кафе, которое время не продаёт.
       timer,
+      // Продаётся ли этот стол часами и почём — на сейчас. План зала рисует
+      // по этому «Старт» на свободном столе; без цены начать игру оттуда
+      // нечем. Null на тех же путях, что booking и timer: после правки стола
+      // план перечитывается целиком, и карточка получает цену обратно.
+      sellsTime: !!price,
+      pricePerHour: price?.pricePerHour ?? null,
+      tariffName: price?.tariffName ?? null,
     };
   }
 

@@ -37,6 +37,12 @@ type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
  * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
  * секунды от `resumedAt` сама.
  */
+/** Цена часа стола — на сейчас, по действующему правилу. */
+export interface TablePrice {
+  pricePerHour: string;
+  tariffName: string | null;
+}
+
 export interface TableTimer {
   id: string;
   status: string;
@@ -481,6 +487,42 @@ export class TableTimeService {
    * идёт игр: считать отрезки сеанса иначе, чем это делает `liveOf`, значит
    * держать вторую копию той же арифметики.
    */
+  /**
+   * Цена часа каждого стола — чтобы игру можно было начать с плана зала.
+   *
+   * Счётчик (`timersByTable`) есть только у стола, где игра уже идёт. А
+   * начинают её со свободного стола, и чтобы предложить «Старт», план зала
+   * должен знать, что этот стол вообще продаётся часами и почём. Без этого
+   * администратор бильярдной шёл за стартом в отдельную вкладку — ровно ту,
+   * которую мы убираем.
+   *
+   * Цена берётся на сейчас: вечернее правило дороже дневного, и в семь часов
+   * карточка должна показывать вечернюю цену. Кафе без тарифов платит за это
+   * один запрос и уходит с пустой картой.
+   */
+  async priceByTable(branchId: string): Promise<Map<string, TablePrice>> {
+    const tariffs = await this.tariffsOf(branchId);
+    const out = new Map<string, TablePrice>();
+    if (!tariffs.length) return out;
+
+    const tz = await this.timeZone(branchId);
+    const now = new Date();
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hall: { branchId } },
+      select: { id: true, hallId: true },
+    });
+    for (const table of tables) {
+      const place: TablePlace = { tableId: table.id, hallId: table.hallId };
+      const rule = tariffAt(tariffs, now, place, tz);
+      if (!rule) continue;
+      out.set(table.id, {
+        pricePerHour: money(rule.pricePerHour).toFixed(2),
+        tariffName: rule.name ?? null,
+      });
+    }
+    return out;
+  }
+
   async timersByTable(branchId: string): Promise<Map<string, TableTimer>> {
     const sessions = await this.prisma.tableSession.findMany({
       where: { branchId, status: { not: 'CLOSED' } },
