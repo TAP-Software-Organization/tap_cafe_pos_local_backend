@@ -85,7 +85,7 @@ export interface TablePlace {
   hallId: string | null;
 }
 
-function fits(t: TimeTariff, place: TablePlace): boolean {
+export function fitsPlace(t: TimeTariff, place: TablePlace): boolean {
   if (t.tableId) return t.tableId === place.tableId;
   if (t.hallId) return t.hallId === place.hallId;
   return true;
@@ -103,7 +103,7 @@ export function tariffAt(
   timeZone: string,
 ): TimeTariff | null {
   const { minutes, weekday } = minutesInZone(at, timeZone);
-  const live = tariffs.filter((t) => fits(t, place) && covers(t, minutes, weekday));
+  const live = tariffs.filter((t) => fitsPlace(t, place) && covers(t, minutes, weekday));
   if (live.length === 0) return null;
   return live.sort(
     (a, b) =>
@@ -128,7 +128,7 @@ export function nextBoundary(
   const { minutes } = minutesInZone(at, timeZone);
   const edges = [DAY - minutes];
   for (const t of tariffs) {
-    if (!fits(t, place)) continue;
+    if (!fitsPlace(t, place)) continue;
     for (const edge of [t.fromMinute, t.toMinute]) {
       const delta = (edge - minutes + DAY) % DAY;
       edges.push(delta === 0 ? DAY : delta);

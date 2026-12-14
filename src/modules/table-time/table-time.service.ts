@@ -11,6 +11,7 @@ import {
   billSession,
   humanMinutes,
   splitSpans,
+  fitsPlace,
   tariffAt,
   type TablePlace,
   type TimeSpan,
@@ -37,6 +38,12 @@ type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
  * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
  * секунды от `resumedAt` сама.
  */
+/** «18:00» из минут от полуночи — для разговора с кассиром. */
+function hhmmOf(minute: number): string {
+  const m = ((minute % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
 /**
  * Сколько сеанс реально играл: от начала до конца минус паузы.
  *
@@ -216,6 +223,18 @@ export class TableTimeService {
 
     const rule = tariffAt(tariffs, now, place, tz);
     if (!rule) {
+      // Тариф у стола есть, но не на сейчас — обычная вещь в зале, который
+      // работает за полночь: правила заведены с 12:00 до 24:00, и в 00:04
+      // стол «перестаёт» продаваться часами. Отказ называет окна, иначе
+      // кассир ищет тариф, который никуда не девался.
+      const mine = tariffs.filter((t) => fitsPlace(t, place));
+      if (mine.length) {
+        const windows = [...new Set(mine.map((t) => `${hhmmOf(t.fromMinute)}–${hhmmOf(t.toMinute)}`))];
+        httpFail(
+          400,
+          `Тариф стола «${place.name}» действует ${windows.join(', ')} — сейчас цены часа нет`,
+        );
+      }
       httpFail(
         400,
         `У стола «${place.name}» нет тарифа времени — сначала заведите цену часа`,
