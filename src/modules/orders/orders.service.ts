@@ -3197,7 +3197,14 @@ export class OrdersService {
       }
     }
 
-    if (chosen.length === 0) httpFail(400, 'There is nothing to bill for');
+    // Пусто бывает законно: счёт за одно время игры, без единого блюда.
+    // Выбранные вручную строки — другое дело: там пусто значит ошибку.
+    if (chosen.length === 0 && (lines?.length ?? 0) === 0 && order.serviceCharges.length === 0) {
+      httpFail(400, 'There is nothing to bill for');
+    }
+    if (chosen.length === 0 && (lines?.length ?? 0) > 0) {
+      httpFail(400, 'There is nothing to bill for');
+    }
 
     const subtotal = round2(
       sumMoney(chosen.map((c) => round2(money(c.item.unitPrice).mul(c.quantity)))),
@@ -3309,7 +3316,10 @@ export class OrdersService {
       httpFail(400, 'This order is already closed');
     }
     const copyOnly = order.orderStatus === 'CLOSED';
-    if (order.items.length === 0) {
+    // Счёт бильярдного стола часто состоит из одного времени: компания
+    // отыграла час и ушла, ничего не заказав. Пока бумагу давали только за
+    // еду, кассир не мог напечатать такой счёт вовсе (Расул, 15 дек 2026).
+    if (order.items.length === 0 && order.serviceCharges.length === 0) {
       httpFail(400, 'There is nothing to bill for');
     }
 

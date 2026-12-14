@@ -140,6 +140,19 @@ describe('стол продаётся часами', () => {
     expect(String((refused.body as { message?: string }).message)).toContain('не оплачен');
   });
 
+  it('счёт за одно время печатается: компания играла и ничего не заказала', async () => {
+    // Бильярдная без кухни — обычное дело: гость платит за час и уходит.
+    // Пока бумагу давали только за еду, такой счёт не печатался вовсе.
+    await priceHour({ pricePerHour: 60, minMinutes: 30, roundingMinutes: 30 });
+    const game = await start(world.assignedTableId);
+    await stop(game.id);
+
+    const billed = await as(token)(
+      request(server()).post(`/orders/${game.orderId}/bill`).send({}),
+    ).expect(201);
+    expect(Number((billed.body as { billAmount: string }).billAmount)).toBeGreaterThan(0);
+  });
+
   it('минималка: минута игры — счёт за полчаса', async () => {
     await priceHour({ pricePerHour: 40, minMinutes: 30, roundingMinutes: 15 });
     const session = await start(world.assignedTableId);
