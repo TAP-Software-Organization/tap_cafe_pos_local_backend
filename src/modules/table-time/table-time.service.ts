@@ -256,21 +256,10 @@ export class TableTimeService {
       );
     }
 
-    // Одна игра — один счёт. Счёт стола живёт, пока по нему не заплатили, и
-    // следующая компания садилась в чужой: три игры подряд слипались в счёт
-    // на 180 манат, и кассир не мог показать гостю, за что тот платит.
-    // Второй счёт стола открыть нельзя — это запрещено индексом
-    // `orders_one_active_per_table`, — поэтому новую игру здесь и
-    // останавливаем: сначала закрыть прошлый счёт. Кассир, которому нужно
-    // продолжить ту же компанию (стоп нажали случайно), говорит об этом
-    // явно — `joinOpenBill`.
-    const unpaid = await this.billOfLastGame(place.tableId);
-    if (unpaid && dto.joinOpenBill !== true) {
-      httpFail(
-        409,
-        `Счёт №${unpaid.orderNumber} за прошлую игру не оплачен — закройте его, прежде чем сажать новых гостей`,
-      );
-    }
+    // Счёт у стола один: закрыт прошлый — игра открывает новый, открыт —
+    // садится в него. Это решение кафе (Расул, 15 дек 2026): касса не
+    // угадывает, ушла ли компания, это видит кассир, и он же закрывает счёт.
+    // Историю игр закрытый счёт не теряет — каждый сеанс лежит отдельно.
     const bill = await this.orders.openTableBill(ctx, place.tableId);
     const session = await this.prisma.tableSession.create({
       data: {
@@ -807,23 +796,6 @@ export class TableTimeService {
   }
 
   // ───────────────────────── внутреннее ─────────────────────────
-
-  /** Неоплаченный счёт прошлой игры этого стола, если он есть. */
-  private async billOfLastGame(tableId: string) {
-    const played = await this.prisma.tableSession.findFirst({
-      where: { tableId, status: 'CLOSED', orderId: { not: null } },
-      orderBy: { endedAt: 'desc' },
-      select: { orderId: true },
-    });
-    if (!played?.orderId) return null;
-    const order = await this.prisma.order.findUnique({
-      where: { id: played.orderId },
-      select: { orderNumber: true, orderStatus: true },
-    });
-    if (!order) return null;
-    if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') return null;
-    return order;
-  }
 
   private async owned(branchId: string, id: string): Promise<SessionRow> {
     const row = await this.prisma.tableSession.findUnique({ where: { id } });
