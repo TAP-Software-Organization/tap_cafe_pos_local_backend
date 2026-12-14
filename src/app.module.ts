@@ -17,6 +17,7 @@ import { AccountingModule } from './modules/accounting/accounting.module';
 import { OrdersModule } from './modules/orders/orders.module';
 import { CouriersModule } from './modules/couriers/couriers.module';
 import { CustomersModule } from './modules/customers/customers.module';
+import { TableTimeModule } from './modules/table-time/table-time.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { ReservationsModule } from './modules/reservations/reservations.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
@@ -55,6 +56,7 @@ import { RemoteCommandsModule } from './modules/remote-commands/remote-commands.
     OrdersModule,
     CouriersModule,
     CustomersModule,
+    TableTimeModule,
     ReservationsModule,
     ReportsModule,
     KitchenModule,

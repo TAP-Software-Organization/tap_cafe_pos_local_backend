@@ -1678,6 +1678,119 @@ export class OrdersService {
     return { cost: cost.toFixed(2), unpriced };
   }
 
+  /// Счёт стола под время: бильярд открывает счёт до первой еды.
+  ///
+  /// Обычный заказ без блюд создать нельзя и не нужно — CreateOrderDto
+  /// требует хотя бы одну строку, и это правило держит коробку от заказов
+  /// «ни о чём». Бильярд же начинается с пустого счёта: гость садится
+  /// играть, время идёт, а еду он может не взять вовсе. Поэтому отдельная
+  /// дверь, а не ослабленная проверка в общей.
+  ///
+  /// Счёт уже открыт — возвращаем его: время ложится на тот же счёт, что и
+  /// еда, и стол держит его до оплаты.
+  async openTableBill(ctx: RequestContext, tableId: string) {
+    const shift = await this.prisma.shift.findFirst({
+      where: { branchId: ctx.branchId, status: 'OPEN' },
+    });
+    if (!shift) httpFail(400, 'No open shift — open a shift before starting a table');
+
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      include: { hall: true },
+    });
+    if (!table || table.hall.branchId !== ctx.branchId) {
+      httpFail(400, 'tableId does not belong to this branch');
+    }
+    // Стол, объединённый в банкет, своего счёта не имеет: счёт у головного.
+    const head = table!.parentTableId ?? table!.id;
+
+    const active = await this.activeOrderRowForTable(head);
+    if (active) {
+      await this.tables.markOccupied(head);
+      return { id: active.id, orderNumber: active.orderNumber, tableId: head, opened: false };
+    }
+
+    const created = await this.insertNewOrder(shift!, {
+      tenantId: ctx.tenantId,
+      branchId: ctx.branchId,
+      tableId: head,
+      orderType: 'DINE_IN',
+      createdBy: ctx.userId,
+      servedBy: ctx.userId,
+    });
+    await this.tables.markOccupied(head);
+    // Автоуслуги места — как у любого заказа за столом. Без этого счёт,
+    // открытый временем, навсегда остался бы без процента за обслуживание:
+    // услуги встают при создании заказа, а дописывание блюд их не трогает.
+    // На счёте с одним временем процент посчитается в ноль — его база это
+    // еда после акций (order-pricing.ts) — и оживёт с первой едой.
+    await this.attachAutoServices({
+      id: created.id,
+      branchId: ctx.branchId,
+      orderType: 'DINE_IN',
+      tableId: head,
+    });
+    await this.recomputeTotals(created.id);
+    const opened = await this.findOwned(created.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.created',
+      order: { id: opened.id, orderNumber: opened.orderNumber },
+      amount: opened.total,
+      details: { type: opened.orderType, table: opened.tableId, items: 'время стола' },
+    });
+    await this.notifyOrderChanged(opened, 'ORDER_UPDATED', opened);
+    return { id: opened.id, orderNumber: opened.orderNumber, tableId: head, opened: true };
+  }
+
+  /// Строка счёта за время стола.
+  ///
+  /// Фиксированная сумма, посчитанная сеансом, с названием, которое гость
+  /// читает: «Бильярд · Стол 3 · 1 ч 40 мин». Процент за обслуживание на неё
+  /// не встаёт — он считается от еды после акций (order-pricing.ts).
+  ///
+  /// Повторный вызов по тому же сеансу переписывает его строку, а не
+  /// добавляет вторую: поправленное время должно менять счёт, а не удваивать
+  /// его.
+  async putTimeCharge(
+    ctx: RequestContext,
+    orderId: string,
+    line: { sessionId: string; name: string; amount: Prisma.Decimal | number | string },
+  ) {
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.orderServiceCharge.deleteMany({
+        where: { orderId: order.id, tableSessionId: line.sessionId },
+      });
+      await tx.orderServiceCharge.create({
+        data: {
+          orderId: order.id,
+          serviceChargeId: null,
+          tableSessionId: line.sessionId,
+          nameSnapshot: line.name,
+          nameRuSnapshot: line.name,
+          direction: 'CHARGE',
+          chargeType: 'FIXED',
+          amount: money(line.amount),
+          atCost: false,
+          createdBy: ctx.userId ?? null,
+        },
+      });
+      await this.recomputeTotalsIn(tx, order.id);
+    });
+
+    const updated = await this.findOwned(order.id, ctx.branchId);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.service_added',
+      order: { id: updated.id, orderNumber: updated.orderNumber },
+      amount: money(line.amount),
+      details: { name: line.name },
+    });
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+    return updated;
+  }
+
   async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     // Тот же набор статусов, что и у дописывания блюд, а не узкий
@@ -1784,8 +1897,12 @@ export class OrdersService {
     await this.prisma.$transaction(async (tx) => {
       // Уже стоящие не трогаем: у них свой снимок цены, и переписать его
       // сегодняшним значило бы задним числом изменить вчерашний счёт.
+      // Строку за время стола этот переключатель не снимает: её посчитал
+      // сеанс, и снять её можно только закрыв или поправив сеанс. Иначе
+      // «сбросить услуги» стирало бы полтора часа бильярда — у неё нет
+      // service_charge_id, и она попадала бы в первое же условие.
       const gone = current.filter(
-        (r) => !r.serviceChargeId || !wanted.has(r.serviceChargeId),
+        (r) => !r.tableSessionId && (!r.serviceChargeId || !wanted.has(r.serviceChargeId)),
       );
       if (gone.length > 0) {
         await tx.orderServiceCharge.deleteMany({
@@ -3080,7 +3197,14 @@ export class OrdersService {
       }
     }
 
-    if (chosen.length === 0) httpFail(400, 'There is nothing to bill for');
+    // Пусто бывает законно: счёт за одно время игры, без единого блюда.
+    // Выбранные вручную строки — другое дело: там пусто значит ошибку.
+    if (chosen.length === 0 && (lines?.length ?? 0) === 0 && order.serviceCharges.length === 0) {
+      httpFail(400, 'There is nothing to bill for');
+    }
+    if (chosen.length === 0 && (lines?.length ?? 0) > 0) {
+      httpFail(400, 'There is nothing to bill for');
+    }
 
     const subtotal = round2(
       sumMoney(chosen.map((c) => round2(money(c.item.unitPrice).mul(c.quantity)))),
@@ -3192,7 +3316,10 @@ export class OrdersService {
       httpFail(400, 'This order is already closed');
     }
     const copyOnly = order.orderStatus === 'CLOSED';
-    if (order.items.length === 0) {
+    // Счёт бильярдного стола часто состоит из одного времени: компания
+    // отыграла час и ушла, ничего не заказав. Пока бумагу давали только за
+    // еду, кассир не мог напечатать такой счёт вовсе (Расул, 15 дек 2026).
+    if (order.items.length === 0 && order.serviceCharges.length === 0) {
       httpFail(400, 'There is nothing to bill for');
     }
 

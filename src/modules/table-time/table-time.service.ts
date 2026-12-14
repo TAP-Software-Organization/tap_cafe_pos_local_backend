@@ -1,0 +1,1057 @@
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../../common/prisma/prisma.service';
+import { httpFail } from '../../common/utils/http-fail';
+import { money, round2, ZERO, type Money } from '../../common/utils/money';
+import type { RequestContext } from '../../common/types/request-context';
+import { OrderJournalService } from '../order-journal/order-journal.service';
+import { OrdersService } from '../orders/orders.service';
+import { TablesService } from '../tables/tables.service';
+import {
+  billSession,
+  humanMinutes,
+  splitSpans,
+  fitsPlace,
+  tariffAt,
+  type TablePlace,
+  type TimeSpan,
+  type TimeTariff,
+} from './table-time.pricing';
+import type {
+  CreateTariffDto,
+  ExtendSessionDto,
+  MoveSessionDto,
+  PauseSessionDto,
+  StartSessionDto,
+  UpdateTariffDto,
+} from './table-time.dto';
+
+const DEFAULT_TZ = 'Asia/Ashgabat';
+/// За сколько минут до конца оплаченного времени касса подсвечивает стол.
+export const PREPAID_WARN_MINUTES = 5;
+
+type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
+
+/**
+ * Счётчик стола, как его рисует карточка на плане зала: ровно то, из чего
+ * складываются строка «1:40 · 170 м» и подсветка кончившегося оплаченного
+ * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
+ * секунды от `resumedAt` сама.
+ */
+/** «18:00» из минут от полуночи — для разговора с кассиром. */
+function hhmmOf(minute: number): string {
+  const m = ((minute % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
+/**
+ * Сколько сеанс реально играл: от начала до конца минус паузы.
+ *
+ * Это не то же, что `minutesBilled`: там минималка и округление тарифа —
+ * пять минут игры превращаются в полчаса к оплате. Кассиру у стойки нужны
+ * обе цифры, и первой гость спрашивает эту.
+ */
+export function playedMinutes(row: {
+  startedAt: Date;
+  endedAt: Date | null;
+  pausedSeconds: number;
+}): number {
+  const end = row.endedAt ?? new Date();
+  const seconds = Math.max(
+    0,
+    Math.round((end.getTime() - row.startedAt.getTime()) / 1000) - row.pausedSeconds,
+  );
+  return Math.round(seconds / 60);
+}
+
+/** Цена часа стола — на сейчас, по действующему правилу. */
+export interface TablePrice {
+  pricePerHour: string;
+  tariffName: string | null;
+}
+
+export interface TableTimer {
+  id: string;
+  status: string;
+  startedAt: string;
+  resumedAt: string;
+  pausedMinutes: number;
+  minutes: number;
+  seconds: number;
+  amount: string;
+  prepaidEndsAt: string | null;
+  prepaidWarning: boolean;
+  prepaidOver: boolean;
+}
+
+/**
+ * Время стола: бильярд и всё, что продаётся часами.
+ *
+ * Сеанс идёт на боксе, рядом со столом (R9 контракта): интернет в кафе
+ * пропадает, а время не должно останавливаться вместе с ним. Касса только
+ * показывает счётчик — считает его здесь.
+ */
+@Injectable()
+export class TableTimeService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly orders: OrdersService,
+    private readonly tables: TablesService,
+    private readonly journal: OrderJournalService,
+  ) {}
+
+  // ───────────────────────── тарифы ─────────────────────────
+
+  async tariffs(branchId: string) {
+    const rows = await this.prisma.tableTariff.findMany({
+      where: { branchId, deletedAt: null },
+      orderBy: [{ sortOrder: 'asc' }, { fromMinute: 'asc' }, { name: 'asc' }],
+    });
+    return rows.map((t) => ({
+      id: t.id,
+      name: t.name,
+      hallId: t.hallId,
+      tableId: t.tableId,
+      daysMask: t.daysMask,
+      fromMinute: t.fromMinute,
+      toMinute: t.toMinute,
+      pricePerHour: t.pricePerHour.toFixed(2),
+      minMinutes: t.minMinutes,
+      roundingMinutes: t.roundingMinutes,
+      isActive: t.isActive,
+      sortOrder: t.sortOrder,
+    }));
+  }
+
+  /**
+   * Продаёт ли этот филиал время столов.
+   *
+   * Галочку ставит платформа (Tenet), и она же — единственный признак
+   * бильярдной: раньше им служило наличие правила цены, то есть настройка,
+   * которую кафе заводило себе само. Касса флаг прячет, но прятать мало —
+   * без отказа здесь его можно было бы обойти запросом.
+   *
+   * Выключение не стирает ни правил, ни идущих игр: начатую партию
+   * доигрывают и закрывают как обычно, новую начать нельзя.
+   */
+  private async assertSellsTime(branchId: string) {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { sellsTableTime: true },
+    });
+    if (!branch?.sellsTableTime) {
+      httpFail(403, 'Этот филиал время столов не продаёт');
+    }
+  }
+
+  async createTariff(ctx: RequestContext, dto: CreateTariffDto) {
+    await this.assertSellsTime(ctx.branchId);
+    await this.assertPlaceOfTariff(ctx.branchId, dto);
+    const created = await this.prisma.tableTariff.create({
+      data: {
+        branchId: ctx.branchId,
+        name: dto.name.trim(),
+        hallId: dto.hallId ?? null,
+        tableId: dto.tableId ?? null,
+        daysMask: dto.daysMask ?? 127,
+        fromMinute: dto.fromMinute ?? 0,
+        toMinute: dto.toMinute ?? 1440,
+        pricePerHour: money(dto.pricePerHour),
+        minMinutes: dto.minMinutes ?? 0,
+        roundingMinutes: dto.roundingMinutes ?? 1,
+        isActive: dto.isActive ?? true,
+        sortOrder: dto.sortOrder ?? 0,
+        createdBy: ctx.userId ?? null,
+        updatedBy: ctx.userId ?? null,
+      },
+    });
+    return (await this.tariffs(ctx.branchId)).find((t) => t.id === created.id)!;
+  }
+
+  async updateTariff(ctx: RequestContext, id: string, dto: UpdateTariffDto) {
+    await this.assertSellsTime(ctx.branchId);
+    const row = await this.prisma.tableTariff.findFirst({
+      where: { id, branchId: ctx.branchId, deletedAt: null },
+    });
+    if (!row) throw new NotFoundException('Тариф не найден');
+    await this.assertPlaceOfTariff(ctx.branchId, dto);
+    await this.prisma.tableTariff.update({
+      where: { id },
+      data: {
+        ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+        ...(dto.hallId !== undefined ? { hallId: dto.hallId ?? null } : {}),
+        ...(dto.tableId !== undefined ? { tableId: dto.tableId ?? null } : {}),
+        ...(dto.daysMask !== undefined ? { daysMask: dto.daysMask } : {}),
+        ...(dto.fromMinute !== undefined ? { fromMinute: dto.fromMinute } : {}),
+        ...(dto.toMinute !== undefined ? { toMinute: dto.toMinute } : {}),
+        ...(dto.pricePerHour !== undefined ? { pricePerHour: money(dto.pricePerHour) } : {}),
+        ...(dto.minMinutes !== undefined ? { minMinutes: dto.minMinutes } : {}),
+        ...(dto.roundingMinutes !== undefined ? { roundingMinutes: dto.roundingMinutes } : {}),
+        ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+        ...(dto.sortOrder !== undefined ? { sortOrder: dto.sortOrder } : {}),
+        updatedBy: ctx.userId ?? null,
+      },
+    });
+    return (await this.tariffs(ctx.branchId)).find((t) => t.id === id)!;
+  }
+
+  /// Правило убирается мягко: идущие сеансы считаются по снимку в отрезках,
+  /// а закрытые счета не должны меняться задним числом.
+  async deleteTariff(ctx: RequestContext, id: string) {
+    const row = await this.prisma.tableTariff.findFirst({
+      where: { id, branchId: ctx.branchId, deletedAt: null },
+    });
+    if (!row) throw new NotFoundException('Тариф не найден');
+    await this.prisma.tableTariff.update({
+      where: { id },
+      data: { deletedAt: new Date(), updatedBy: ctx.userId ?? null },
+    });
+    return { ok: true };
+  }
+
+  private async assertPlaceOfTariff(
+    branchId: string,
+    dto: { hallId?: string | null; tableId?: string | null },
+  ) {
+    if (dto.hallId && dto.tableId) {
+      httpFail(400, 'Правило ставится на зал или на один стол, не на оба сразу');
+    }
+    if (dto.hallId) {
+      const hall = await this.prisma.hall.findFirst({ where: { id: dto.hallId, branchId } });
+      if (!hall) httpFail(400, 'Зал не этого филиала');
+    }
+    if (dto.tableId) {
+      const table = await this.prisma.diningTable.findUnique({
+        where: { id: dto.tableId },
+        include: { hall: true },
+      });
+      if (!table || table.hall.branchId !== branchId) httpFail(400, 'Стол не этого филиала');
+    }
+  }
+
+  // ───────────────────────── сеансы ─────────────────────────
+
+  /**
+   * Открыть стол: время пошло.
+   *
+   * Счёт открывается здесь же — время и еда ложатся на один счёт, и стол
+   * держит его до оплаты. Бронь по часам стол не отдаёт: забронированный стол
+   * чужим не открывается, пока администратор не скажет «всё равно сажаем».
+   */
+  async start(ctx: RequestContext, dto: StartSessionDto) {
+    await this.assertSellsTime(ctx.branchId);
+    const place = await this.placeOf(ctx.branchId, dto.tableId);
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const tz = await this.timeZone(ctx.branchId);
+    const now = new Date();
+
+    const rule = tariffAt(tariffs, now, place, tz);
+    if (!rule) {
+      // Тариф у стола есть, но не на сейчас — обычная вещь в зале, который
+      // работает за полночь: правила заведены с 12:00 до 24:00, и в 00:04
+      // стол «перестаёт» продаваться часами. Отказ называет окна, иначе
+      // кассир ищет тариф, который никуда не девался.
+      const mine = tariffs.filter((t) => fitsPlace(t, place));
+      if (mine.length) {
+        const windows = [...new Set(mine.map((t) => `${hhmmOf(t.fromMinute)}–${hhmmOf(t.toMinute)}`))];
+        httpFail(
+          400,
+          `Тариф стола «${place.name}» действует ${windows.join(', ')} — сейчас цены часа нет`,
+        );
+      }
+      httpFail(
+        400,
+        `У стола «${place.name}» нет тарифа времени — сначала заведите цену часа`,
+      );
+    }
+
+    const open = await this.prisma.tableSession.findFirst({
+      where: { tableId: place.tableId, status: { not: 'CLOSED' } },
+    });
+    if (open) httpFail(409, `Стол «${place.name}» уже играет`);
+
+    // Бронь держит стол. Отказ по умолчанию: стол за два часа до брони
+    // принадлежит тем, кто его забронировал.
+    const hold = await this.tables.bookingHold(place.tableId);
+    if (hold && !dto.reservationId && dto.overrideBookingHold !== true) {
+      httpFail(
+        409,
+        `Стол «${place.name}» забронирован на ${this.hhmm(hold.reservedFor, tz)} — ${hold.customerName}`,
+      );
+    }
+
+    // Стоп — значит доиграли и платят (Расул, 15 дек 2026). Перерыв у игры
+    // свой — пауза, а счёт стола живёт, пока по нему не заплатили: не
+    // останови мы здесь новую игру, следующая компания села бы в чужой счёт
+    // и три игры слиплись бы в 180 манат, за которые никто не отвечает.
+    // Второй счёт стола открыть нельзя — это запрещено индексом
+    // `orders_one_active_per_table`.
+    const unpaid = await this.billOfLastGame(place.tableId);
+    if (unpaid) {
+      httpFail(
+        409,
+        `Счёт №${unpaid.orderNumber} за прошлую игру не оплачен — закройте его, прежде чем начинать новую`,
+      );
+    }
+    const bill = await this.orders.openTableBill(ctx, place.tableId);
+    const session = await this.prisma.tableSession.create({
+      data: {
+        branchId: ctx.branchId,
+        tableId: place.tableId,
+        orderId: bill.id,
+        reservationId: dto.reservationId ?? null,
+        status: 'RUNNING',
+        startedAt: now,
+        resumedAt: now,
+        prepaidMinutes: dto.prepaidMinutes ?? null,
+        guestsCount: dto.guestsCount ?? null,
+        openedBy: ctx.userId ?? null,
+        note: dto.note?.trim() || null,
+      },
+    });
+
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.started',
+      order: { id: bill.id },
+      details: {
+        table: place.name,
+        tariff: rule!.name,
+        pricePerHour: money(rule!.pricePerHour).toFixed(2),
+        prepaidMinutes: dto.prepaidMinutes ?? null,
+      },
+    });
+    return this.view(session, { tariffs, tz, place });
+  }
+
+  /// Время встало: погас свет, сломался кий. Право своё — по деньгам это та
+  /// же ручная скидка, и каждая пауза видна в журнале.
+  async pause(ctx: RequestContext, id: string, dto: PauseSessionDto = {}) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status !== 'RUNNING') httpFail(400, 'Сеанс и так не идёт');
+    const now = new Date();
+
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const tz = await this.timeZone(ctx.branchId);
+
+    await this.prisma.$transaction(async (tx) => {
+      await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
+      await tx.tableSession.update({
+        where: { id: session.id },
+        data: { status: 'PAUSED', pausedAt: now },
+      });
+    });
+
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.paused',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { table: place.name, reason: dto.reason?.trim() || null },
+    });
+    return this.view(await this.owned(ctx.branchId, id), { tariffs, tz, place });
+  }
+
+  async resume(ctx: RequestContext, id: string) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status !== 'PAUSED') httpFail(400, 'Сеанс не на паузе');
+    const now = new Date();
+    const pausedFor = session.pausedAt
+      ? Math.max(0, Math.round((now.getTime() - session.pausedAt.getTime()) / 1000))
+      : 0;
+
+    await this.prisma.tableSession.update({
+      where: { id: session.id },
+      data: {
+        status: 'RUNNING',
+        pausedAt: null,
+        resumedAt: now,
+        pausedSeconds: session.pausedSeconds + pausedFor,
+      },
+    });
+
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.resumed',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { table: place.name, pausedMinutes: Math.round(pausedFor / 60) },
+    });
+    return this.view(await this.owned(ctx.branchId, id), {});
+  }
+
+  /// «Дай ещё час»: предел оплаченного времени сдвигается.
+  async extend(ctx: RequestContext, id: string, dto: ExtendSessionDto) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status === 'CLOSED') httpFail(400, 'Сеанс закрыт');
+    const prepaid = (session.prepaidMinutes ?? 0) + dto.minutes;
+    await this.prisma.tableSession.update({
+      where: { id: session.id },
+      data: { prepaidMinutes: prepaid },
+    });
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.extended',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { table: place.name, added: dto.minutes, prepaidMinutes: prepaid },
+    });
+    return this.view(await this.owned(ctx.branchId, id), {});
+  }
+
+  /**
+   * Перенести игру на другой стол: сломался кий, погас свет.
+   *
+   * Старый сеанс закрывается без денег, новый помнит его и забирает время
+   * себе. Так минуты остаются за тем столом, на котором их сыграли (отчёт по
+   * столам честен), а в счёт гостю уходит одна строка за всю игру — и
+   * минималка не берётся дважды.
+   */
+  async move(ctx: RequestContext, id: string, dto: MoveSessionDto) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status === 'CLOSED') httpFail(400, 'Сеанс закрыт');
+    const from = await this.placeOf(ctx.branchId, session.tableId);
+    const to = await this.placeOf(ctx.branchId, dto.tableId);
+    if (to.tableId === from.tableId) httpFail(400, 'Это тот же стол');
+
+    const busy = await this.prisma.tableSession.findFirst({
+      where: { tableId: to.tableId, status: { not: 'CLOSED' } },
+    });
+    if (busy) httpFail(409, `Стол «${to.name}» уже играет`);
+
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const tz = await this.timeZone(ctx.branchId);
+    const now = new Date();
+
+    const moved = await this.prisma.$transaction(async (tx) => {
+      if (session.status === 'RUNNING') {
+        await this.writeSpans(tx, session, from, tariffs, tz, session.resumedAt, now);
+      }
+      await tx.tableSession.update({
+        where: { id: session.id },
+        data: { status: 'CLOSED', endedAt: now, pausedAt: null, closedBy: ctx.userId ?? null },
+      });
+      return tx.tableSession.create({
+        data: {
+          branchId: ctx.branchId,
+          tableId: to.tableId,
+          orderId: session.orderId,
+          reservationId: session.reservationId,
+          movedFromSessionId: session.id,
+          status: 'RUNNING',
+          startedAt: now,
+          resumedAt: now,
+          pausedSeconds: session.pausedSeconds,
+          prepaidMinutes: session.prepaidMinutes,
+          guestsCount: session.guestsCount,
+          openedBy: ctx.userId ?? null,
+          note: session.note,
+        },
+      });
+    });
+
+    // Стол, с которого ушли, свободен только если на нём нет счёта.
+    await this.tables.markOccupied(to.tableId);
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.moved',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { from: from.name, to: to.name, reason: dto.reason?.trim() || null },
+    });
+    return this.view(moved, { tariffs, tz, place: to });
+  }
+
+  /**
+   * Время кончилось: посчитать и положить в счёт.
+   *
+   * Минималка и шаг округления берутся у правила, которое действовало в
+   * минуту открытия: гость сел на известных ему условиях. Если игру
+   * переносили, считается вся цепочка разом — одной строкой в счёте.
+   */
+  /** Неоплаченный счёт прошлой игры этого стола, если он есть. */
+  private async billOfLastGame(tableId: string) {
+    const played = await this.prisma.tableSession.findFirst({
+      where: { tableId, status: 'CLOSED', orderId: { not: null } },
+      orderBy: { endedAt: 'desc' },
+      select: { orderId: true },
+    });
+    if (!played?.orderId) return null;
+    const order = await this.prisma.order.findUnique({
+      where: { id: played.orderId },
+      select: { orderNumber: true, orderStatus: true },
+    });
+    if (!order) return null;
+    if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') return null;
+    return order;
+  }
+
+  async stop(ctx: RequestContext, id: string) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status === 'CLOSED') httpFail(400, 'Сеанс уже закрыт');
+
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const tz = await this.timeZone(ctx.branchId);
+    const now = new Date();
+
+    const chain = await this.chainOf(session);
+    const first = chain[0];
+    const firstPlace = await this.placeOf(ctx.branchId, first.tableId);
+    const rule = tariffAt(tariffs, first.startedAt, firstPlace, tz);
+
+    const closed = await this.prisma.$transaction(async (tx) => {
+      if (session.status === 'RUNNING') {
+        await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
+      }
+      const rows = await tx.tableSessionSpan.findMany({
+        where: { sessionId: { in: chain.map((s) => s.id) } },
+        orderBy: { startedAt: 'asc' },
+      });
+      const spans: TimeSpan[] = rows.map((r) => ({
+        tariffId: r.tariffId,
+        name: r.nameSnapshot,
+        startedAt: r.startedAt,
+        endedAt: r.endedAt,
+        minutes: Math.max(0, (r.endedAt.getTime() - r.startedAt.getTime()) / 60_000),
+        pricePerHour: r.pricePerHour,
+        amount: r.amount,
+      }));
+      const bill = billSession({
+        spans,
+        minMinutes: rule?.minMinutes ?? 0,
+        roundingMinutes: rule?.roundingMinutes ?? 1,
+      });
+
+      // Минуты и сумма в строках — то, что оплачено: последняя строка
+      // носит добавку округления. Времена в ней остаются честными, а всю
+      // игру объясняет minutes_billed сеанса.
+      for (const [i, row] of rows.entries()) {
+        const priced = bill.spans[i];
+        if (!priced) continue;
+        await tx.tableSessionSpan.update({
+          where: { id: row.id },
+          data: { minutes: priced.minutes, amount: priced.amount },
+        });
+      }
+
+      return tx.tableSession.update({
+        where: { id: session.id },
+        data: {
+          status: 'CLOSED',
+          endedAt: now,
+          pausedAt: null,
+          minutesBilled: bill.minutesBilled,
+          amount: bill.amount,
+          closedBy: ctx.userId ?? null,
+        },
+      });
+    });
+
+    const minutes = closed.minutesBilled ?? 0;
+    const played = playedMinutes(closed);
+    const chainNames = [...new Set(await this.namesOf(chain))].join(' → ');
+    if (session.orderId && closed.amount.gt(0)) {
+      // Сколько играли и сколько насчитали — обе цифры в строке счёта.
+      // Гость, отыгравший пять минут и платящий за полчаса, спрашивает об
+      // этом первым, а «Время · 30 мин» на вопрос не отвечает.
+      const howLong =
+        played > 0 && played !== minutes
+          ? `${humanMinutes(played)} · к оплате ${humanMinutes(minutes)}`
+          : humanMinutes(minutes);
+      await this.orders.putTimeCharge(ctx, session.orderId, {
+        sessionId: closed.id,
+        name: `Время · ${chainNames} · ${howLong}`,
+        amount: closed.amount,
+      });
+    }
+
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.stopped',
+      order: session.orderId ? { id: session.orderId } : null,
+      amount: closed.amount,
+      details: { table: chainNames, minutes, tariff: rule?.name ?? null },
+    });
+    return this.view(closed, { tariffs, tz, place });
+  }
+
+  /**
+   * Живая доска: что сейчас на столах.
+   *
+   * Отдаёт и столы без сеанса — у кассы это сетка зала, и пустой стол в ней
+   * такой же житель, как играющий. Столы, у которых нет тарифа, попадают
+   * сюда без счётчика: в них ничего не продаётся часами.
+   */
+  /**
+   * Идущие сеансы по столам — чтобы часы тикали и на плане зала.
+   *
+   * План зала («Заказы») открывают чаще всего: администратор видит столы, а
+   * время стола до сих пор было видно только в своей вкладке. Поэтому
+   * счётчик отдаётся вместе со столами, а не вторым запросом.
+   *
+   * Кафе без бильярда платит за это один запрос: сеансов нет — карта пустая,
+   * и дальше ничего не считается. В бильярдной запросов столько, сколько
+   * идёт игр: считать отрезки сеанса иначе, чем это делает `liveOf`, значит
+   * держать вторую копию той же арифметики.
+   */
+  /**
+   * Цена часа каждого стола — чтобы игру можно было начать с плана зала.
+   *
+   * Счётчик (`timersByTable`) есть только у стола, где игра уже идёт. А
+   * начинают её со свободного стола, и чтобы предложить «Старт», план зала
+   * должен знать, что этот стол вообще продаётся часами и почём. Без этого
+   * администратор бильярдной шёл за стартом в отдельную вкладку — ровно ту,
+   * которую мы убираем.
+   *
+   * Цена берётся на сейчас: вечернее правило дороже дневного, и в семь часов
+   * карточка должна показывать вечернюю цену. Кафе без тарифов платит за это
+   * один запрос и уходит с пустой картой.
+   */
+  async priceByTable(branchId: string): Promise<Map<string, TablePrice>> {
+    const out = new Map<string, TablePrice>();
+    // Выключили время столов — план зала забывает про часы в тот же миг,
+    // даже если правила цены у филиала остались с прежних времён.
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { sellsTableTime: true },
+    });
+    if (!branch?.sellsTableTime) return out;
+    const tariffs = await this.tariffsOf(branchId);
+    if (!tariffs.length) return out;
+
+    const tz = await this.timeZone(branchId);
+    const now = new Date();
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hall: { branchId } },
+      select: { id: true, hallId: true },
+    });
+    for (const table of tables) {
+      const place: TablePlace = { tableId: table.id, hallId: table.hallId };
+      const rule = tariffAt(tariffs, now, place, tz);
+      if (!rule) continue;
+      out.set(table.id, {
+        pricePerHour: money(rule.pricePerHour).toFixed(2),
+        tariffName: rule.name ?? null,
+      });
+    }
+    return out;
+  }
+
+  async timersByTable(branchId: string): Promise<Map<string, TableTimer>> {
+    const sessions = await this.prisma.tableSession.findMany({
+      where: { branchId, status: { not: 'CLOSED' } },
+    });
+    const out = new Map<string, TableTimer>();
+    if (!sessions.length) return out;
+
+    const tz = await this.timeZone(branchId);
+    const tariffs = await this.tariffsOf(branchId);
+    const now = new Date();
+    for (const session of sessions) {
+      const place = await this.placeOf(branchId, session.tableId).catch(() => null);
+      if (!place) continue;
+      const live = await this.liveOf(session, place, tariffs, tz, now);
+      out.set(session.tableId, {
+        id: live.id,
+        status: live.status,
+        startedAt: live.startedAt,
+        resumedAt: live.resumedAt,
+        pausedMinutes: live.pausedMinutes,
+        minutes: live.minutes,
+        seconds: live.seconds,
+        amount: live.amount,
+        prepaidEndsAt: live.prepaidEndsAt,
+        prepaidWarning: live.prepaidWarning,
+        prepaidOver: live.prepaidOver,
+      });
+    }
+    return out;
+  }
+
+  async board(ctx: RequestContext) {
+    const tz = await this.timeZone(ctx.branchId);
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const now = new Date();
+
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hall: { branchId: ctx.branchId } },
+      include: { hall: { select: { id: true, name: true } } },
+      orderBy: [{ hall: { name: 'asc' } }, { sortOrder: 'asc' }, { name: 'asc' }],
+    });
+    const sessions = await this.prisma.tableSession.findMany({
+      where: { branchId: ctx.branchId, status: { not: 'CLOSED' } },
+    });
+    const byTable = new Map(sessions.map((s) => [s.tableId, s]));
+    const orderIds = sessions.map((s) => s.orderId).filter((v): v is string => !!v);
+    const orders = orderIds.length
+      ? await this.prisma.order.findMany({
+          where: { id: { in: orderIds } },
+          select: { id: true, orderNumber: true, total: true },
+        })
+      : [];
+    const byOrder = new Map(orders.map((o) => [o.id, o]));
+
+    const items = [] as unknown[];
+    for (const table of tables) {
+      const place: TablePlace = { tableId: table.id, hallId: table.hallId };
+      const rule = tariffAt(tariffs, now, place, tz);
+      const session = byTable.get(table.id);
+      const live = session
+        ? await this.liveOf(session, place, tariffs, tz, now)
+        : null;
+      const order = session?.orderId ? byOrder.get(session.orderId) : null;
+      items.push({
+        tableId: table.id,
+        tableName: table.name,
+        hallId: table.hallId,
+        hallName: table.hall.name,
+        status: table.status,
+        sellsTime: !!rule,
+        pricePerHour: rule ? money(rule.pricePerHour).toFixed(2) : null,
+        tariffName: rule?.name ?? null,
+        session: live,
+        orderId: session?.orderId ?? null,
+        orderNumber: order?.orderNumber ?? null,
+        billTotal: order ? order.total.toFixed(2) : null,
+      });
+    }
+    return { now: now.toISOString(), items };
+  }
+
+  /**
+   * Отчёт по столам: часы занятости и выручка на стол.
+   *
+   * Главный отчёт бильярдной. Выручка делится на время и еду: без этого
+   * владелец не поймёт, на чём зарабатывает заведение, а средний чек и
+   * наценка смешают часы с кухней.
+   */
+  async report(ctx: RequestContext, range: { from?: string; to?: string }) {
+    const from = range.from ? new Date(range.from) : new Date(Date.now() - 7 * 86_400_000);
+    const to = range.to ? new Date(range.to) : new Date();
+
+    const spans = await this.prisma.$queryRaw<
+      { table_id: string; minutes: number | null; amount: Prisma.Decimal | null; sessions: bigint }[]
+    >(Prisma.sql`
+      SELECT s."table_id"            AS table_id,
+             SUM(sp."minutes")       AS minutes,
+             SUM(sp."amount")        AS amount,
+             COUNT(DISTINCT s."id")  AS sessions
+        FROM "table_sessions" s
+        JOIN "table_session_spans" sp ON sp."session_id" = s."id"
+       WHERE s."branch_id" = ${ctx.branchId}::uuid
+         AND s."started_at" >= ${from}
+         AND s."started_at" < ${to}
+       GROUP BY s."table_id"
+    `);
+
+    // Еда этих же столов за тот же период: строки заказов без услуг.
+    const food = await this.prisma.$queryRaw<{ table_id: string; amount: Prisma.Decimal | null }[]>(
+      Prisma.sql`
+        SELECT o."table_id" AS table_id, SUM(oi."total_price") AS amount
+          FROM "orders" o
+          JOIN "order_items" oi ON oi."order_id" = o."id"
+         WHERE o."branch_id" = ${ctx.branchId}::uuid
+           AND o."table_id" IS NOT NULL
+           AND o."created_at" >= ${from}
+           AND o."created_at" < ${to}
+           AND o."order_status" <> 'CANCELLED'
+         GROUP BY o."table_id"
+      `,
+    );
+
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hall: { branchId: ctx.branchId } },
+      include: { hall: { select: { name: true } } },
+      orderBy: [{ hall: { name: 'asc' } }, { sortOrder: 'asc' }, { name: 'asc' }],
+    });
+    const timeBy = new Map(spans.map((r) => [r.table_id, r]));
+    const foodBy = new Map(food.map((r) => [r.table_id, r.amount ?? ZERO]));
+
+    const hours = Math.max(1, (to.getTime() - from.getTime()) / 3_600_000);
+    const rows = tables.map((t) => {
+      const time = timeBy.get(t.id);
+      const minutes = Number(time?.minutes ?? 0);
+      const timeAmount: Money = time?.amount ? money(time.amount) : ZERO;
+      const foodAmount: Money = money(foodBy.get(t.id) ?? ZERO);
+      return {
+        tableId: t.id,
+        tableName: t.name,
+        hallName: t.hall.name,
+        sessions: Number(time?.sessions ?? 0),
+        minutes,
+        hoursPlayed: (minutes / 60).toFixed(1),
+        // Загрузка: сколько процентов времени периода стол был занят.
+        occupancy: Math.min(100, Math.round((minutes / 60 / hours) * 100)),
+        timeRevenue: timeAmount.toFixed(2),
+        foodRevenue: round2(foodAmount).toFixed(2),
+        revenue: round2(timeAmount.add(foodAmount)).toFixed(2),
+        perHour: minutes > 0 ? round2(timeAmount.mul(60).div(minutes)).toFixed(2) : '0.00',
+      };
+    });
+
+    const total = rows.reduce(
+      (acc, r) => ({
+        minutes: acc.minutes + r.minutes,
+        time: acc.time.add(money(r.timeRevenue)),
+        food: acc.food.add(money(r.foodRevenue)),
+      }),
+      { minutes: 0, time: ZERO, food: ZERO },
+    );
+
+    return {
+      from: from.toISOString(),
+      to: to.toISOString(),
+      rows,
+      total: {
+        minutes: total.minutes,
+        hoursPlayed: (total.minutes / 60).toFixed(1),
+        timeRevenue: round2(total.time).toFixed(2),
+        foodRevenue: round2(total.food).toFixed(2),
+        revenue: round2(total.time.add(total.food)).toFixed(2),
+      },
+    };
+  }
+
+  /// Сеансы стола за период — для разбора спора с гостем.
+  async history(ctx: RequestContext, params: { tableId?: string; limit?: number }) {
+    const rows = await this.prisma.tableSession.findMany({
+      where: {
+        branchId: ctx.branchId,
+        ...(params.tableId ? { tableId: params.tableId } : {}),
+      },
+      orderBy: { startedAt: 'desc' },
+      take: Math.min(200, Math.max(1, params.limit ?? 50)),
+    });
+    const spans = rows.length
+      ? await this.prisma.tableSessionSpan.findMany({
+          where: { sessionId: { in: rows.map((r) => r.id) } },
+          orderBy: { startedAt: 'asc' },
+        })
+      : [];
+    const bySession = new Map<string, typeof spans>();
+    for (const s of spans) {
+      const list = bySession.get(s.sessionId) ?? [];
+      list.push(s);
+      bySession.set(s.sessionId, list);
+    }
+    return rows.map((r) => ({
+      id: r.id,
+      tableId: r.tableId,
+      orderId: r.orderId,
+      status: r.status,
+      startedAt: r.startedAt.toISOString(),
+      endedAt: r.endedAt?.toISOString() ?? null,
+      minutesBilled: r.minutesBilled,
+      /// Сколько стол реально играл: без пауз и до минималки с округлением.
+      minutesPlayed: playedMinutes(r),
+      pausedMinutes: Math.round(r.pausedSeconds / 60),
+      amount: r.amount.toFixed(2),
+      movedFromSessionId: r.movedFromSessionId,
+      spans: (bySession.get(r.id) ?? []).map((s) => ({
+        name: s.nameSnapshot,
+        startedAt: s.startedAt.toISOString(),
+        endedAt: s.endedAt.toISOString(),
+        minutes: s.minutes,
+        pricePerHour: s.pricePerHour.toFixed(2),
+        amount: s.amount.toFixed(2),
+      })),
+    }));
+  }
+
+  // ───────────────────────── внутреннее ─────────────────────────
+
+  private async owned(branchId: string, id: string): Promise<SessionRow> {
+    const row = await this.prisma.tableSession.findUnique({ where: { id } });
+    if (!row || row.branchId !== branchId) throw new NotFoundException('Сеанс не найден');
+    return row;
+  }
+
+  private async placeOf(
+    branchId: string,
+    tableId: string,
+  ): Promise<TablePlace & { name: string }> {
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      include: { hall: true },
+    });
+    if (!table || table.hall.branchId !== branchId) {
+      throw new NotFoundException('Стол не найден');
+    }
+    // Стол, объединённый в банкет, играет под головным: счёт у него один.
+    const head = table.parentTableId
+      ? await this.prisma.diningTable.findUnique({
+          where: { id: table.parentTableId },
+          include: { hall: true },
+        })
+      : table;
+    const live = head ?? table;
+    return { tableId: live.id, hallId: live.hallId, name: live.name };
+  }
+
+  private async tariffsOf(branchId: string): Promise<TimeTariff[]> {
+    const rows = await this.prisma.tableTariff.findMany({
+      where: { branchId, deletedAt: null, isActive: true },
+    });
+    return rows.map((t) => ({
+      id: t.id,
+      name: t.name,
+      hallId: t.hallId,
+      tableId: t.tableId,
+      daysMask: t.daysMask,
+      fromMinute: t.fromMinute,
+      toMinute: t.toMinute,
+      pricePerHour: t.pricePerHour,
+      minMinutes: t.minMinutes,
+      roundingMinutes: t.roundingMinutes,
+      sortOrder: t.sortOrder,
+    }));
+  }
+
+  private async timeZone(branchId: string): Promise<string> {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { timezone: true },
+    });
+    return branch?.timezone || DEFAULT_TZ;
+  }
+
+  private hhmm(at: Date, tz: string): string {
+    return new Intl.DateTimeFormat('ru-RU', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(at);
+  }
+
+  /// Цепочка переносов: с какого стола игра началась и через какие прошла.
+  private async chainOf(session: SessionRow): Promise<SessionRow[]> {
+    const chain = [session];
+    let cursor = session;
+    for (let guard = 0; guard < 20 && cursor.movedFromSessionId; guard++) {
+      const parent = await this.prisma.tableSession.findUnique({
+        where: { id: cursor.movedFromSessionId },
+      });
+      if (!parent) break;
+      chain.unshift(parent);
+      cursor = parent;
+    }
+    return chain;
+  }
+
+  private async namesOf(chain: SessionRow[]): Promise<string[]> {
+    const tables = await this.prisma.diningTable.findMany({
+      where: { id: { in: chain.map((s) => s.tableId) } },
+      select: { id: true, name: true },
+    });
+    const byId = new Map(tables.map((t) => [t.id, t.name]));
+    return chain.map((s) => byId.get(s.tableId) ?? '—');
+  }
+
+  private async writeSpans(
+    tx: Prisma.TransactionClient,
+    session: SessionRow,
+    place: TablePlace,
+    tariffs: readonly TimeTariff[],
+    tz: string,
+    from: Date,
+    to: Date,
+  ) {
+    const spans = splitSpans({ tariffs, place, timeZone: tz, from, to });
+    for (const s of spans) {
+      await tx.tableSessionSpan.create({
+        data: {
+          sessionId: session.id,
+          tariffId: s.tariffId,
+          startedAt: s.startedAt,
+          endedAt: s.endedAt,
+          pricePerHour: s.pricePerHour,
+          minutes: Math.round(s.minutes),
+          amount: s.amount,
+          nameSnapshot: s.name,
+        },
+      });
+    }
+  }
+
+  /// Живой счётчик: отрезки, уже записанные, плюс тот, что идёт сейчас.
+  private async liveOf(
+    session: SessionRow,
+    place: TablePlace,
+    tariffs: readonly TimeTariff[],
+    tz: string,
+    now: Date,
+  ) {
+    const stored = await this.prisma.tableSessionSpan.findMany({
+      where: { sessionId: session.id },
+      orderBy: { startedAt: 'asc' },
+    });
+    const chainSpans = session.movedFromSessionId
+      ? await this.prisma.tableSessionSpan.findMany({
+          where: { sessionId: { in: (await this.chainOf(session)).map((s) => s.id) } },
+          orderBy: { startedAt: 'asc' },
+        })
+      : stored;
+
+    const past: TimeSpan[] = chainSpans.map((r) => ({
+      tariffId: r.tariffId,
+      name: r.nameSnapshot,
+      startedAt: r.startedAt,
+      endedAt: r.endedAt,
+      minutes: Math.max(0, (r.endedAt.getTime() - r.startedAt.getTime()) / 60_000),
+      pricePerHour: r.pricePerHour,
+      amount: r.amount,
+    }));
+    const running =
+      session.status === 'RUNNING'
+        ? splitSpans({ tariffs, place, timeZone: tz, from: session.resumedAt, to: now })
+        : [];
+    const all = [...past, ...running];
+    const minutes = all.reduce((sum, s) => sum + s.minutes, 0);
+    const amount = round2(all.reduce((sum, s) => sum.add(s.amount), ZERO));
+
+    const prepaidEndsAt =
+      session.prepaidMinutes != null
+        ? new Date(
+            session.startedAt.getTime() +
+              (session.prepaidMinutes + Math.round(session.pausedSeconds / 60)) * 60_000,
+          )
+        : null;
+
+    return {
+      id: session.id,
+      status: session.status,
+      startedAt: session.startedAt.toISOString(),
+      resumedAt: session.resumedAt.toISOString(),
+      pausedAt: session.pausedAt?.toISOString() ?? null,
+      pausedMinutes: Math.round(session.pausedSeconds / 60),
+      guestsCount: session.guestsCount,
+      minutes: Math.floor(minutes),
+      /// Те же минуты, но целыми секундами: касса рисует часы «1:40:05» и
+      /// без этого начинала бы счёт с круглой минуты, отставая до 59 секунд.
+      seconds: Math.floor(minutes * 60),
+      amount: amount.toFixed(2),
+      prepaidMinutes: session.prepaidMinutes,
+      prepaidEndsAt: prepaidEndsAt?.toISOString() ?? null,
+      /// Оплаченное время кончается через пять минут или уже кончилось:
+      /// касса подсвечивает стол, но света сама не гасит.
+      prepaidWarning:
+        prepaidEndsAt != null &&
+        prepaidEndsAt.getTime() - now.getTime() <= PREPAID_WARN_MINUTES * 60_000,
+      prepaidOver: prepaidEndsAt != null && prepaidEndsAt.getTime() <= now.getTime(),
+      note: session.note,
+      movedFromSessionId: session.movedFromSessionId,
+    };
+  }
+
+  private async view(
+    session: SessionRow,
+    ctxData: { tariffs?: readonly TimeTariff[]; tz?: string; place?: TablePlace },
+  ) {
+    const tz = ctxData.tz ?? (await this.timeZone(session.branchId));
+    const tariffs = ctxData.tariffs ?? (await this.tariffsOf(session.branchId));
+    const place = ctxData.place ?? (await this.placeOf(session.branchId, session.tableId));
+    const live = await this.liveOf(session, place, tariffs, tz, new Date());
+    return {
+      ...live,
+      tableId: session.tableId,
+      orderId: session.orderId,
+      minutesBilled: session.minutesBilled,
+      billedAmount: session.amount.toFixed(2),
+    };
+  }
+}

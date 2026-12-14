@@ -1495,4 +1495,29 @@ describe('what an offer took off a dish', () => {
 
     expect(text.some((l) => l.trim().startsWith('-'))).toBe(false);
   });
+
+  it('счёт за одно время игры печатается без таблицы блюд', () => {
+    // Бильярдная без кухни: компания отыграла час и ушла. Пустая таблица с
+    // шапкой «Наименование / Кол / Цена» и «Подытог 0.00» на такой бумаге
+    // читались как поломка принтера.
+    const ticket = buildReceipt({
+      branchName: 'Алтын Бильярд',
+      orderNumber: 42,
+      lang: 'ru',
+      tableLabel: 'VIP 1',
+      items: [],
+      subtotal: '0.00',
+      discountTotal: '0.00',
+      serviceCharge: '0.00',
+      serviceChargePercent: 0,
+      services: [{ label: 'Время · VIP 1 · 1 ч', amount: '120.00' }],
+      total: '120.00',
+      currency: 'TMT',
+    });
+
+    expect(ticket).not.toContain('Подытог');
+    expect(ticket).not.toContain('Наименование');
+    expect(ticket).toContain('120.00');
+    expect(ticket).toContain('VIP 1');
+  });
 });

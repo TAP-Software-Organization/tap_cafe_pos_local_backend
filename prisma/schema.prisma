@@ -315,6 +315,10 @@ model Branch {
   languages               String[]                 @default(["tk", "ru", "en"])
   defaultLanguage         String                   @default("tk") @map("default_language") @db.VarChar(5)
   themeColor              String                   @default("#E11D48") @map("theme_color") @db.VarChar(9)
+  /// Второй фирменный цвет: тёмный тон гостевой страницы — фон, линии,
+  /// подложка под фото, цвет текста. `themeColor` остаётся акцентом (кнопки).
+  /// NULL — страница берёт нейтральные тона из своего пресета, как раньше.
+  secondColor             String?                  @map("second_color") @db.VarChar(9)
   instagram               String?                  @db.VarChar(120)
   /// TikTok handle (no @). Parity with tap_cafe_pos_backend.
   tiktok                  String?                  @db.VarChar(120)
@@ -386,6 +390,8 @@ model Branch {
   cashMovements           CashMovement[]
   cashDesks               CashDesk[]
   cashTransfers           CashTransfer[]
+  tableTariffs            TableTariff[]
+  tableSessions           TableSession[]
   expenseTemplates        ExpenseTemplate[]
   expenses                Expense[]
   salaryRates             SalaryRate[]
@@ -401,6 +407,10 @@ model Branch {
   /// Ведёт ли этот филиал склад. Выключено по умолчанию: правило «блюдо без
   /// техкарты не бывает» осмысленно только там, где склад и правда ведут.
   stockEnabled    Boolean             @default(false) @map("stock_enabled")
+  /// Продаёт ли филиал время столов: бильярд, PlayStation, переговорная.
+  /// Ставит платформа, как и склад, — кафе себе это не включает. Выключено
+  /// значит, что ни правил цены, ни игр у филиала быть не может.
+  sellsTableTime  Boolean             @default(false) @map("sells_table_time")
   receiptPrinters ReceiptPrinter[]
 
   @@map("branches")
@@ -2611,6 +2621,10 @@ model OrderServiceCharge {
   amount          Decimal  @default(0) @db.Decimal(10, 2)
   total           Decimal  @default(0) @db.Decimal(10, 2)
   createdBy       String?  @map("created_by") @db.Uuid
+  /// Строка за время стола: её посчитал этот сеанс (20261213150000_table_time).
+  /// По ней отчёты делят выручку на еду и время. Простой uuid, без FK:
+  /// сеанс пишет бокс, и ключ парковал бы строку, приехавшую первой.
+  tableSessionId  String?  @map("table_session_id") @db.Uuid
   createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -2618,6 +2632,7 @@ model OrderServiceCharge {
   serviceCharge ServiceCharge? @relation(fields: [serviceChargeId], references: [id], onDelete: SetNull)
 
   @@index([orderId], map: "order_service_charges_order_idx")
+  @@index([tableSessionId], map: "order_service_charges_session_idx")
   @@map("order_service_charges")
 }
 
@@ -3036,4 +3051,104 @@ model SalaryEntry {
 
   @@index([tenantId, branchId, periodMonth], map: "salary_entries_tenant_branch_period_idx")
   @@map("salary_entries")
+}
+
+/// Цена часа стола (20261213150000_table_time). Правило: на филиал (зал и
+/// стол пусты), на зал или на один стол; дни недели маской, окно времени
+/// суток в минутах от полуночи. Стол, который ни одно правило не накрывает,
+/// временем не торгует. Пишут обе стороны — кабинет и касса филиала.
+model TableTariff {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId        String    @map("branch_id") @db.Uuid
+  name            String    @db.VarChar(120)
+  /// Зал и стол — простые uuid, без FK: столы синкуются, и ключ парковал бы
+  /// тариф, приехавший раньше своего стола (R4 контракта).
+  hallId          String?   @map("hall_id") @db.Uuid
+  tableId         String?   @map("table_id") @db.Uuid
+  /// Биты ISO: 1 пн, 2 вт, 4 ср, 8 чт, 16 пт, 32 сб, 64 вс.
+  daysMask        Int       @default(127) @map("days_mask") @db.SmallInt
+  fromMinute      Int       @default(0) @map("from_minute") @db.SmallInt
+  /// Меньше или равно fromMinute — окно через полночь (22:00–06:00).
+  toMinute        Int       @default(1440) @map("to_minute") @db.SmallInt
+  pricePerHour    Decimal   @default(0) @map("price_per_hour") @db.Decimal(10, 2)
+  /// Минималка и шаг округления действуют те, что были в минуту открытия.
+  minMinutes      Int       @default(0) @map("min_minutes") @db.SmallInt
+  roundingMinutes Int       @default(1) @map("rounding_minutes") @db.SmallInt
+  isActive        Boolean   @default(true) @map("is_active")
+  sortOrder       Int       @default(0) @map("sort_order")
+  createdBy       String?   @map("created_by") @db.Uuid
+  updatedBy       String?   @map("updated_by") @db.Uuid
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId], map: "table_tariffs_branch_idx")
+  @@index([hallId], map: "table_tariffs_hall_idx")
+  @@index([tableId], map: "table_tariffs_table_idx")
+  @@map("table_tariffs")
+}
+
+/// Сеанс стола: от «Старт» до «Стоп» (20261213150000_table_time). Пишет
+/// только бокс — время идёт там, где стол (R9). Один незакрытый сеанс на
+/// стол: частичный уникальный индекс table_sessions_one_open_key, руками в
+/// миграции.
+model TableSession {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  branchId           String    @map("branch_id") @db.Uuid
+  tableId            String    @map("table_id") @db.Uuid
+  /// Счёт стола: время и еда на одном счёте, и стол держит его до оплаты.
+  orderId            String?   @map("order_id") @db.Uuid
+  reservationId      String?   @map("reservation_id") @db.Uuid
+  /// Сеанс, с которого перенесли время: сломался кий — гость садится за
+  /// соседний стол, время не теряется.
+  movedFromSessionId String?   @map("moved_from_session_id") @db.Uuid
+  /// RUNNING | PAUSED | CLOSED (CHECK в миграции)
+  status             String    @default("RUNNING") @db.VarChar(8)
+  startedAt          DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  endedAt            DateTime? @map("ended_at") @db.Timestamptz(6)
+  pausedSeconds      Int       @default(0) @map("paused_seconds")
+  pausedAt           DateTime? @map("paused_at") @db.Timestamptz(6)
+  /// С какой минуты идёт текущий отрезок. Пауза дописывает отрезки до неё,
+  /// возобновление ставит её заново: ни одна минута не считается дважды.
+  resumedAt          DateTime  @default(now()) @map("resumed_at") @db.Timestamptz(6)
+  /// «Дай час»: предел оплаченного времени. Касса предупреждает за пять
+  /// минут и подсвечивает стол, но света не гасит.
+  prepaidMinutes     Int?      @map("prepaid_minutes")
+  guestsCount        Int?      @map("guests_count")
+  /// Итог при закрытии: минуты к оплате после минималки и округления.
+  minutesBilled      Int?      @map("minutes_billed")
+  amount             Decimal   @default(0) @db.Decimal(10, 2)
+  openedBy           String?   @map("opened_by") @db.Uuid
+  closedBy           String?   @map("closed_by") @db.Uuid
+  note               String?   @db.VarChar(250)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, startedAt], map: "table_sessions_branch_started_idx")
+  @@index([tableId], map: "table_sessions_table_idx")
+  @@index([orderId], map: "table_sessions_order_idx")
+  @@map("table_sessions")
+}
+
+/// Отрезок сеанса по одному правилу цены (20261213150000_table_time). Сеанс,
+/// перешедший с дневной цены на вечернюю, виден в чеке двумя строками.
+model TableSessionSpan {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  sessionId    String   @map("session_id") @db.Uuid
+  tariffId     String?  @map("tariff_id") @db.Uuid
+  startedAt    DateTime @map("started_at") @db.Timestamptz(6)
+  endedAt      DateTime @map("ended_at") @db.Timestamptz(6)
+  pricePerHour Decimal  @map("price_per_hour") @db.Decimal(10, 2)
+  minutes      Int
+  amount       Decimal  @db.Decimal(10, 2)
+  nameSnapshot String   @map("name_snapshot") @db.VarChar(120)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([sessionId], map: "table_session_spans_session_idx")
+  @@map("table_session_spans")
 }

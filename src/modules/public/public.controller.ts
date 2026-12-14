@@ -85,14 +85,21 @@ export class PublicController {
     const [branch, page] = await Promise.all([
       this.prisma.branch.findUnique({
         where: { id: ctx.branchId },
-        select: { themeColor: true },
+        select: { themeColor: true, secondColor: true },
       }),
       this.prisma.branchPageSettings.findUnique({
         where: { branchId: ctx.branchId },
         select: { settings: true },
       }),
     ]);
-    return { accent: branch?.themeColor ?? null, page: page?.settings ?? null };
+    return {
+      accent: branch?.themeColor ?? null,
+      // Второй цвет кафе — тёмный тон, из которого планшет выводит свои
+      // фон, линии и цвет текста. Null у кафе, которое его не выбирало, и
+      // тогда планшет красит ровно так, как красил.
+      second: branch?.secondColor ?? null,
+      page: page?.settings ?? null,
+    };
   }
 
   /// The gate in front of the controls a guest must not reach — changing the
