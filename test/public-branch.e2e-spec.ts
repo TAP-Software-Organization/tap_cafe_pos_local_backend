@@ -64,6 +64,29 @@ describe('the branch the public endpoints serve', () => {
     await catalog().expect(503);
   });
 
+  /// У кафе два цвета, и планшету нужны оба сразу: акцент красит кнопки, а
+  /// второй — фон, линии и текст вокруг них. Порознь они и расходятся: зелёная
+  /// кнопка приезжала бы на сером зале, который кафе не выбирало.
+  it('отдаёт оба цвета кафе — и акцент, и второй', async () => {
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { themeColor: '#14532D', secondColor: '#3B2A20' },
+    });
+
+    const res = await catalog().expect(200);
+    expect(res.body.appearance).toMatchObject({ accent: '#14532D', second: '#3B2A20' });
+
+    const appearance = await request(fixture.app.getHttpServer()).get('/public/appearance').expect(200);
+    expect(appearance.body).toMatchObject({ accent: '#14532D', second: '#3B2A20' });
+  });
+
+  /// Кафе, второго цвета не выбравшее, должно выглядеть ровно как раньше —
+  /// поле есть, значение пустое, и планшет красит нарисованными тонами.
+  it('у кафе без второго цвета он пустой, а не отсутствует', async () => {
+    const res = await catalog().expect(200);
+    expect(res.body.appearance.second).toBeNull();
+  });
+
   it('applies to halls and tables too, not just the menu', async () => {
     await secondBranch();
     process.env.LOCAL_BRANCH_ID = world.branchId;

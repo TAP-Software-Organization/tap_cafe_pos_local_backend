@@ -936,7 +936,7 @@ export class MenuService {
       // the morning the box is off.
       this.prisma.branch.findUnique({
         where: { id: ctx.branchId },
-        select: { themeColor: true },
+        select: { themeColor: true, secondColor: true },
       }),
       // What the cafe chose in «Внешний вид», as the cloud sanitised and
       // stored it. Passed through rather than picked apart: every knob added
@@ -1138,6 +1138,9 @@ export class MenuService {
       // every tablet in the room.
       appearance: {
         accent: branch?.themeColor ?? null,
+        // Второй цвет: тёмный тон страницы. Едет вместе с акцентом, потому
+        // что порознь они и расходятся — планшету нужны оба сразу.
+        second: branch?.secondColor ?? null,
         // Null until the cafe has opened «Внешний вид» at all, and null on a
         // box that has not synced the table yet: the tablet then shows the
         // look it has always shown rather than nothing.
