@@ -37,6 +37,26 @@ type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
  * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
  * секунды от `resumedAt` сама.
  */
+/**
+ * Сколько сеанс реально играл: от начала до конца минус паузы.
+ *
+ * Это не то же, что `minutesBilled`: там минималка и округление тарифа —
+ * пять минут игры превращаются в полчаса к оплате. Кассиру у стойки нужны
+ * обе цифры, и первой гость спрашивает эту.
+ */
+export function playedMinutes(row: {
+  startedAt: Date;
+  endedAt: Date | null;
+  pausedSeconds: number;
+}): number {
+  const end = row.endedAt ?? new Date();
+  const seconds = Math.max(
+    0,
+    Math.round((end.getTime() - row.startedAt.getTime()) / 1000) - row.pausedSeconds,
+  );
+  return Math.round(seconds / 60);
+}
+
 /** Цена часа стола — на сейчас, по действующему правилу. */
 export interface TablePrice {
   pricePerHour: string;
@@ -217,6 +237,21 @@ export class TableTimeService {
       );
     }
 
+    // Одна игра — один счёт. Счёт стола живёт, пока по нему не заплатили, и
+    // следующая компания садилась в чужой: три игры подряд слипались в счёт
+    // на 180 манат, и кассир не мог показать гостю, за что тот платит.
+    // Второй счёт стола открыть нельзя — это запрещено индексом
+    // `orders_one_active_per_table`, — поэтому новую игру здесь и
+    // останавливаем: сначала закрыть прошлый счёт. Кассир, которому нужно
+    // продолжить ту же компанию (стоп нажали случайно), говорит об этом
+    // явно — `joinOpenBill`.
+    const unpaid = await this.billOfLastGame(place.tableId);
+    if (unpaid && dto.joinOpenBill !== true) {
+      httpFail(
+        409,
+        `Счёт №${unpaid.orderNumber} за прошлую игру не оплачен — закройте его, прежде чем сажать новых гостей`,
+      );
+    }
     const bill = await this.orders.openTableBill(ctx, place.tableId);
     const session = await this.prisma.tableSession.create({
       data: {
@@ -450,11 +485,19 @@ export class TableTimeService {
     });
 
     const minutes = closed.minutesBilled ?? 0;
+    const played = playedMinutes(closed);
     const chainNames = [...new Set(await this.namesOf(chain))].join(' → ');
     if (session.orderId && closed.amount.gt(0)) {
+      // Сколько играли и сколько насчитали — обе цифры в строке счёта.
+      // Гость, отыгравший пять минут и платящий за полчаса, спрашивает об
+      // этом первым, а «Время · 30 мин» на вопрос не отвечает.
+      const howLong =
+        played > 0 && played !== minutes
+          ? `${humanMinutes(played)} · к оплате ${humanMinutes(minutes)}`
+          : humanMinutes(minutes);
       await this.orders.putTimeCharge(ctx, session.orderId, {
         sessionId: closed.id,
-        name: `Время · ${chainNames} · ${humanMinutes(minutes)}`,
+        name: `Время · ${chainNames} · ${howLong}`,
         amount: closed.amount,
       });
     }
@@ -728,6 +771,8 @@ export class TableTimeService {
       startedAt: r.startedAt.toISOString(),
       endedAt: r.endedAt?.toISOString() ?? null,
       minutesBilled: r.minutesBilled,
+      /// Сколько стол реально играл: без пауз и до минималки с округлением.
+      minutesPlayed: playedMinutes(r),
       pausedMinutes: Math.round(r.pausedSeconds / 60),
       amount: r.amount.toFixed(2),
       movedFromSessionId: r.movedFromSessionId,
@@ -743,6 +788,23 @@ export class TableTimeService {
   }
 
   // ───────────────────────── внутреннее ─────────────────────────
+
+  /** Неоплаченный счёт прошлой игры этого стола, если он есть. */
+  private async billOfLastGame(tableId: string) {
+    const played = await this.prisma.tableSession.findFirst({
+      where: { tableId, status: 'CLOSED', orderId: { not: null } },
+      orderBy: { endedAt: 'desc' },
+      select: { orderId: true },
+    });
+    if (!played?.orderId) return null;
+    const order = await this.prisma.order.findUnique({
+      where: { id: played.orderId },
+      select: { orderNumber: true, orderStatus: true },
+    });
+    if (!order) return null;
+    if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') return null;
+    return order;
+  }
 
   private async owned(branchId: string, id: string): Promise<SessionRow> {
     const row = await this.prisma.tableSession.findUnique({ where: { id } });

@@ -127,6 +127,13 @@ export class StartSessionDto {
   @IsBoolean()
   overrideBookingHold?: boolean;
 
+  @ApiPropertyOptional({
+    description: 'Продолжаем ту же компанию: игра садится в неоплаченный счёт прошлой',
+  })
+  @IsOptional()
+  @IsBoolean()
+  joinOpenBill?: boolean;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
