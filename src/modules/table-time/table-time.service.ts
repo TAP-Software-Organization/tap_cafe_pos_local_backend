@@ -123,7 +123,29 @@ export class TableTimeService {
     }));
   }
 
+  /**
+   * Продаёт ли этот филиал время столов.
+   *
+   * Галочку ставит платформа (Tenet), и она же — единственный признак
+   * бильярдной: раньше им служило наличие правила цены, то есть настройка,
+   * которую кафе заводило себе само. Касса флаг прячет, но прятать мало —
+   * без отказа здесь его можно было бы обойти запросом.
+   *
+   * Выключение не стирает ни правил, ни идущих игр: начатую партию
+   * доигрывают и закрывают как обычно, новую начать нельзя.
+   */
+  private async assertSellsTime(branchId: string) {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { sellsTableTime: true },
+    });
+    if (!branch?.sellsTableTime) {
+      httpFail(403, 'Этот филиал время столов не продаёт');
+    }
+  }
+
   async createTariff(ctx: RequestContext, dto: CreateTariffDto) {
+    await this.assertSellsTime(ctx.branchId);
     await this.assertPlaceOfTariff(ctx.branchId, dto);
     const created = await this.prisma.tableTariff.create({
       data: {
@@ -147,6 +169,7 @@ export class TableTimeService {
   }
 
   async updateTariff(ctx: RequestContext, id: string, dto: UpdateTariffDto) {
+    await this.assertSellsTime(ctx.branchId);
     const row = await this.prisma.tableTariff.findFirst({
       where: { id, branchId: ctx.branchId, deletedAt: null },
     });
@@ -216,6 +239,7 @@ export class TableTimeService {
    * чужим не открывается, пока администратор не скажет «всё равно сажаем».
    */
   async start(ctx: RequestContext, dto: StartSessionDto) {
+    await this.assertSellsTime(ctx.branchId);
     const place = await this.placeOf(ctx.branchId, dto.tableId);
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
@@ -578,8 +602,15 @@ export class TableTimeService {
    * один запрос и уходит с пустой картой.
    */
   async priceByTable(branchId: string): Promise<Map<string, TablePrice>> {
-    const tariffs = await this.tariffsOf(branchId);
     const out = new Map<string, TablePrice>();
+    // Выключили время столов — план зала забывает про часы в тот же миг,
+    // даже если правила цены у филиала остались с прежних времён.
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { sellsTableTime: true },
+    });
+    if (!branch?.sellsTableTime) return out;
+    const tariffs = await this.tariffsOf(branchId);
     if (!tariffs.length) return out;
 
     const tz = await this.timeZone(branchId);

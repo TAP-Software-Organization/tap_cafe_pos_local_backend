@@ -407,6 +407,10 @@ model Branch {
   /// Ведёт ли этот филиал склад. Выключено по умолчанию: правило «блюдо без
   /// техкарты не бывает» осмысленно только там, где склад и правда ведут.
   stockEnabled    Boolean             @default(false) @map("stock_enabled")
+  /// Продаёт ли филиал время столов: бильярд, PlayStation, переговорная.
+  /// Ставит платформа, как и склад, — кафе себе это не включает. Выключено
+  /// значит, что ни правил цены, ни игр у филиала быть не может.
+  sellsTableTime  Boolean             @default(false) @map("sells_table_time")
   receiptPrinters ReceiptPrinter[]
 
   @@map("branches")

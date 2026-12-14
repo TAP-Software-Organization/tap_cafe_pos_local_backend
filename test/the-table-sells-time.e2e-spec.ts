@@ -28,6 +28,12 @@ describe('стол продаётся часами', () => {
     await fixture.prisma.rolePermission.create({
       data: { roleId: world.cashierCtx.roleId, permissionId: reports.id },
     });
+    // Время столов продаёт не всякое кафе: галочку ставит платформа, и без
+    // неё бокс отказывает даже заведению правила цены.
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { sellsTableTime: true },
+    });
     token = fixture.tokenFor(world.cashierCtx);
   });
 
@@ -151,6 +157,27 @@ describe('стол продаётся часами', () => {
       request(server()).post(`/orders/${game.orderId}/bill`).send({}),
     ).expect(201);
     expect(Number((billed.body as { billAmount: string }).billAmount)).toBeGreaterThan(0);
+  });
+
+  it('кафе без бильярда времени не продаёт: ни правил, ни игр', async () => {
+    // Признак бильярдной — галочка платформы, а не наличие тарифа, который
+    // кафе заводило себе само. Касса эти экраны прячет, но прятать мало:
+    // без отказа здесь флаг обходился бы запросом.
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { sellsTableTime: false },
+    });
+
+    const tariff = await as(token)(
+      request(server())
+        .post('/table-time/tariffs')
+        .send({ name: 'День', pricePerHour: 40, minMinutes: 30, roundingMinutes: 15 }),
+    ).expect(403);
+    expect(String((tariff.body as { message?: string }).message)).toContain('не продаёт');
+
+    await as(token)(
+      request(server()).post('/table-time/sessions').send({ tableId: world.assignedTableId }),
+    ).expect(403);
   });
 
   it('минималка: минута игры — счёт за полчаса', async () => {
