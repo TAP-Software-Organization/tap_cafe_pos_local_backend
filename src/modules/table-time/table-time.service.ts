@@ -256,10 +256,19 @@ export class TableTimeService {
       );
     }
 
-    // Счёт у стола один: закрыт прошлый — игра открывает новый, открыт —
-    // садится в него. Это решение кафе (Расул, 15 дек 2026): касса не
-    // угадывает, ушла ли компания, это видит кассир, и он же закрывает счёт.
-    // Историю игр закрытый счёт не теряет — каждый сеанс лежит отдельно.
+    // Стоп — значит доиграли и платят (Расул, 15 дек 2026). Перерыв у игры
+    // свой — пауза, а счёт стола живёт, пока по нему не заплатили: не
+    // останови мы здесь новую игру, следующая компания села бы в чужой счёт
+    // и три игры слиплись бы в 180 манат, за которые никто не отвечает.
+    // Второй счёт стола открыть нельзя — это запрещено индексом
+    // `orders_one_active_per_table`.
+    const unpaid = await this.billOfLastGame(place.tableId);
+    if (unpaid) {
+      httpFail(
+        409,
+        `Счёт №${unpaid.orderNumber} за прошлую игру не оплачен — закройте его, прежде чем начинать новую`,
+      );
+    }
     const bill = await this.orders.openTableBill(ctx, place.tableId);
     const session = await this.prisma.tableSession.create({
       data: {
@@ -430,6 +439,23 @@ export class TableTimeService {
    * минуту открытия: гость сел на известных ему условиях. Если игру
    * переносили, считается вся цепочка разом — одной строкой в счёте.
    */
+  /** Неоплаченный счёт прошлой игры этого стола, если он есть. */
+  private async billOfLastGame(tableId: string) {
+    const played = await this.prisma.tableSession.findFirst({
+      where: { tableId, status: 'CLOSED', orderId: { not: null } },
+      orderBy: { endedAt: 'desc' },
+      select: { orderId: true },
+    });
+    if (!played?.orderId) return null;
+    const order = await this.prisma.order.findUnique({
+      where: { id: played.orderId },
+      select: { orderNumber: true, orderStatus: true },
+    });
+    if (!order) return null;
+    if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') return null;
+    return order;
+  }
+
   async stop(ctx: RequestContext, id: string) {
     const session = await this.owned(ctx.branchId, id);
     if (session.status === 'CLOSED') httpFail(400, 'Сеанс уже закрыт');

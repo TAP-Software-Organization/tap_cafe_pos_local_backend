@@ -124,21 +124,20 @@ describe('стол продаётся часами', () => {
       .expect((res) => expect(String(res.body.message)).toContain('уже играет'));
   });
 
-  it('счёт у стола один: игра садится в открытый, а закрытый начинает новый', async () => {
-    // Решение кафе: касса не угадывает, ушла ли компания. Открыт счёт —
-    // время падает в него, закрыт — игра открывает следующий. Историю это
-    // не путает: сеансы лежат отдельно, по одному на игру.
+  it('новую игру не начать, пока за прошлую не заплатили', async () => {
+    // Перерыв у игры свой — пауза. Стоп значит, что компания доиграла и
+    // платит: пока счёт открыт, следующих за этот стол не сажают, иначе
+    // три игры слипнутся в один счёт, за который никто не отвечает.
     await priceHour({ pricePerHour: 60, minMinutes: 30, roundingMinutes: 30 });
     const first = await start(world.assignedTableId);
     await stop(first.id);
 
-    const second = await start(world.assignedTableId);
-    expect(second.orderId).toBe(first.orderId);
-
-    const sessions = await as(token)(
-      request(server()).get(`/table-time/sessions?tableId=${world.assignedTableId}`),
-    ).expect(200);
-    expect((sessions.body as unknown[]).length).toBe(2);
+    const refused = await as(token)(
+      request(server())
+        .post('/table-time/sessions')
+        .send({ tableId: world.assignedTableId }),
+    ).expect(409);
+    expect(String((refused.body as { message?: string }).message)).toContain('не оплачен');
   });
 
   it('минималка: минута игры — счёт за полчаса', async () => {
