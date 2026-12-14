@@ -41,6 +41,21 @@ describe('the summary report', () => {
 
   const server = () => fixture.app.getHttpServer();
 
+  /// Часовой пояс, в котором сегодняшний день уже достаточно стар.
+  ///
+  /// «Сегодня» у отчёта начинается с полуночи по часам кафе, а тест ниже
+  /// ставит счета за 150 и 90 минут до текущей минуты. Между полуночью и 02:30
+  /// ранний счёт оказывается вчерашним, и тест падал у того, кто работает
+  /// ночью, и в CI (пояс кафе ашхабадский — значит с 19:00 до 21:30 UTC).
+  /// Проверяется разбивка по часам, а она от пояса не зависит, поэтому кафе на
+  /// время теста живёт там, где день начался давно. Такой пояс в списке есть
+  /// всегда: чтобы не подошёл ни один, в Ашхабаде и в UTC одновременно должно
+  /// быть меньше трёх часов ночи, а они расходятся на пять.
+  const zoneWithAnOldEnoughDay = () =>
+    ['Asia/Ashgabat', 'UTC', 'America/New_York', 'Pacific/Auckland', 'Asia/Tokyo'].find(
+      (zone) => dayjs().tz(zone).hour() >= 3,
+    ) ?? 'UTC';
+
   /// The clock these numbers are counted by: the cafe's, which is a column on
   /// the branch and not the clock of whatever machine runs the tests. Asking
   /// the date object directly — `d.getHours()` — passes on a laptop standing
@@ -179,6 +194,10 @@ describe('the summary report', () => {
   it('says which hours the room was full', async () => {
     // Two hours the day has already had — a bill cannot be closed in an hour
     // that has not happened, and the window ends at now.
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { timezone: zoneWithAnOldEnoughDay() },
+    });
     const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000);
     const quiet = minutesAgo(150);
     const busy = minutesAgo(90);

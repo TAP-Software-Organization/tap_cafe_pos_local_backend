@@ -273,7 +273,7 @@ describe('offline reports (the cabinet reports on the box)', () => {
     expect((await get(`/reports/cancellations${q}`).expect(200)).body.totals).toEqual({ orders: 0, ordersAmount: 0, lines: 1, linesAmount: 15, writeOffs: 0, writeOffsAmount: 0 });
     const { body: e } = await get(`/reports/events${PERIOD}&timeFrom=09:00&timeTo=10:00`).expect(200);
     expect(e.events.map((x: any) => x.action)).toEqual(['order.opened']);
-    expect(e.staff).toEqual([{ id: user.waiterA, name: 'waiterA' }]);
+    expect(e.staff).toEqual([{ id: user.waiterA, name: 'waiterA', roles: [] }]);
   });
 
   it('hours: daily 23:00–01:00 runs past midnight; the night of the 9th is the previous period', async () => {
