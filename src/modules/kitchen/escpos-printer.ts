@@ -1,8 +1,8 @@
-import { Socket } from 'net';
-import { Logger } from '@nestjs/common';
-import { discountLines } from '../orders/bill-discounts';
-import type { AppliedPromotion } from '../orders/bill-discounts';
-import { publicOrderNumber } from '../../common/utils/public-order-number';
+import { Socket } from "net";
+import { Logger } from "@nestjs/common";
+import { discountLines } from "../orders/bill-discounts";
+import type { AppliedPromotion } from "../orders/bill-discounts";
+import { publicOrderNumber } from "../../common/utils/public-order-number";
 
 /// Columns on the roll at normal font. An 80mm printer gives 48, a 58mm one
 /// 32. Each printer says which paper it takes (`paperWidth`, in mm), and the
@@ -55,7 +55,10 @@ function layoutFor(paperWidth?: number | null): Layout {
     width,
     cols,
     priced: cols.length === 4,
-    summaryCols: [cols[0], figures.reduce((a, b) => a + b, 0) + figures.length - 1],
+    summaryCols: [
+      cols[0],
+      figures.reduce((a, b) => a + b, 0) + figures.length - 1,
+    ],
     kitchenCols,
     kitchenWide: [kitchenCols[0] + kitchenCols[1] + 1],
   };
@@ -63,9 +66,9 @@ function layoutFor(paperWidth?: number | null): Layout {
 
 const WIDE_LAYOUT = layoutFor(80);
 
-const ESC = '\x1b';
-const GS = '\x1d';
-const FS = '\x1c';
+const ESC = "\x1b";
+const GS = "\x1d";
+const FS = "\x1c";
 
 const INIT = `${ESC}@`;
 /// Cancel the double-byte Chinese mode these printers ship in. Left on, the
@@ -118,7 +121,7 @@ const FEED_AND_CUT = `${ESC}d\x08${ESC}m`;
 const BEEP = `${ESC}B\x03\x02`;
 const KITCHEN_END = BEEP + FEED_AND_CUT;
 
-const logger = new Logger('EscPosPrinter');
+const logger = new Logger("EscPosPrinter");
 
 // ---------------------------------------------------------------------------
 // Language
@@ -127,78 +130,94 @@ const logger = new Logger('EscPosPrinter');
 /// What a printer prints in. Each station carries its own, and the receipt
 /// printer another — the bar and the counter can be staffed by different
 /// people.
-export type TicketLang = 'en' | 'ru' | 'tm';
+export type TicketLang = "en" | "ru" | "tm";
 
 export const isTicketLang = (value: string): value is TicketLang =>
-  value === 'en' || value === 'ru' || value === 'tm';
+  value === "en" || value === "ru" || value === "tm";
 
 /// The fixed words on a ticket. Item names come from the order, not from here.
 const WORDS = {
-  order: { en: 'Order', ru: 'Заказ', tm: 'Sargyt' },
-  item: { en: 'Item', ru: 'Наименование', tm: 'Ady' },
+  order: { en: "Order", ru: "Заказ", tm: "Sargyt" },
+  item: { en: "Item", ru: "Наименование", tm: "Ady" },
   /// The same heading for the narrow bill, whose name column is 11 wide.
-  itemShort: { en: 'Item', ru: 'Блюдо', tm: 'Ady' },
-  qty: { en: 'Qty', ru: 'Кол', tm: 'Sany' },
-  price: { en: 'Price', ru: 'Цена', tm: 'Bahasy' },
-  lineTotal: { en: 'Total', ru: 'Сумма', tm: 'Jemi' },
-  subtotal: { en: 'Subtotal', ru: 'Подытог', tm: 'Aralyk jemi' },
-  discount: { en: 'Discount', ru: 'Скидка', tm: 'Arzanladys' },
-  service: { en: 'Service', ru: 'Обслуживание', tm: 'Hyzmat' },
-  delivery: { en: 'Delivery', ru: 'Доставка', tm: 'Eltip bermek' },
-  booking: { en: 'Table booking', ru: 'Бронь стола', tm: 'Stol brony' },
-  total: { en: 'TOTAL', ru: 'ИТОГО', tm: 'JEMI' },
-  thanks: { en: 'Thank you!', ru: 'Спасибо!', tm: 'Sag boluň!' },
-  deliveryTo: { en: 'DELIVERY', ru: 'ДОСТАВКА', tm: 'ELTIP BERMEK' },
-  dineIn: { en: 'DINE-IN', ru: 'В ЗАЛ', tm: 'ZALDA' },
-  takeaway: { en: 'TAKEAWAY', ru: 'С СОБОЙ', tm: 'ÖZI BILEN' },
-  staff: { en: 'STAFF', ru: 'ПЕРСОНАЛ', tm: 'IŞGÄRLER' },
-  tableLabel: { en: 'Table', ru: 'Стол', tm: 'Stol' },
-  timeLabel: { en: 'Time', ru: 'Время', tm: 'Wagt' },
-  phone: { en: 'Phone', ru: 'Телефон', tm: 'Telefon' },
-  waiter: { en: 'Waiter', ru: 'Официант', tm: 'Ofisiant' },
-  cashier: { en: 'Cashier', ru: 'Кассир', tm: 'Kassir' },
-  cancel: { en: '** CANCEL **', ru: '** ОТМЕНА **', tm: '** GOÝBOLSUN **' },
-  doNotMake: { en: 'DO NOT MAKE', ru: 'НЕ ГОТОВИТЬ', tm: 'TAÝÝARLAMAŇ' },
-  orderCancelled: { en: 'ORDER CANCELLED', ru: 'ЗАКАЗ ОТМЕНЁН', tm: 'SARGYT ÝATYRYLDY' },
-  reason: { en: 'Reason', ru: 'Причина', tm: 'Sebäbi' },
-  changed: { en: '** CHANGED **', ru: '** ИЗМЕНЕНО **', tm: '** ÜÝTGEDI **' },
-  nowMake: { en: 'NOW MAKE:', ru: 'ТЕПЕРЬ ГОТОВИТЬ:', tm: 'INDI TAÝÝARLAŇ:' },
-  was: { en: 'was', ru: 'было', tm: 'öňki' },
-  note: { en: 'Note', ru: 'Комментарий', tm: 'Bellik' },
-  moved: { en: '** MOVED **', ru: '** ПЕРЕСЕЛИ **', tm: '** GEÇDILER **' },
-  takeTo: { en: 'TAKE TO:', ru: 'НЕСТИ НА:', tm: 'ELTMELI:' },
-  from: { en: 'was', ru: 'было', tm: 'öňki' },
-  testPrint: { en: 'TEST PRINT', ru: 'ТЕСТ ПЕЧАТИ', tm: 'SYNAG ÇAP' },
-  paper: { en: 'Paper', ru: 'Бумага', tm: 'Kagyz' },
-  mm: { en: 'mm', ru: 'мм', tm: 'mm' },
-  columns: { en: 'columns', ru: 'знаков', tm: 'harp' },
-  testFits: {
-    en: 'Both frames must close at the right edge.',
-    ru: 'Обе рамки должны закрываться у правого края.',
-    tm: 'Iki çarçuwa hem sag gyrada ýapylmaly.',
+  itemShort: { en: "Item", ru: "Блюдо", tm: "Ady" },
+  qty: { en: "Qty", ru: "Кол", tm: "Sany" },
+  price: { en: "Price", ru: "Цена", tm: "Bahasy" },
+  lineTotal: { en: "Total", ru: "Сумма", tm: "Jemi" },
+  subtotal: { en: "Subtotal", ru: "Подытог", tm: "Aralyk jemi" },
+  discount: { en: "Discount", ru: "Скидка", tm: "Arzanladys" },
+  service: { en: "Service", ru: "Обслуживание", tm: "Hyzmat" },
+  delivery: { en: "Delivery", ru: "Доставка", tm: "Eltip bermek" },
+  booking: { en: "Table booking", ru: "Бронь стола", tm: "Stol brony" },
+  total: { en: "TOTAL", ru: "ИТОГО", tm: "JEMI" },
+  thanks: { en: "Thank you!", ru: "Спасибо!", tm: "Sag boluň!" },
+  deliveryTo: { en: "DELIVERY", ru: "ДОСТАВКА", tm: "ELTIP BERMEK" },
+  dineIn: { en: "DINE-IN", ru: "В ЗАЛ", tm: "ZALDA" },
+  takeaway: { en: "TAKEAWAY", ru: "С СОБОЙ", tm: "ÖZI BILEN" },
+  staff: { en: "STAFF", ru: "ПЕРСОНАЛ", tm: "IŞGÄRLER" },
+  tableLabel: { en: "Table", ru: "Стол", tm: "Stol" },
+  timeLabel: { en: "Time", ru: "Время", tm: "Wagt" },
+  phone: { en: "Phone", ru: "Телефон", tm: "Telefon" },
+  waiter: { en: "Waiter", ru: "Официант", tm: "Ofisiant" },
+  cashier: { en: "Cashier", ru: "Кассир", tm: "Kassir" },
+  cancel: { en: "** CANCEL **", ru: "** ОТМЕНА **", tm: "** GOÝBOLSUN **" },
+  doNotMake: { en: "DO NOT MAKE", ru: "НЕ ГОТОВИТЬ", tm: "TAÝÝARLAMAŇ" },
+  orderCancelled: {
+    en: "ORDER CANCELLED",
+    ru: "ЗАКАЗ ОТМЕНЁН",
+    tm: "SARGYT ÝATYRYLDY",
   },
-  courier: { en: 'COURIER', ru: 'КУРЬЕР', tm: 'KURÝER' },
-  client: { en: 'Client', ru: 'Клиент', tm: 'Müşderi' },
-  toCollect: { en: 'TO COLLECT', ru: 'ВЗЯТЬ С КЛИЕНТА', tm: 'ALMALY' },
-  alreadyPaid: { en: 'PAID', ru: 'ОПЛАЧЕНО', tm: 'TÖLENDI' },
-  byCash: { en: 'cash', ru: 'наличными', tm: 'nagt' },
-  byCard: { en: 'card', ru: 'картой', tm: 'kart bilen' },
-  toRestaurant: { en: 'GIVE THE RESTAURANT', ru: 'ДАТЬ РЕСТОРАНУ', tm: 'RESTORANA BERMELI' },
-  serve: { en: '** TO SERVE **', ru: '** К ПОДАЧЕ **', tm: '** BERMELI **' },
-  readyLabel: { en: 'Ready', ru: 'Готово', tm: 'Taýýar' },
-  wasBlock: { en: 'WAS:', ru: 'БЫЛО:', tm: 'ÖŇ:' },
-  nowBlock: { en: 'NOW - MAKE THIS:', ru: 'СТАЛО - ГОТОВИТЬ:', tm: 'INDI - ŞUNY TAÝÝARLAŇ:' },
-  whatChanged: { en: 'What changed:', ru: 'Что изменилось:', tm: 'Näme üýtgedi:' },
-  qtyChange: { en: 'Quantity', ru: 'Количество', tm: 'Sany' },
-  portionChange: { en: 'Portion', ru: 'Порция', tm: 'Porsiýa' },
-  added: { en: 'Added', ru: 'Добавили', tm: 'Goşuldy' },
-  removed: { en: 'Removed', ru: 'Убрали', tm: 'Aýryldy' },
-  comment: { en: 'Comment', ru: 'Комментарий', tm: 'Bellik' },
-  none: { en: 'none', ru: 'нет', tm: 'ýok' },
+  reason: { en: "Reason", ru: "Причина", tm: "Sebäbi" },
+  changed: { en: "** CHANGED **", ru: "** ИЗМЕНЕНО **", tm: "** ÜÝTGEDI **" },
+  nowMake: { en: "NOW MAKE:", ru: "ТЕПЕРЬ ГОТОВИТЬ:", tm: "INDI TAÝÝARLAŇ:" },
+  was: { en: "was", ru: "было", tm: "öňki" },
+  note: { en: "Note", ru: "Комментарий", tm: "Bellik" },
+  moved: { en: "** MOVED **", ru: "** ПЕРЕСЕЛИ **", tm: "** GEÇDILER **" },
+  takeTo: { en: "TAKE TO:", ru: "НЕСТИ НА:", tm: "ELTMELI:" },
+  from: { en: "was", ru: "было", tm: "öňki" },
+  testPrint: { en: "TEST PRINT", ru: "ТЕСТ ПЕЧАТИ", tm: "SYNAG ÇAP" },
+  paper: { en: "Paper", ru: "Бумага", tm: "Kagyz" },
+  mm: { en: "mm", ru: "мм", tm: "mm" },
+  columns: { en: "columns", ru: "знаков", tm: "harp" },
+  testFits: {
+    en: "Both frames must close at the right edge.",
+    ru: "Обе рамки должны закрываться у правого края.",
+    tm: "Iki çarçuwa hem sag gyrada ýapylmaly.",
+  },
+  courier: { en: "COURIER", ru: "КУРЬЕР", tm: "KURÝER" },
+  client: { en: "Client", ru: "Клиент", tm: "Müşderi" },
+  toCollect: { en: "TO COLLECT", ru: "ВЗЯТЬ С КЛИЕНТА", tm: "ALMALY" },
+  alreadyPaid: { en: "PAID", ru: "ОПЛАЧЕНО", tm: "TÖLENDI" },
+  byCash: { en: "cash", ru: "наличными", tm: "nagt" },
+  byCard: { en: "card", ru: "картой", tm: "kart bilen" },
+  toRestaurant: {
+    en: "GIVE THE RESTAURANT",
+    ru: "ДАТЬ РЕСТОРАНУ",
+    tm: "RESTORANA BERMELI",
+  },
+  serve: { en: "** TO SERVE **", ru: "** К ПОДАЧЕ **", tm: "** BERMELI **" },
+  readyLabel: { en: "Ready", ru: "Готово", tm: "Taýýar" },
+  wasBlock: { en: "WAS:", ru: "БЫЛО:", tm: "ÖŇ:" },
+  nowBlock: {
+    en: "NOW - MAKE THIS:",
+    ru: "СТАЛО - ГОТОВИТЬ:",
+    tm: "INDI - ŞUNY TAÝÝARLAŇ:",
+  },
+  whatChanged: {
+    en: "What changed:",
+    ru: "Что изменилось:",
+    tm: "Näme üýtgedi:",
+  },
+  qtyChange: { en: "Quantity", ru: "Количество", tm: "Sany" },
+  portionChange: { en: "Portion", ru: "Порция", tm: "Porsiýa" },
+  added: { en: "Added", ru: "Добавили", tm: "Goşuldy" },
+  removed: { en: "Removed", ru: "Убрали", tm: "Aýryldy" },
+  comment: { en: "Comment", ru: "Комментарий", tm: "Bellik" },
+  none: { en: "none", ru: "нет", tm: "ýok" },
   replaces: {
-    en: 'REPLACES THE EARLIER TICKET',
-    ru: 'ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ',
-    tm: 'ÖŇKI BILEDI ÇALŞÝAR',
+    en: "REPLACES THE EARLIER TICKET",
+    ru: "ЗАМЕНЯЕТ ПРЕДЫДУЩИЙ ТИКЕТ",
+    tm: "ÖŇKI BILEDI ÇALŞÝAR",
   },
 } as const;
 
@@ -226,23 +245,23 @@ const word = (key: keyof typeof WORDS, lang: TicketLang) =>
 /// out — the frame, the rules, the blank line above the QR — is structure,
 /// and structure carries no styling of its own.
 export type ReceiptElement =
-  | 'name'
-  | 'slogan'
-  | 'address'
-  | 'phone'
-  | 'order'
-  | 'stamp'
-  | 'tableHeader'
-  | 'items'
-  | 'summary'
-  | 'total'
-  | 'sloganBottom'
-  | 'addressBottom'
-  | 'phoneBottom'
-  | 'qrCaption'
-  | 'footer';
+  | "name"
+  | "slogan"
+  | "address"
+  | "phone"
+  | "order"
+  | "stamp"
+  | "tableHeader"
+  | "items"
+  | "summary"
+  | "total"
+  | "sloganBottom"
+  | "addressBottom"
+  | "phoneBottom"
+  | "qrCaption"
+  | "footer";
 
-export type ReceiptSize = 'NORMAL' | 'TALL' | 'BIG';
+export type ReceiptSize = "NORMAL" | "TALL" | "BIG";
 
 export interface ElementStyle {
   bold?: boolean;
@@ -257,10 +276,10 @@ export interface ElementStyle {
 /// the box stops meeting at its corners. Bold changes no metrics, so bold
 /// is what these blocks get — and bold is the one a manager asks for.
 const FRAMED: ReadonlySet<ReceiptElement> = new Set<ReceiptElement>([
-  'tableHeader',
-  'items',
-  'summary',
-  'total',
+  "tableHeader",
+  "items",
+  "summary",
+  "total",
 ]);
 
 /// The bill as it printed before any of this was settable.
@@ -270,21 +289,21 @@ const FRAMED: ReadonlySet<ReceiptElement> = new Set<ReceiptElement>([
 export const RECEIPT_DEFAULT_STYLES: Readonly<
   Record<ReceiptElement, Required<ElementStyle>>
 > = {
-  name: { bold: true, size: 'BIG' },
-  slogan: { bold: false, size: 'NORMAL' },
-  address: { bold: false, size: 'NORMAL' },
-  phone: { bold: false, size: 'NORMAL' },
-  order: { bold: false, size: 'TALL' },
-  stamp: { bold: false, size: 'NORMAL' },
-  tableHeader: { bold: true, size: 'NORMAL' },
-  items: { bold: false, size: 'NORMAL' },
-  summary: { bold: false, size: 'NORMAL' },
-  total: { bold: true, size: 'NORMAL' },
-  sloganBottom: { bold: false, size: 'NORMAL' },
-  addressBottom: { bold: false, size: 'NORMAL' },
-  phoneBottom: { bold: false, size: 'NORMAL' },
-  qrCaption: { bold: false, size: 'NORMAL' },
-  footer: { bold: false, size: 'NORMAL' },
+  name: { bold: true, size: "BIG" },
+  slogan: { bold: false, size: "NORMAL" },
+  address: { bold: false, size: "NORMAL" },
+  phone: { bold: false, size: "NORMAL" },
+  order: { bold: false, size: "TALL" },
+  stamp: { bold: false, size: "NORMAL" },
+  tableHeader: { bold: true, size: "NORMAL" },
+  items: { bold: false, size: "NORMAL" },
+  summary: { bold: false, size: "NORMAL" },
+  total: { bold: true, size: "NORMAL" },
+  sloganBottom: { bold: false, size: "NORMAL" },
+  addressBottom: { bold: false, size: "NORMAL" },
+  phoneBottom: { bold: false, size: "NORMAL" },
+  qrCaption: { bold: false, size: "NORMAL" },
+  footer: { bold: false, size: "NORMAL" },
 };
 
 /// The branch's own words, and the two places on the roll they can print.
@@ -293,11 +312,15 @@ export const RECEIPT_DEFAULT_STYLES: Readonly<
 /// is a way to have two of them. What a branch chooses is where it goes:
 /// under the name, above the sign-off, or both.
 export const MOVABLE_PAIRS: ReadonlyArray<
-  readonly [top: ReceiptElement, bottom: ReceiptElement, of: 'slogan' | 'address' | 'phone']
+  readonly [
+    top: ReceiptElement,
+    bottom: ReceiptElement,
+    of: "slogan" | "address" | "phone",
+  ]
 > = [
-  ['slogan', 'sloganBottom', 'slogan'],
-  ['address', 'addressBottom', 'address'],
-  ['phone', 'phoneBottom', 'phone'],
+  ["slogan", "sloganBottom", "slogan"],
+  ["address", "addressBottom", "address"],
+  ["phone", "phoneBottom", "phone"],
 ];
 
 /// Where each movable block prints when the branch has not said otherwise:
@@ -354,7 +377,7 @@ export interface ReceiptDesign {
 }
 
 const sizeCommand = (size: ReceiptSize): string =>
-  size === 'BIG' ? SIZE_BIG : size === 'TALL' ? SIZE_TALL : SIZE_NORMAL;
+  size === "BIG" ? SIZE_BIG : size === "TALL" ? SIZE_TALL : SIZE_NORMAL;
 
 /// What a block prints as, once the branch's choice is laid over the default
 /// and the frame has had its say.
@@ -373,8 +396,10 @@ export function styleOf(
 /// How wide this block wraps. Double-width characters fit half as many to
 /// the roll, and a slogan the printer breaks wherever the paper ends reads
 /// as a fault rather than as a slogan.
-const widthFor = (style: Required<ElementStyle>, L: Layout = WIDE_LAYOUT): number =>
-  style.size === 'BIG' ? Math.floor(L.width / 2) : L.width;
+const widthFor = (
+  style: Required<ElementStyle>,
+  L: Layout = WIDE_LAYOUT,
+): number => (style.size === "BIG" ? Math.floor(L.width / 2) : L.width);
 
 /// One line of text wearing its block's styling, reset at the end.
 ///
@@ -383,16 +408,16 @@ const widthFor = (style: Required<ElementStyle>, L: Layout = WIDE_LAYOUT): numbe
 function dress(
   style: Required<ElementStyle>,
   text: string,
-  prefix = '',
+  prefix = "",
 ): string {
-  const grow = style.size === 'NORMAL' ? '' : sizeCommand(style.size);
-  const shrink = style.size === 'NORMAL' ? '' : SIZE_NORMAL;
+  const grow = style.size === "NORMAL" ? "" : sizeCommand(style.size);
+  const shrink = style.size === "NORMAL" ? "" : SIZE_NORMAL;
   return (
     prefix +
     grow +
-    (style.bold ? BOLD_ON : '') +
+    (style.bold ? BOLD_ON : "") +
     text +
-    (style.bold ? BOLD_OFF : '') +
+    (style.bold ? BOLD_OFF : "") +
     shrink
   );
 }
@@ -414,7 +439,7 @@ class Sheet {
       // Splitting is safe for the styling too: the opening command sits on
       // the first line and the reset on the last, which is exactly how the
       // printer reads them.
-      for (const line of chunk.split('\n')) {
+      for (const line of chunk.split("\n")) {
         this.lines.push(line);
         this.elements.push(element);
       }
@@ -429,7 +454,12 @@ export interface TicketName {
 }
 
 export function named(name: TicketName, lang: TicketLang): string {
-  const translated = lang === 'ru' ? name.nameRuSnapshot : lang === 'tm' ? name.nameTmSnapshot : null;
+  const translated =
+    lang === "ru"
+      ? name.nameRuSnapshot
+      : lang === "tm"
+        ? name.nameTmSnapshot
+        : null;
   return translated?.trim() ? translated : name.nameSnapshot;
 }
 
@@ -441,14 +471,26 @@ export function named(name: TicketName, lang: TicketLang): string {
 /// A typographic dash written straight to the roll comes out as garbage —
 /// the printer reads bytes in a single-byte code page, not UTF-8.
 const TRANSLITERATIONS: Record<string, string> = {
-  '—': '-', '–': '-', '−': '-',
-  '‘': "'", '’': "'", '‚': ',',
-  '“': '"', '”': '"', '„': '"',
-  '…': '...', ' ': ' ', '•': '*', '·': '-',
+  "—": "-",
+  "–": "-",
+  "−": "-",
+  "‘": "'",
+  "’": "'",
+  "‚": ",",
+  "“": '"',
+  "”": '"',
+  "„": '"',
+  "…": "...",
+  " ": " ",
+  "•": "*",
+  "·": "-",
   // Turkish letters that are not in the Turkmen alphabet, and that no page
   // this printer is driven with carries. The Turkmen letters used to be in
   // here too — see LATIN2_BYTE, which is where they went.
-  'ı': 'i', 'İ': 'I', 'ğ': 'g', 'Ğ': 'G',
+  ı: "i",
+  İ: "I",
+  ğ: "g",
+  Ğ: "G",
 };
 
 /// Customer/staff free-text (item + order notes, names) is attacker-influenced
@@ -457,21 +499,28 @@ const TRANSLITERATIONS: Record<string, string> = {
 /// whole roll) into a ticket. Printable chars and spaces only; the builder
 /// adds its own line breaks.
 export function sanitize(text: string): string {
-  let out = '';
+  let out = "";
   for (const char of text) {
     out += TRANSLITERATIONS[char] ?? char;
   }
   // eslint-disable-next-line no-control-regex
-  return out.replace(/[\x00-\x1f\x7f]/g, ' ').trimEnd();
+  return out.replace(/[\x00-\x1f\x7f]/g, " ").trimEnd();
 }
 
 /// The box-drawing glyphs PC866 carries, which is what lets a receipt have a
 /// real ruled table rather than rows of dashes.
 const CP866_BOX: Record<string, number> = {
-  '─': 0xc4, '│': 0xb3,
-  '┌': 0xda, '┬': 0xc2, '┐': 0xbf,
-  '├': 0xc3, '┼': 0xc5, '┤': 0xb4,
-  '└': 0xc0, '┴': 0xc1, '┘': 0xd9,
+  "─": 0xc4,
+  "│": 0xb3,
+  "┌": 0xda,
+  "┬": 0xc2,
+  "┐": 0xbf,
+  "├": 0xc3,
+  "┼": 0xc5,
+  "┤": 0xb4,
+  "└": 0xc0,
+  "┴": 0xc1,
+  "┘": 0xd9,
 };
 
 /// PC866 high range for the Russian alphabet and the box-drawing set.
@@ -504,15 +553,31 @@ function cp866Byte(codePoint: number): number | null {
 /// middle of every framed row with a Turkmen dish name in it — which, on a
 /// Turkmen bill, is most of them.
 const CP852_BYTE: Record<string, number> = {
-  'ä': 0x84, 'Ä': 0x8e, 'ň': 0xe5, 'Ň': 0xd5, 'ö': 0x94, 'Ö': 0x99,
-  'ş': 0xad, 'Ş': 0xb8, 'ü': 0x81, 'Ü': 0x9a, 'ý': 0xec, 'Ý': 0xed,
-  'ž': 0xa7, 'Ž': 0xa6, 'ç': 0x87, 'Ç': 0x80,
+  ä: 0x84,
+  Ä: 0x8e,
+  ň: 0xe5,
+  Ň: 0xd5,
+  ö: 0x94,
+  Ö: 0x99,
+  ş: 0xad,
+  Ş: 0xb8,
+  ü: 0x81,
+  Ü: 0x9a,
+  ý: 0xec,
+  Ý: 0xed,
+  ž: 0xa7,
+  Ž: 0xa6,
+  ç: 0x87,
+  Ç: 0x80,
   ...CP866_BOX,
 };
 
 /// The pages a ticket is printed from, in the order they are tried for a
 /// character neither the current page nor ASCII can carry.
-const PAGES: { id: number; byteFor: (char: string, code: number) => number | null }[] = [
+const PAGES: {
+  id: number;
+  byteFor: (char: string, code: number) => number | null;
+}[] = [
   { id: PAGE_866, byteFor: (_char, code) => cp866Byte(code) },
   { id: PAGE_852, byteFor: (char) => CP852_BYTE[char] ?? null },
 ];
@@ -525,8 +590,11 @@ const PAGES: { id: number; byteFor: (char: string, code: number) => number | nul
 /// rather than one per letter. Anything neither page carries becomes '?'
 /// rather than a multi-byte sequence the printer would read as two pieces of
 /// nonsense.
-export function encodeTicket(ticket: string, model?: PrinterModel | string | null): Buffer {
-  if (printerModelOf(model) === 'zywell') return encodeForZywell(ticket);
+export function encodeTicket(
+  ticket: string,
+  model?: PrinterModel | string | null,
+): Buffer {
+  if (printerModelOf(model) === "zywell") return encodeForZywell(ticket);
   const chars = Array.from(ticket);
   const bytes: number[] = [];
 
@@ -547,8 +615,8 @@ export function encodeTicket(ticket: string, model?: PrinterModel | string | nul
     const code = chars[i].codePointAt(0)!;
 
     if (code < 0x80) {
-      if (code === 0x1b && chars[i + 1] === '@') page = null;
-      if (code === 0x1b && chars[i + 1] === 't' && i + 2 < chars.length) {
+      if (code === 0x1b && chars[i + 1] === "@") page = null;
+      if (code === 0x1b && chars[i + 1] === "t" && i + 2 < chars.length) {
         page = chars[i + 2].charCodeAt(0);
       }
       bytes.push(code);
@@ -592,13 +660,13 @@ export function encodeTicket(ticket: string, model?: PrinterModel | string | nul
 /// numbers its pages differently and has no number that brings Cyrillic back:
 /// checked on a Zywell at Lounge Bar, 27 Nov 2026, by printing the same bytes
 /// on every page.
-export type PrinterModel = 'xprinter' | 'zywell';
-export const PRINTER_MODELS: readonly PrinterModel[] = ['xprinter', 'zywell'];
+export type PrinterModel = "xprinter" | "zywell";
+export const PRINTER_MODELS: readonly PrinterModel[] = ["xprinter", "zywell"];
 
 /// Anything that is not a Zywell prints as an Xprinter: an unknown value
 /// written by some newer code should get the ticket every printer used to get.
 export const printerModelOf = (value?: string | null): PrinterModel =>
-  value === 'zywell' ? 'zywell' : 'xprinter';
+  value === "zywell" ? "zywell" : "xprinter";
 
 /// Zywell's Latin page: the PC852 bytes of CP852_BYTE print right on it,
 /// the single box-drawing lines included.
@@ -616,17 +684,30 @@ const ZYWELL_CYRILLIC_PAGE = 37;
 /// becomes on a line that also has Russian in it, where the Zywell has to
 /// stay on its Cyrillic page.
 const TURKMEN_PLAIN: Record<string, string> = {
-  'ä': 'a', 'Ä': 'A', 'ň': 'n', 'Ň': 'N', 'ö': 'o', 'Ö': 'O',
-  'ş': 's', 'Ş': 'S', 'ü': 'u', 'Ü': 'U', 'ý': 'y', 'Ý': 'Y',
-  'ž': 'z', 'Ž': 'Z', 'ç': 'c', 'Ç': 'C',
+  ä: "a",
+  Ä: "A",
+  ň: "n",
+  Ň: "N",
+  ö: "o",
+  Ö: "O",
+  ş: "s",
+  Ş: "S",
+  ü: "u",
+  Ü: "U",
+  ý: "y",
+  Ý: "Y",
+  ž: "z",
+  Ž: "Z",
+  ç: "c",
+  Ç: "C",
 };
 
 /// One piece of a built ticket: a printer command (copied as it is, and
 /// read for the state it sets), a character of text, or the end of a line.
 type ZyToken =
-  | { kind: 'cmd'; bytes: number[] }
-  | { kind: 'char'; char: string; code: number }
-  | { kind: 'nl' };
+  | { kind: "cmd"; bytes: number[] }
+  | { kind: "char"; char: string; code: number }
+  | { kind: "nl" };
 
 /// Splits a ticket into commands, characters and line ends.
 ///
@@ -644,40 +725,44 @@ function zyTokens(ticket: string): ZyToken[] {
     if (c === ESC && next !== undefined) {
       // ESC @ / ESC 2 / ESC m take nothing, ESC B (the buzzer) two; the rest
       // the builder sends take one byte.
-      const n = next === '@' || next === '2' || next === 'm' ? 2 : next === 'B' ? 4 : 3;
-      out.push({ kind: 'cmd', bytes: raw(i, n) });
+      const n =
+        next === "@" || next === "2" || next === "m" ? 2 : next === "B" ? 4 : 3;
+      out.push({ kind: "cmd", bytes: raw(i, n) });
       i += n;
       continue;
     }
     if (c === FS && next !== undefined) {
-      out.push({ kind: 'cmd', bytes: raw(i, 2) });
+      out.push({ kind: "cmd", bytes: raw(i, 2) });
       i += 2;
       continue;
     }
-    if (c === GS && next === '!') {
-      out.push({ kind: 'cmd', bytes: raw(i, 3) });
+    if (c === GS && next === "!") {
+      out.push({ kind: "cmd", bytes: raw(i, 3) });
       i += 3;
       continue;
     }
-    if (c === GS && next === '(' && i + 4 < chars.length) {
+    if (c === GS && next === "(" && i + 4 < chars.length) {
       // GS ( k pL pH and pL + pH·256 bytes of data.
-      const len = (chars[i + 3].charCodeAt(0) & 0xff) + (chars[i + 4].charCodeAt(0) & 0xff) * 256;
-      out.push({ kind: 'cmd', bytes: raw(i, 5 + len) });
+      const len =
+        (chars[i + 3].charCodeAt(0) & 0xff) +
+        (chars[i + 4].charCodeAt(0) & 0xff) * 256;
+      out.push({ kind: "cmd", bytes: raw(i, 5 + len) });
       i += 5 + len;
       continue;
     }
-    if (c === '\n') {
-      out.push({ kind: 'nl' });
+    if (c === "\n") {
+      out.push({ kind: "nl" });
       i += 1;
       continue;
     }
-    out.push({ kind: 'char', char: c, code: c.codePointAt(0)! });
+    out.push({ kind: "char", char: c, code: c.codePointAt(0)! });
     i += 1;
   }
   return out;
 }
 
-const isCyrillic = (code: number) => (code >= 0x410 && code <= 0x44f) || code === 0x401 || code === 0x451;
+const isCyrillic = (code: number) =>
+  (code >= 0x410 && code <= 0x44f) || code === 0x401 || code === 0x451;
 
 /// A ticket for a Zywell.
 ///
@@ -710,7 +795,11 @@ function encodeForZywell(ticket: string): Buffer {
   const track = (cmd: number[]) => {
     const [a, b, n] = cmd;
     if (a === 0x1b && b === 0x40) {
-      align = 0; bold = 0; size = 0; spacing = null; latin = false;
+      align = 0;
+      bold = 0;
+      size = 0;
+      spacing = null;
+      latin = false;
     } else if (a === 0x1b && b === 0x61) align = n;
     else if (a === 0x1b && b === 0x45) bold = n;
     else if (a === 0x1b && b === 0x33) spacing = n;
@@ -730,15 +819,20 @@ function encodeForZywell(ticket: string): Buffer {
   let start = 0;
   while (start < tokens.length) {
     let end = start;
-    while (end < tokens.length && tokens[end].kind !== 'nl') end++;
+    while (end < tokens.length && tokens[end].kind !== "nl") end++;
     const line = tokens.slice(start, end);
 
-    const chars = line.filter((t): t is Extract<ZyToken, { kind: 'char' }> => t.kind === 'char');
+    const chars = line.filter(
+      (t): t is Extract<ZyToken, { kind: "char" }> => t.kind === "char",
+    );
     const russian = chars.some((t) => isCyrillic(t.code));
     const turkmen = chars.some((t) => TURKMEN_PLAIN[t.char] !== undefined);
     // A reset at the head of the line puts the printer on PC866 anyway, so
     // the line needs no switching of its own before it.
-    const resetFirst = line[0]?.kind === 'cmd' && line[0].bytes[0] === 0x1b && line[0].bytes[1] === 0x40;
+    const resetFirst =
+      line[0]?.kind === "cmd" &&
+      line[0].bytes[0] === 0x1b &&
+      line[0].bytes[1] === 0x40;
     const wantLatin = !russian && turkmen;
 
     if (!resetFirst) {
@@ -751,16 +845,17 @@ function encodeForZywell(ticket: string): Buffer {
 
     let switchedAfterReset = false;
     for (const t of line) {
-      if (t.kind === 'cmd') {
+      if (t.kind === "cmd") {
         // The builder's code-page choice is for an Xprinter.
         if (t.bytes[0] === 0x1b && t.bytes[1] === 0x74) continue;
         bytes.push(...t.bytes);
         track(t.bytes);
         // A reset leaves the printer on whatever page it was set to start on.
-        if (t.bytes[0] === 0x1b && t.bytes[1] === 0x40) bytes.push(0x1b, 0x74, ZYWELL_CYRILLIC_PAGE);
+        if (t.bytes[0] === 0x1b && t.bytes[1] === 0x40)
+          bytes.push(0x1b, 0x74, ZYWELL_CYRILLIC_PAGE);
         continue;
       }
-      if (t.kind !== 'char') continue;
+      if (t.kind !== "char") continue;
       if (wantLatin && !latin && !switchedAfterReset) {
         // The reset at the head of the line left the printer on PC866.
         bytes.push(0x1b, 0x74, ZYWELL_LATIN_PAGE);
@@ -771,7 +866,7 @@ function encodeForZywell(ticket: string): Buffer {
         bytes.push(t.code);
         continue;
       }
-      const shown = latin ? t.char : TURKMEN_PLAIN[t.char] ?? t.char;
+      const shown = latin ? t.char : (TURKMEN_PLAIN[t.char] ?? t.char);
       const code = shown.codePointAt(0)!;
       if (code < 0x80) {
         bytes.push(code);
@@ -793,12 +888,12 @@ function wrap(text: string, width: number = ROLL_WIDTH): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
   const out: string[] = [];
-  let line = '';
+  let line = "";
   for (const word of words) {
     if (line.length === 0) {
       line = word;
     } else if (line.length + 1 + word.length <= width) {
-      line += ' ' + word;
+      line += " " + word;
     } else {
       out.push(line);
       line = word;
@@ -824,46 +919,46 @@ function itemRows(
 ): string[] {
   const COLS = L.cols;
   const chunks = wrap(sanitize(name), COLS[0] - PAD);
-  if (chunks.length === 0) chunks.push('');
+  if (chunks.length === 0) chunks.push("");
   if (!L.priced) {
     // No price column on the narrow roll: the figure goes under the name,
     // and only when it differs from the sum beside it.
     const rows = chunks.map((chunk, index) =>
       framed([
-        cell(chunk, COLS[0], 'left'),
-        cell(index === 0 ? qty : '', COLS[1], 'right'),
-        cell(index === 0 ? total : '', COLS[2], 'right'),
+        cell(chunk, COLS[0], "left"),
+        cell(index === 0 ? qty : "", COLS[1], "right"),
+        cell(index === 0 ? total : "", COLS[2], "right"),
       ]),
     );
-    if (qty !== '1') rows.push(...detailRows(L, `${qty} * ${price}`));
+    if (qty !== "1") rows.push(...detailRows(L, `${qty} * ${price}`));
     return rows;
   }
   return chunks.map((chunk, index) =>
     framed([
-      cell(chunk, COLS[0], 'left'),
-      cell(index === 0 ? qty : '', COLS[1], 'right'),
-      cell(index === 0 ? price : '', COLS[2], 'right'),
-      cell(index === 0 ? total : '', COLS[3], 'right'),
+      cell(chunk, COLS[0], "left"),
+      cell(index === 0 ? qty : "", COLS[1], "right"),
+      cell(index === 0 ? price : "", COLS[2], "right"),
+      cell(index === 0 ? total : "", COLS[3], "right"),
     ]),
   );
 }
 
 /// The figure cells of a row with nothing in them but the last, which holds
 /// `last` — the shape of every row under an item, whichever paper.
-const figureCells = (L: Layout, last = ''): string[] =>
+const figureCells = (L: Layout, last = ""): string[] =>
   L.cols
     .slice(1)
-    .map((w, i, all) => cell(i === all.length - 1 ? last : '', w, 'right'));
+    .map((w, i, all) => cell(i === all.length - 1 ? last : "", w, "right"));
 
 /// What an offer took off the item above: indented like a detail, but with
 /// the money in the last column — the one a guest runs a finger down.
 function discountRows(L: Layout, label: string, amount: string): string[] {
   const chunks = wrap(sanitize(label), L.cols[0] - PAD - 2);
-  if (chunks.length === 0) chunks.push('');
+  if (chunks.length === 0) chunks.push("");
   return chunks.map((chunk, index, all) =>
     framed([
-      cell(`  ${chunk}`, L.cols[0], 'left'),
-      ...figureCells(L, index === all.length - 1 ? amount : ''),
+      cell(`  ${chunk}`, L.cols[0], "left"),
+      ...figureCells(L, index === all.length - 1 ? amount : ""),
     ]),
   );
 }
@@ -872,7 +967,7 @@ function discountRows(L: Layout, label: string, amount: string): string[] {
 /// column with the figure columns left empty.
 function detailRows(L: Layout, text: string): string[] {
   return wrap(sanitize(text), L.cols[0] - PAD - 2).map((chunk) =>
-    framed([cell('  ' + chunk, L.cols[0], 'left'), ...figureCells(L)]),
+    framed([cell("  " + chunk, L.cols[0], "left"), ...figureCells(L)]),
   );
 }
 
@@ -886,20 +981,23 @@ function summaryRow(L: Layout, label: string, amount: string): string[] {
   if (amount.length > room) {
     return [
       ...chunks.map((chunk) =>
-        framed([cell(chunk, SUMMARY_COLS[0], 'left'), cell('', SUMMARY_COLS[1], 'right')]),
+        framed([
+          cell(chunk, SUMMARY_COLS[0], "left"),
+          cell("", SUMMARY_COLS[1], "right"),
+        ]),
       ),
-      framed([cell(amount, SUMMARY_COLS[0] + SUMMARY_COLS[1] + 1, 'right')]),
+      framed([cell(amount, SUMMARY_COLS[0] + SUMMARY_COLS[1] + 1, "right")]),
     ];
   }
   return chunks.map((chunk, index, all) =>
     framed([
-      cell(chunk, SUMMARY_COLS[0], 'left'),
-      cell(index === all.length - 1 ? amount : '', SUMMARY_COLS[1], 'right'),
+      cell(chunk, SUMMARY_COLS[0], "left"),
+      cell(index === all.length - 1 ? amount : "", SUMMARY_COLS[1], "right"),
     ]),
   );
 }
 
-const rule = (char = '-', L: Layout = WIDE_LAYOUT) => char.repeat(L.width);
+const rule = (char = "-", L: Layout = WIDE_LAYOUT) => char.repeat(L.width);
 
 // ---------------------------------------------------------------------------
 // The item table
@@ -914,60 +1012,77 @@ const rule = (char = '-', L: Layout = WIDE_LAYOUT) => char.repeat(L.width);
 /// quantity and across the name, so the name gets everything left over.
 const PAD = 2;
 
-type Align = 'left' | 'right';
+type Align = "left" | "right";
 
 /// One cell: the text, padded inside its column and clipped if it still does
 /// not fit — a cell that overflows would push the whole frame out of true.
 function cell(text: string, width: number, align: Align): string {
   const room = width - PAD;
   const clipped = text.length > room ? text.slice(0, room) : text;
-  const padded = align === 'right' ? clipped.padStart(room) : clipped.padEnd(room);
+  const padded =
+    align === "right" ? clipped.padStart(room) : clipped.padEnd(room);
   return ` ${padded} `;
 }
 
-const framed = (cells: string[]) => `│${cells.join('│')}│`;
+const framed = (cells: string[]) => `│${cells.join("│")}│`;
 
 /// A horizontal rule across the frame. `joints` names the piece to draw where
 /// each vertical meets it, so a divider can also merge columns.
-function frameRule(widths: number[], left: string, joint: string, right: string): string {
-  return left + widths.map((w) => '─'.repeat(w)).join(joint) + right;
+function frameRule(
+  widths: number[],
+  left: string,
+  joint: string,
+  right: string,
+): string {
+  return left + widths.map((w) => "─".repeat(w)).join(joint) + right;
 }
 
-const tableTop = (L: Layout) => frameRule(L.cols, '┌', '┬', '┐');
+const tableTop = (L: Layout) => frameRule(L.cols, "┌", "┬", "┐");
 /// Under the heading, and between one item and the next: an item can run to
 /// several lines, so without a rule two of them read as one.
-const tableDivider = (L: Layout) => frameRule(L.cols, '├', '┼', '┤');
+const tableDivider = (L: Layout) => frameRule(L.cols, "├", "┼", "┤");
 /// Where the item rows end and the summary begins: the figure columns close
 /// and become one.
 const tableMergeRule = (L: Layout) =>
-  '├' + '─'.repeat(L.cols[0]) + '┼' + L.cols.slice(1).map((w) => '─'.repeat(w)).join('┴') + '┤';
-const tableBottom = (L: Layout) => frameRule(L.summaryCols, '└', '┴', '┘');
+  "├" +
+  "─".repeat(L.cols[0]) +
+  "┼" +
+  L.cols
+    .slice(1)
+    .map((w) => "─".repeat(w))
+    .join("┴") +
+  "┤";
+const tableBottom = (L: Layout) => frameRule(L.summaryCols, "└", "┴", "┘");
+/// Рамка счёта, который начинается сразу с итогов: за одно время игры, без
+/// единого блюда. Пустая таблица блюд с шапкой и «Подытог 0.00» на такой
+/// бумаге выглядела поломкой принтера.
+const summaryTop = (L: Layout) => frameRule(L.summaryCols, "┌", "┬", "┐");
 
-const kitchenTop = (L: Layout) => frameRule(L.kitchenCols, '┌', '┬', '┐');
-const kitchenDivider = (L: Layout) => frameRule(L.kitchenCols, '├', '┼', '┤');
+const kitchenTop = (L: Layout) => frameRule(L.kitchenCols, "┌", "┬", "┐");
+const kitchenDivider = (L: Layout) => frameRule(L.kitchenCols, "├", "┼", "┤");
 /// Where the items end and the order's note begins: the two columns close
 /// into one.
 const kitchenMergeRule = (L: Layout) =>
-  '├' + '─'.repeat(L.kitchenCols[0]) + '┴' + '─'.repeat(L.kitchenCols[1]) + '┤';
-const kitchenBottom = (L: Layout) => frameRule(L.kitchenWide, '└', '┴', '┘');
-const summaryRule = (L: Layout) => frameRule(L.summaryCols, '├', '┼', '┤');
+  "├" + "─".repeat(L.kitchenCols[0]) + "┴" + "─".repeat(L.kitchenCols[1]) + "┤";
+const kitchenBottom = (L: Layout) => frameRule(L.kitchenWide, "└", "┴", "┘");
+const summaryRule = (L: Layout) => frameRule(L.summaryCols, "├", "┼", "┤");
 
 /// Day and time in one short, unambiguous piece. `toLocaleString` follows the
 /// server's locale, which puts an American date on a Turkmen counter.
 /// Just the time — a kitchen ticket is on the rail for half an hour.
 function clock(at: Date = new Date()): string {
-  const pad = (n: number) => `${n}`.padStart(2, '0');
+  const pad = (n: number) => `${n}`.padStart(2, "0");
   return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
 }
 
 /// The day as dd.MM.yyyy, in the same local time as `clock`.
 function day(at: Date = new Date()): string {
-  const pad = (n: number) => `${n}`.padStart(2, '0');
+  const pad = (n: number) => `${n}`.padStart(2, "0");
   return `${pad(at.getDate())}.${pad(at.getMonth() + 1)}.${at.getFullYear()}`;
 }
 
 function stamp(at: Date = new Date()): string {
-  const pad = (n: number) => `${n}`.padStart(2, '0');
+  const pad = (n: number) => `${n}`.padStart(2, "0");
   return (
     `${pad(at.getDate())}.${pad(at.getMonth() + 1)}.${at.getFullYear()} ` +
     `${pad(at.getHours())}:${pad(at.getMinutes())}`
@@ -977,17 +1092,17 @@ function stamp(at: Date = new Date()): string {
 /// Where the order is going. A cook reads the rail in seconds and has to tell
 /// a table from a courier bag without hunting for the table number — and an
 /// order with no table is not automatically a delivery, it can be takeaway.
-export type TicketOrderType = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'STAFF';
+export type TicketOrderType = "DINE_IN" | "TAKEAWAY" | "DELIVERY" | "STAFF";
 
 const orderTypeWord = (type: TicketOrderType, lang: TicketLang) =>
   word(
-    type === 'DELIVERY'
-      ? 'deliveryTo'
-      : type === 'TAKEAWAY'
-        ? 'takeaway'
-        : type === 'STAFF'
-          ? 'staff'
-          : 'dineIn',
+    type === "DELIVERY"
+      ? "deliveryTo"
+      : type === "TAKEAWAY"
+        ? "takeaway"
+        : type === "STAFF"
+          ? "staff"
+          : "dineIn",
     lang,
   );
 
@@ -999,8 +1114,12 @@ export const ticketOrderTypeWord = orderTypeWord;
 ///
 /// The number is the public one (1…100, see `publicOrderNumber`): the full
 /// running number means nothing to a cook or a guest.
-const orderLine = (orderNumber: number, lang: TicketLang, tableLabel?: string) =>
-  `${word('order', lang)} #${publicOrderNumber(orderNumber)}${tableLabel ? '  ' + sanitize(tableLabel) : ''}`;
+const orderLine = (
+  orderNumber: number,
+  lang: TicketLang,
+  tableLabel?: string,
+) =>
+  `${word("order", lang)} #${publicOrderNumber(orderNumber)}${tableLabel ? "  " + sanitize(tableLabel) : ""}`;
 
 /// Setup bytes belong on the same line as the text they style. Emitting them
 /// as their own entry costs a blank line of paper each — three of them stacked
@@ -1017,13 +1136,13 @@ const START = INIT + CANCEL_CHINESE + CODEPAGE_866;
 function branchWords(
   sheet: Sheet,
   design: ReceiptDesign | undefined,
-  half: 'top' | 'bottom',
+  half: "top" | "bottom",
   L: Layout,
 ): void {
   const before = sheet.lines.length;
 
   for (const [top, bottom, of] of MOVABLE_PAIRS) {
-    const element = half === 'top' ? top : bottom;
+    const element = half === "top" ? top : bottom;
     if (!printsBlock(design, element)) continue;
 
     const text = clean(design?.[of]);
@@ -1035,14 +1154,17 @@ function branchWords(
       // this changes nothing; at the foot the table has just set the printer
       // back to the left, and the same words left-aligned under a bill they
       // were centred above reads as two different addresses.
-      sheet.add(element, dress(style, chunk, half === 'bottom' ? ALIGN_CENTER : ''));
+      sheet.add(
+        element,
+        dress(style, chunk, half === "bottom" ? ALIGN_CENTER : ""),
+      );
     }
   }
 
   // Put the printer back where the rest of the foot expects it. Left to
   // itself, centring would run on into the sign-off and the QR caption,
   // which set their own.
-  if (half === 'bottom' && sheet.lines.length > before) {
+  if (half === "bottom" && sheet.lines.length > before) {
     sheet.lines[sheet.lines.length - 1] += ALIGN_LEFT;
   }
 }
@@ -1060,9 +1182,9 @@ function header(
   L: Layout = WIDE_LAYOUT,
 ): void {
   sheet.add(
-    'name',
+    "name",
     dress(
-      styleOf(design, 'name'),
+      styleOf(design, "name"),
       sanitize(title).toUpperCase(),
       START + ALIGN_CENTER,
     ),
@@ -1077,13 +1199,13 @@ function header(
   // the console, and a manager who wants the phone loud enough to read
   // across a counter should not have to make the street address loud with
   // it.
-  branchWords(sheet, design, 'top', L);
+  branchWords(sheet, design, "top", L);
 
   sheet.add(
-    'order',
-    dress(styleOf(design, 'order'), orderLine(orderNumber, lang, tableLabel)),
+    "order",
+    dress(styleOf(design, "order"), orderLine(orderNumber, lang, tableLabel)),
   );
-  sheet.add('stamp', dress(styleOf(design, 'stamp'), stamp()));
+  sheet.add("stamp", dress(styleOf(design, "stamp"), stamp()));
 
   // With the date rather than at the foot: it is the same kind of fact — who
   // and when — and a guest looking for a name should not have to read past
@@ -1093,10 +1215,10 @@ function header(
   // the design screen, and a new one there means a new column on both
   // backends; these ride on the stamp's styling instead.
   for (const line of staff) {
-    sheet.add(null, dress(styleOf(design, 'stamp'), line));
+    sheet.add(null, dress(styleOf(design, "stamp"), line));
   }
 
-  sheet.add(null, ALIGN_LEFT + rule('=', L));
+  sheet.add(null, ALIGN_LEFT + rule("=", L));
 }
 
 /// Branch-supplied text, ready for the roll — or null when there is none.
@@ -1139,15 +1261,15 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
   const rows: string[] = [];
 
   const title = wrap(sanitize(item.name), nameWidth);
-  if (title.length === 0) title.push('');
+  if (title.length === 0) title.push("");
   title.forEach((chunk, index) => {
     // Bold goes around the padded cell, never inside it: escape bytes have no
     // width on paper but plenty in `padEnd`, and counting them pushes every
     // vertical on the line out of true.
-    const name = cell(chunk, KITCHEN_COLS[1], 'left');
+    const name = cell(chunk, KITCHEN_COLS[1], "left");
     rows.push(
       framed([
-        cell(index === 0 ? `${item.quantity}` : '', KITCHEN_COLS[0], 'right'),
+        cell(index === 0 ? `${item.quantity}` : "", KITCHEN_COLS[0], "right"),
         index === 0 ? BOLD_ON + name + BOLD_OFF : name,
       ]),
     );
@@ -1157,8 +1279,8 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
     for (const chunk of wrap(sanitize(text), nameWidth - 2)) {
       rows.push(
         framed([
-          cell('', KITCHEN_COLS[0], 'left'),
-          cell('  ' + chunk, KITCHEN_COLS[1], 'left'),
+          cell("", KITCHEN_COLS[0], "left"),
+          cell("  " + chunk, KITCHEN_COLS[1], "left"),
         ]),
       );
     }
@@ -1178,17 +1300,20 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
 /// ticket gave up for the sake of fitting long names on one line.
 function calloutLines(L: Layout, item: KitchenLine): string[] {
   const lines: string[] = [];
-  for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
+  for (const chunk of wrap(
+    `${item.quantity} ${sanitize(item.name)}`,
+    L.width,
+  )) {
     lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   for (const detail of item.details) {
     for (const chunk of wrap(`- ${sanitize(detail)}`, L.width - 3)) {
-      lines.push('   ' + chunk);
+      lines.push("   " + chunk);
     }
   }
   if (item.note != null && item.note.trim().length > 0) {
     for (const chunk of wrap(`! ${sanitize(item.note)}`, L.width - 3)) {
-      lines.push(BOLD_ON + '   ' + chunk + BOLD_OFF);
+      lines.push(BOLD_ON + "   " + chunk + BOLD_OFF);
     }
   }
   return lines;
@@ -1196,7 +1321,9 @@ function calloutLines(L: Layout, item: KitchenLine): string[] {
 
 /// Lines in tall bold letters, the size the kitchen ticket's head uses.
 function tallLines(L: Layout, text: string): string[] {
-  return wrap(text, L.width).map((chunk) => SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
+  return wrap(text, L.width).map(
+    (chunk) => SIZE_TALL + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL,
+  );
 }
 
 /// The kitchen ticket's head (Lounge Bar, 6 Dec 2026), shared by the order
@@ -1211,17 +1338,31 @@ function kitchenHead(
   tableLabel?: string,
   orderType?: TicketOrderType,
 ): string[] {
-  const lines = [SIZE_BIG + BOLD_ON + `#${publicOrderNumber(orderNumber)}` + BOLD_OFF + SIZE_NORMAL];
+  const lines = [
+    SIZE_BIG +
+      BOLD_ON +
+      `#${publicOrderNumber(orderNumber)}` +
+      BOLD_OFF +
+      SIZE_NORMAL,
+  ];
   if (tableLabel) {
     // The service passes "Hall / Table" when the branch has several halls;
     // the kitchen wants the table only.
-    const parts = sanitize(tableLabel).split(' / ');
-    lines.push(...tallLines(L, `${word('tableLabel', lang)}: ${parts[parts.length - 1]}`));
+    const parts = sanitize(tableLabel).split(" / ");
+    lines.push(
+      ...tallLines(
+        L,
+        `${word("tableLabel", lang)}: ${parts[parts.length - 1]}`,
+      ),
+    );
   } else if (orderType) {
     lines.push(...tallLines(L, orderTypeWord(orderType, lang)));
   }
   const now = new Date();
-  lines.push(...tallLines(L, `${word('timeLabel', lang)}: ${clock(now)} ${day(now)}`), rule('=', L));
+  lines.push(
+    ...tallLines(L, `${word("timeLabel", lang)}: ${clock(now)} ${day(now)}`),
+    rule("=", L),
+  );
   return lines;
 }
 
@@ -1230,19 +1371,23 @@ function kitchenHead(
 /// guest's wish bold, and an empty line after so the next dish stands apart.
 function kitchenDish(L: Layout, item: KitchenLine): string[] {
   const lines: string[] = [];
-  for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
+  for (const chunk of wrap(
+    `${item.quantity} ${sanitize(item.name)}`,
+    L.width,
+  )) {
     lines.push(chunk);
   }
   const under = (text: string, bold = false) => {
     for (const chunk of wrap(sanitize(text), L.width - 2)) {
-      lines.push(bold ? BOLD_ON + '  ' + chunk + BOLD_OFF : '  ' + chunk);
+      lines.push(bold ? BOLD_ON + "  " + chunk + BOLD_OFF : "  " + chunk);
     }
   };
   if (item.context != null) under(`(${item.context})`);
   for (const detail of item.details) under(detail);
   // A guest's wish stays bold: it is the one thing a cook must not miss.
-  if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`, true);
-  lines.push('');
+  if (item.note != null && item.note.trim().length > 0)
+    under(`! ${item.note}`, true);
+  lines.push("");
   return lines;
 }
 
@@ -1271,21 +1416,27 @@ export function buildTicket(params: {
   // Шапка слева (Lounge Bar, 6 дек 2026): номер крупно и жирно, стол — без
   // зала — или тип заказа и время высокими жирными буквами; блюда ниже
   // обычным шрифтом.
-  const lines = kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType);
+  const lines = kitchenHead(
+    L,
+    lang,
+    params.orderNumber,
+    params.tableLabel,
+    params.orderType,
+  );
   lines[0] = START + ALIGN_LEFT + lines[0];
   // Dishes in the normal font, not bold (Lounge Bar, 6 Dec 2026).
   params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
 
   const note = params.orderNote?.trim();
   if (note != null && note.length > 0) {
-    lines.push(rule('-', L));
+    lines.push(rule("-", L));
     for (const chunk of wrap(`! ${sanitize(note)}`, L.width)) {
       lines.push(BOLD_ON + chunk + BOLD_OFF);
     }
   }
 
   lines.push(KITCHEN_END);
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 /// Чек подачи — бумага, которая выходит, когда повар на экране нажал
@@ -1310,22 +1461,33 @@ export function buildServeTicket(params: {
 }): string {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
-  const lines = kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType);
+  const lines = kitchenHead(
+    L,
+    lang,
+    params.orderNumber,
+    params.tableLabel,
+    params.orderType,
+  );
   // Шапка кончается чертой; «К подаче» встаёт над ней, под номером, — это
   // первое, что отличает чек подачи от тикета на готовку.
   const ruleLine = lines.pop()!;
-  lines.push(...tallLines(L, word('serve', lang)));
+  lines.push(...tallLines(L, word("serve", lang)));
   const waiter = clean(params.waiterName);
-  if (waiter) lines.push(...wrap(`${word('waiter', lang)}: ${waiter}`, L.width));
-  const cooks = (params.readyAt ?? []).map((n) => clean(n)).filter((n): n is string => !!n);
+  if (waiter)
+    lines.push(...wrap(`${word("waiter", lang)}: ${waiter}`, L.width));
+  const cooks = (params.readyAt ?? [])
+    .map((n) => clean(n))
+    .filter((n): n is string => !!n);
   if (cooks.length > 0) {
-    lines.push(...wrap(`${word('readyLabel', lang)}: ${cooks.join(', ')}`, L.width));
+    lines.push(
+      ...wrap(`${word("readyLabel", lang)}: ${cooks.join(", ")}`, L.width),
+    );
   }
   lines.push(ruleLine);
   lines[0] = START + ALIGN_LEFT + lines[0];
   params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
   lines.push(KITCHEN_END);
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 /// Чек курьеру — печатается на принтере чеков, как только заказ доставки
@@ -1360,13 +1522,17 @@ export function buildCourierTicket(params: {
   // SIZE_BIG doubles the width too: half as many letters fit on a line.
   const bigWidth = Math.floor(L.width / 2);
   const lines: string[] = [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON +
-      `${word('courier', lang)} #${publicOrderNumber(params.orderNumber)}` +
-      BOLD_OFF + SIZE_NORMAL,
+    START +
+      ALIGN_CENTER +
+      SIZE_BIG +
+      BOLD_ON +
+      `${word("courier", lang)} #${publicOrderNumber(params.orderNumber)}` +
+      BOLD_OFF +
+      SIZE_NORMAL,
     // Крупно (Расул, 8 Dec 2026): курьер и кассир сверяют чек по времени.
     // «dd.MM.yyyy HH:mm» — 16 знаков, ровно влезает двойной шириной на 58 мм.
     SIZE_BIG + BOLD_ON + stamp() + BOLD_OFF + SIZE_NORMAL,
-    ALIGN_LEFT + rule('=', L),
+    ALIGN_LEFT + rule("=", L),
   ];
 
   const phone = params.customerPhone?.trim();
@@ -1375,63 +1541,95 @@ export function buildCourierTicket(params: {
   }
   const name = params.customerName?.trim();
   if (name) {
-    for (const chunk of wrap(`${word('client', lang)}: ${sanitize(name)}`, L.width)) {
+    for (const chunk of wrap(
+      `${word("client", lang)}: ${sanitize(name)}`,
+      L.width,
+    )) {
       lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
     }
   }
   const address = params.deliveryAddress?.trim();
   if (address) {
-    lines.push('');
+    lines.push("");
     for (const chunk of wrap(sanitize(address), bigWidth)) {
       lines.push(SIZE_BIG + BOLD_ON + chunk + BOLD_OFF + SIZE_NORMAL);
     }
   }
   const note = params.orderNote?.trim();
   if (note) {
-    lines.push(rule('-', L));
+    lines.push(rule("-", L));
     for (const chunk of wrap(`! ${sanitize(note)}`, L.width)) {
       lines.push(BOLD_ON + chunk + BOLD_OFF);
     }
   }
 
-  lines.push(rule('=', L));
+  lines.push(rule("=", L));
   for (const item of params.items) {
-    for (const chunk of wrap(`${item.quantity} ${sanitize(item.name)}`, L.width)) {
+    for (const chunk of wrap(
+      `${item.quantity} ${sanitize(item.name)}`,
+      L.width,
+    )) {
       lines.push(chunk);
     }
     for (const detail of item.details ?? []) {
-      for (const chunk of wrap(sanitize(detail), L.width - 3)) lines.push('   ' + chunk);
+      for (const chunk of wrap(sanitize(detail), L.width - 3))
+        lines.push("   " + chunk);
     }
   }
-  lines.push(rule('=', L));
+  lines.push(rule("=", L));
 
   const fee = params.deliveryFee?.trim();
   if (fee && Number(fee) > 0) {
-    lines.push(BOLD_ON + `${word('delivery', lang)}: ${fee} ${params.currency}` + BOLD_OFF);
-    lines.push(rule('-', L));
+    lines.push(
+      BOLD_ON +
+        `${word("delivery", lang)}: ${fee} ${params.currency}` +
+        BOLD_OFF,
+    );
+    lines.push(rule("-", L));
   }
 
   if (params.paid) {
-    lines.push(ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('alreadyPaid', lang) + BOLD_OFF + SIZE_NORMAL);
+    lines.push(
+      ALIGN_CENTER +
+        SIZE_TALL +
+        BOLD_ON +
+        word("alreadyPaid", lang) +
+        BOLD_OFF +
+        SIZE_NORMAL,
+    );
   } else {
     const how =
-      params.paymentMethod === 'CASH'
-        ? ` (${word('byCash', lang)})`
-        : params.paymentMethod === 'CARD'
-          ? ` (${word('byCard', lang)})`
-          : '';
-    lines.push(ALIGN_CENTER + BOLD_ON + word('toCollect', lang) + how + BOLD_OFF);
-    lines.push(SIZE_BIG + BOLD_ON + `${params.total} ${params.currency}` + BOLD_OFF + SIZE_NORMAL);
+      params.paymentMethod === "CASH"
+        ? ` (${word("byCash", lang)})`
+        : params.paymentMethod === "CARD"
+          ? ` (${word("byCard", lang)})`
+          : "";
+    lines.push(
+      ALIGN_CENTER + BOLD_ON + word("toCollect", lang) + how + BOLD_OFF,
+    );
+    lines.push(
+      SIZE_BIG +
+        BOLD_ON +
+        `${params.total} ${params.currency}` +
+        BOLD_OFF +
+        SIZE_NORMAL,
+    );
     // Smaller, under the guest's sum: the part the courier leaves at the
     // cafe — the order without the delivery, which the courier keeps.
     const owed = params.toRestaurant?.trim();
     if (owed) {
-      lines.push(BOLD_ON + word('toRestaurant', lang) + BOLD_OFF);
-      lines.push(SIZE_TALL + BOLD_ON + `${owed} ${params.currency}` + BOLD_OFF + SIZE_NORMAL);
+      lines.push(BOLD_ON + word("toRestaurant", lang) + BOLD_OFF);
+      lines.push(
+        SIZE_TALL +
+          BOLD_ON +
+          `${owed} ${params.currency}` +
+          BOLD_OFF +
+          SIZE_NORMAL,
+      );
     }
   }
   lines.push(ALIGN_LEFT + FEED_AND_CUT);
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 /// Tells a station to stop making something. Deliberately loud and short: a
@@ -1458,20 +1656,32 @@ export function buildCancelTicket(params: {
   // top and "НЕ ГОТОВИТЬ" under the dish, so it still tells itself apart
   // from an order on the rail at a glance.
   const lines = [
-    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
-    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
+    START +
+      ALIGN_LEFT +
+      SIZE_BIG +
+      BOLD_ON +
+      word("cancel", lang) +
+      BOLD_OFF +
+      SIZE_NORMAL,
+    ...kitchenHead(
+      L,
+      lang,
+      params.orderNumber,
+      params.tableLabel,
+      params.orderType,
+    ),
     ...kitchenDish(L, {
       name: params.itemName,
       quantity: params.quantity,
       note: params.note,
       details: [],
     }),
-    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
-    rule('=', L),
-    ...tallLines(L, word('doNotMake', lang)),
+    ...wrap(`${word("reason", lang)}: ${sanitize(params.reason)}`, L.width),
+    rule("=", L),
+    ...tallLines(L, word("doNotMake", lang)),
     KITCHEN_END,
   ];
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 /// Говорит станции, что заказ сняли целиком.
@@ -1494,18 +1704,30 @@ export function buildOrderCancelTicket(params: {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
   const lines = [
-    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('cancel', lang) + BOLD_OFF + SIZE_NORMAL,
-    ...tallLines(L, word('orderCancelled', lang)),
-    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
+    START +
+      ALIGN_LEFT +
+      SIZE_BIG +
+      BOLD_ON +
+      word("cancel", lang) +
+      BOLD_OFF +
+      SIZE_NORMAL,
+    ...tallLines(L, word("orderCancelled", lang)),
+    ...kitchenHead(
+      L,
+      lang,
+      params.orderNumber,
+      params.tableLabel,
+      params.orderType,
+    ),
   ];
   params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
   lines.push(
-    ...wrap(`${word('reason', lang)}: ${sanitize(params.reason)}`, L.width),
-    rule('=', L),
-    ...tallLines(L, word('doNotMake', lang)),
+    ...wrap(`${word("reason", lang)}: ${sanitize(params.reason)}`, L.width),
+    rule("=", L),
+    ...tallLines(L, word("doNotMake", lang)),
     KITCHEN_END,
   );
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 /// One side of a changed line: what the cook had, or what they make now.
@@ -1525,17 +1747,25 @@ export function amendChanges(
   portion?: { was?: string | null; now?: string | null },
 ): string[] {
   const out: string[] = [];
-  if (was.quantity !== now.quantity) out.push(`${word('qtyChange', lang)}: ${was.quantity} -> ${now.quantity}`);
-  const pw = portion?.was?.trim() || '';
-  const pn = portion?.now?.trim() || '';
-  if (pw !== pn) out.push(`${word('portionChange', lang)}: ${pw || word('none', lang)} -> ${pn || word('none', lang)}`);
-  const bare = (d: string) => d.replace(/^\+\s*/, '');
-  for (const d of was.details.filter((x) => !now.details.includes(x))) out.push(`${word('removed', lang)}: ${bare(d)}`);
-  for (const d of now.details.filter((x) => !was.details.includes(x))) out.push(`${word('added', lang)}: ${bare(d)}`);
-  const nw = (was.note ?? '').trim();
-  const nn = (now.note ?? '').trim();
+  if (was.quantity !== now.quantity)
+    out.push(`${word("qtyChange", lang)}: ${was.quantity} -> ${now.quantity}`);
+  const pw = portion?.was?.trim() || "";
+  const pn = portion?.now?.trim() || "";
+  if (pw !== pn)
+    out.push(
+      `${word("portionChange", lang)}: ${pw || word("none", lang)} -> ${pn || word("none", lang)}`,
+    );
+  const bare = (d: string) => d.replace(/^\+\s*/, "");
+  for (const d of was.details.filter((x) => !now.details.includes(x)))
+    out.push(`${word("removed", lang)}: ${bare(d)}`);
+  for (const d of now.details.filter((x) => !was.details.includes(x)))
+    out.push(`${word("added", lang)}: ${bare(d)}`);
+  const nw = (was.note ?? "").trim();
+  const nn = (now.note ?? "").trim();
   if (nw !== nn) {
-    out.push(`${word('comment', lang)}: ${nw ? `«${nw}»` : word('none', lang)} -> ${nn ? `«${nn}»` : word('none', lang)}`);
+    out.push(
+      `${word("comment", lang)}: ${nw ? `«${nw}»` : word("none", lang)} -> ${nn ? `«${nn}»` : word("none", lang)}`,
+    );
   }
   return out;
 }
@@ -1568,24 +1798,56 @@ export function buildAmendTicket(params: {
 }): string {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
-  const now: AmendSide = { name: params.itemName, quantity: params.nowQuantity, details: params.details, note: params.note };
+  const now: AmendSide = {
+    name: params.itemName,
+    quantity: params.nowQuantity,
+    details: params.details,
+    note: params.note,
+  };
   const was: AmendSide = params.was ?? { ...now, quantity: params.wasQuantity };
   const lines = [
-    START + ALIGN_LEFT + SIZE_BIG + BOLD_ON + word('changed', lang) + BOLD_OFF + SIZE_NORMAL,
-    ...kitchenHead(L, lang, params.orderNumber, params.tableLabel, params.orderType),
-    BOLD_ON + word('wasBlock', lang) + BOLD_OFF,
-    ...kitchenDish(L, { name: was.name, quantity: was.quantity, details: was.details, note: was.note }),
-    rule('-', L),
-    BOLD_ON + word('nowBlock', lang) + BOLD_OFF,
-    ...calloutLines(L, { name: now.name, quantity: now.quantity, details: now.details, note: now.note }),
+    START +
+      ALIGN_LEFT +
+      SIZE_BIG +
+      BOLD_ON +
+      word("changed", lang) +
+      BOLD_OFF +
+      SIZE_NORMAL,
+    ...kitchenHead(
+      L,
+      lang,
+      params.orderNumber,
+      params.tableLabel,
+      params.orderType,
+    ),
+    BOLD_ON + word("wasBlock", lang) + BOLD_OFF,
+    ...kitchenDish(L, {
+      name: was.name,
+      quantity: was.quantity,
+      details: was.details,
+      note: was.note,
+    }),
+    rule("-", L),
+    BOLD_ON + word("nowBlock", lang) + BOLD_OFF,
+    ...calloutLines(L, {
+      name: now.name,
+      quantity: now.quantity,
+      details: now.details,
+      note: now.note,
+    }),
   ];
   const changes = amendChanges(was, now, lang, params.portion);
   if (changes.length) {
-    lines.push(rule('-', L), BOLD_ON + word('whatChanged', lang) + BOLD_OFF);
-    for (const c of changes) for (const chunk of wrap(`* ${sanitize(c)}`, L.width)) lines.push(chunk);
+    lines.push(rule("-", L), BOLD_ON + word("whatChanged", lang) + BOLD_OFF);
+    for (const c of changes)
+      for (const chunk of wrap(`* ${sanitize(c)}`, L.width)) lines.push(chunk);
   }
-  lines.push(rule('=', L), ALIGN_CENTER + word('replaces', lang) + ALIGN_LEFT, KITCHEN_END);
-  return lines.join('\n');
+  lines.push(
+    rule("=", L),
+    ALIGN_CENTER + word("replaces", lang) + ALIGN_LEFT,
+    KITCHEN_END,
+  );
+  return lines.join("\n");
 }
 
 /// The guests got up and sat somewhere else.
@@ -1607,17 +1869,23 @@ export function buildMoveTicket(params: {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
   return [
-    START + ALIGN_CENTER + SIZE_BIG + BOLD_ON + word('moved', lang) + BOLD_OFF + SIZE_NORMAL,
+    START +
+      ALIGN_CENTER +
+      SIZE_BIG +
+      BOLD_ON +
+      word("moved", lang) +
+      BOLD_OFF +
+      SIZE_NORMAL,
     orderLine(params.orderNumber, lang),
     stamp(),
-    ALIGN_LEFT + rule('=', L),
-    word('takeTo', lang),
+    ALIGN_LEFT + rule("=", L),
+    word("takeTo", lang),
     SIZE_BIG + BOLD_ON + sanitize(params.toLabel) + BOLD_OFF + SIZE_NORMAL,
-    rule('-', L),
-    `(${word('from', lang)} ${sanitize(params.fromLabel)})`,
-    rule('=', L),
+    rule("-", L),
+    `(${word("from", lang)} ${sanitize(params.fromLabel)})`,
+    rule("=", L),
     KITCHEN_END,
-  ].join('\n');
+  ].join("\n");
 }
 
 /// What the test button prints: the paper this printer is set to, a ruler
@@ -1634,33 +1902,46 @@ export function buildTestPage(params: {
   const lang = params.lang;
   const L = layoutFor(params.paperWidth);
   const mm = L.width === NARROW_ROLL_WIDTH ? 58 : 80;
-  const ruler = Array.from({ length: L.width }, (_, i) => `${(i + 1) % 10}`).join('');
+  const ruler = Array.from(
+    { length: L.width },
+    (_, i) => `${(i + 1) % 10}`,
+  ).join("");
   const lines = [
-    START + ALIGN_CENTER + SIZE_TALL + BOLD_ON + word('testPrint', lang) + BOLD_OFF + SIZE_NORMAL,
+    START +
+      ALIGN_CENTER +
+      SIZE_TALL +
+      BOLD_ON +
+      word("testPrint", lang) +
+      BOLD_OFF +
+      SIZE_NORMAL,
     BOLD_ON + sanitize(params.printerName) + BOLD_OFF,
     stamp(),
-    `${word('paper', lang)}: ${mm} ${word('mm', lang)} - ${L.width} ${word('columns', lang)}`,
-    ALIGN_LEFT + rule('=', L),
+    `${word("paper", lang)}: ${mm} ${word("mm", lang)} - ${L.width} ${word("columns", lang)}`,
+    ALIGN_LEFT + rule("=", L),
     ruler,
     LINE_SPACING_TIGHT + kitchenTop(L),
     framed([
-      cell(word('qty', lang), L.kitchenCols[0], 'right'),
-      cell(word('item', lang), L.kitchenCols[1], 'left'),
+      cell(word("qty", lang), L.kitchenCols[0], "right"),
+      cell(word("item", lang), L.kitchenCols[1], "left"),
     ]),
-    frameRule(L.kitchenCols, '└', '┴', '┘'),
+    frameRule(L.kitchenCols, "└", "┴", "┘"),
     tableTop(L),
-    framed(L.cols.map((w, i) => cell(i === 0 ? 'ABC' : '0.00', w, i === 0 ? 'left' : 'right'))),
-    frameRule(L.cols, '└', '┴', '┘') + LINE_SPACING_DEFAULT,
+    framed(
+      L.cols.map((w, i) =>
+        cell(i === 0 ? "ABC" : "0.00", w, i === 0 ? "left" : "right"),
+      ),
+    ),
+    frameRule(L.cols, "└", "┴", "┘") + LINE_SPACING_DEFAULT,
     // Russian and Turkmen on lines of their own: a Zywell prints a line with
     // both on its Cyrillic page, Turkmen marks dropped, and the test page is
     // where a cafe checks that the Turkmen letters come out.
-    ...wrap('АБВГДЕЁЖЗ абвгдеёжз', L.width),
-    ...wrap('äňöşüýžç ÄŇÖŞÜÝŽÇ', L.width),
-    rule('=', L),
-    ...wrap(word('testFits', lang), L.width),
+    ...wrap("АБВГДЕЁЖЗ абвгдеёжз", L.width),
+    ...wrap("äňöşüýžç ÄŇÖŞÜÝŽÇ", L.width),
+    rule("=", L),
+    ...wrap(word("testFits", lang), L.width),
     KITCHEN_END,
   ];
-  return lines.join('\n');
+  return lines.join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,8 +2053,8 @@ export function composeReceipt(params: ReceiptParams): {
   const staff: string[] = [];
   const waiter = clean(params.waiterName);
   const cashier = clean(params.cashierName);
-  if (waiter) staff.push(`${word('waiter', lang)}: ${waiter}`);
-  if (cashier) staff.push(`${word('cashier', lang)}: ${cashier}`);
+  if (waiter) staff.push(`${word("waiter", lang)}: ${waiter}`);
+  if (cashier) staff.push(`${word("cashier", lang)}: ${cashier}`);
 
   header(
     sheet,
@@ -1787,40 +2068,52 @@ export function composeReceipt(params: ReceiptParams): {
   );
 
   if (params.deliveryAddress || params.customerPhone) {
-    sheet.add(null, BOLD_ON + word('deliveryTo', lang) + BOLD_OFF);
+    sheet.add(null, BOLD_ON + word("deliveryTo", lang) + BOLD_OFF);
     // Wrapped to the roll rather than truncated — half an address is worse
     // than no address.
-    if (params.deliveryAddress) sheet.add(null, ...wrap(sanitize(params.deliveryAddress), L.width));
+    if (params.deliveryAddress)
+      sheet.add(null, ...wrap(sanitize(params.deliveryAddress), L.width));
     if (params.customerPhone) {
-      sheet.add(null, BOLD_ON + `${word('phone', lang)}: ${sanitize(params.customerPhone)}` + BOLD_OFF);
+      sheet.add(
+        null,
+        BOLD_ON +
+          `${word("phone", lang)}: ${sanitize(params.customerPhone)}` +
+          BOLD_OFF,
+      );
     }
-    sheet.add(null, rule('-', L));
+    sheet.add(null, rule("-", L));
   }
 
-  sheet.add(null, LINE_SPACING_TIGHT + tableTop(L));
+  // Счёт за одно время игры блюд не содержит: таблицу для них не рисуем.
+  const hasItems = params.items.length > 0;
   sheet.add(
-    'tableHeader',
-    dress(
-      styleOf(design, 'tableHeader'),
-      framed(
-        L.priced
-          ? [
-              cell(word('item', lang), COLS[0], 'left'),
-              cell(word('qty', lang), COLS[1], 'right'),
-              cell(word('price', lang), COLS[2], 'right'),
-              cell(word('lineTotal', lang), COLS[3], 'right'),
-            ]
-          : [
-              cell(word('itemShort', lang), COLS[0], 'left'),
-              cell(word('qty', lang), COLS[1], 'right'),
-              cell(word('lineTotal', lang), COLS[2], 'right'),
-            ],
-      ),
-    ),
+    null,
+    LINE_SPACING_TIGHT + (hasItems ? tableTop(L) : summaryTop(L)),
   );
-  sheet.add(null, tableDivider(L));
+  if (hasItems)
+    sheet.add(
+      "tableHeader",
+      dress(
+        styleOf(design, "tableHeader"),
+        framed(
+          L.priced
+            ? [
+                cell(word("item", lang), COLS[0], "left"),
+                cell(word("qty", lang), COLS[1], "right"),
+                cell(word("price", lang), COLS[2], "right"),
+                cell(word("lineTotal", lang), COLS[3], "right"),
+              ]
+            : [
+                cell(word("itemShort", lang), COLS[0], "left"),
+                cell(word("qty", lang), COLS[1], "right"),
+                cell(word("lineTotal", lang), COLS[2], "right"),
+              ],
+        ),
+      ),
+    );
+  if (hasItems) sheet.add(null, tableDivider(L));
 
-  const itemStyle = styleOf(design, 'items');
+  const itemStyle = styleOf(design, "items");
   params.items.forEach((item, index) => {
     if (index > 0) sheet.add(null, tableDivider(L));
     for (const row of itemRows(
@@ -1830,21 +2123,24 @@ export function composeReceipt(params: ReceiptParams): {
       item.unitPrice,
       item.totalPrice,
     )) {
-      sheet.add('items', dress(itemStyle, row));
+      sheet.add("items", dress(itemStyle, row));
     }
     for (const detail of item.details) {
-      for (const row of detailRows(L, detail)) sheet.add('items', dress(itemStyle, row));
+      for (const row of detailRows(L, detail))
+        sheet.add("items", dress(itemStyle, row));
     }
     for (const off of item.discounts ?? []) {
       for (const row of discountRows(L, off.label, `-${off.amount}`)) {
-        sheet.add('items', dress(itemStyle, row));
+        sheet.add("items", dress(itemStyle, row));
       }
     }
   });
 
   // Each of these is a figure a guest checks on its own, so each gets its own
   // row of the table rather than sharing one open cell with the rest.
-  const summary: [string, string][] = [[word('subtotal', lang), params.subtotal]];
+  const summary: [string, string][] = hasItems
+    ? [[word("subtotal", lang), params.subtotal]]
+    : [];
   for (const line of discountLines({
     discountTotal: params.discountTotal,
     // The ledger holds every language the promotion had; the roll prints one.
@@ -1854,7 +2150,7 @@ export function composeReceipt(params: ReceiptParams): {
       ...p,
       nameSnapshot: named(p, lang),
     })),
-    plainLabel: word('discount', lang),
+    plainLabel: word("discount", lang),
   })) {
     summary.push([line.label, `-${line.amount}`]);
   }
@@ -1863,15 +2159,15 @@ export function composeReceipt(params: ReceiptParams): {
   // the food.
   if (Number(params.serviceCharge) > 0) {
     summary.push([
-      `${word('service', lang)} ${params.serviceChargePercent}%`,
+      `${word("service", lang)} ${params.serviceChargePercent}%`,
       params.serviceCharge,
     ]);
   }
   if (Number(params.deliveryFee ?? 0) > 0) {
-    summary.push([word('delivery', lang), params.deliveryFee!]);
+    summary.push([word("delivery", lang), params.deliveryFee!]);
   }
   if (Number(params.bookingFee ?? 0) > 0) {
-    summary.push([word('booking', lang), params.bookingFee!]);
+    summary.push([word("booking", lang), params.bookingFee!]);
   }
   // После платы за сервис и поездки: это тоже «сверх еды», и читается оно
   // в том же месте. Скидочная — со знаком минус, как строка акции выше.
@@ -1883,26 +2179,26 @@ export function composeReceipt(params: ReceiptParams): {
     ]);
   }
 
-  sheet.add(null, tableMergeRule(L));
-  const summaryStyle = styleOf(design, 'summary');
+  if (hasItems) sheet.add(null, tableMergeRule(L));
+  const summaryStyle = styleOf(design, "summary");
   summary.forEach(([label, amount], index) => {
     if (index > 0) sheet.add(null, summaryRule(L));
     for (const row of summaryRow(L, label, amount)) {
-      sheet.add('summary', dress(summaryStyle, row));
+      sheet.add("summary", dress(summaryStyle, row));
     }
   });
 
-  sheet.add(null, summaryRule(L));
+  if (hasItems || summary.length > 0) sheet.add(null, summaryRule(L));
   // The total stays inside the frame, so its size is the frame's to decide
   // and only its weight is the branch's. Which is the one a manager wants:
   // a bold total reads as shouting on a small bill.
-  const totalStyle = styleOf(design, 'total');
+  const totalStyle = styleOf(design, "total");
   for (const row of summaryRow(
     L,
-    word('total', lang),
+    word("total", lang),
     `${params.total} ${params.currency}`,
   )) {
-    sheet.add('total', dress(totalStyle, row));
+    sheet.add("total", dress(totalStyle, row));
   }
   sheet.add(null, tableBottom(L) + LINE_SPACING_DEFAULT);
 
@@ -1910,37 +2206,40 @@ export function composeReceipt(params: ReceiptParams): {
   // under the figures, above the QR and the sign-off. The order matches the
   // order the console lists them in, so what a manager reads on the screen
   // top to bottom is what comes off the roll top to bottom.
-  branchWords(sheet, design, 'bottom', L);
+  branchWords(sheet, design, "bottom", L);
 
   // A branch that has turned the QR off gets no QR even when the caller has
   // a URL to print — the setting is the branch's answer, not the caller's.
   if (params.qrUrl && (design?.showQr ?? true)) {
-    sheet.add(null, '');
+    sheet.add(null, "");
     sheet.add(null, ALIGN_CENTER + qrCommand(params.qrUrl));
-    sheet.add('qrCaption', dress(styleOf(design, 'qrCaption'), 'Skanla we bonus topla'));
+    sheet.add(
+      "qrCaption",
+      dress(styleOf(design, "qrCaption"), "Skanla we bonus topla"),
+    );
     sheet.add(null, ALIGN_LEFT);
   }
 
   // The branch's own sign-off replaces the built-in thank-you rather than
   // joining it: two closing lines read as a mistake.
   const closing = clean(design?.footer);
-  const footerStyle = styleOf(design, 'footer');
+  const footerStyle = styleOf(design, "footer");
   const chunks = closing
     ? wrap(closing, widthFor(footerStyle, L))
-    : [word('thanks', lang)];
+    : [word("thanks", lang)];
   chunks.forEach((chunk, index) => {
     // The align command rides on the first line of the sign-off. Pushed as
     // its own entry it becomes a blank line on the paper, which is how the
     // first draft printed an extra gap above every footer.
     sheet.add(
-      'footer',
-      dress(footerStyle, chunk, index === 0 ? ALIGN_CENTER : '') +
-        (index === chunks.length - 1 ? ALIGN_LEFT : ''),
+      "footer",
+      dress(footerStyle, chunk, index === 0 ? ALIGN_CENTER : "") +
+        (index === chunks.length - 1 ? ALIGN_LEFT : ""),
     );
   });
   sheet.add(null, FEED_AND_CUT);
 
-  return { ticket: sheet.lines.join('\n'), elements: sheet.elements };
+  return { ticket: sheet.lines.join("\n"), elements: sheet.elements };
 }
 
 export const buildReceipt = (params: ReceiptParams): string =>
@@ -1953,9 +2252,9 @@ export const buildReceipt = (params: ReceiptParams): string =>
 /// One line of the bill as the paper will carry it.
 export interface PreviewLine {
   text: string;
-  size: 'NORMAL' | 'TALL' | 'BIG';
+  size: "NORMAL" | "TALL" | "BIG";
   bold: boolean;
-  align: 'left' | 'center';
+  align: "left" | "center";
   /// A QR block, which has no text to show — the console draws a placeholder.
   qr?: boolean;
   /// Which block of the bill this line belongs to, or null for structure —
@@ -1977,50 +2276,75 @@ export function renderPreview(
 ): PreviewLine[] {
   const out: PreviewLine[] = [];
   let bold = false;
-  let align: 'left' | 'center' = 'left';
-  let size: PreviewLine['size'] = 'NORMAL';
+  let align: "left" | "center" = "left";
+  let size: PreviewLine["size"] = "NORMAL";
 
-  const rows = ticket.split('\n');
+  const rows = ticket.split("\n");
   for (let row = 0; row < rows.length; row++) {
     const raw = rows[row];
     const element = elements?.[row] ?? null;
-    let text = '';
+    let text = "";
     let qr = false;
     // The builder wraps a line in its styling and resets at the end —
     // `BOLD_ON + text + BOLD_OFF` — so reading the state after the line is
     // read is reading the reset. What the paper shows is the state while
     // the characters were going down, so that is what is captured.
     let lineBold: boolean | null = null;
-    let lineSize: PreviewLine['size'] | null = null;
-    let lineAlign: 'left' | 'center' | null = null;
+    let lineSize: PreviewLine["size"] | null = null;
+    let lineAlign: "left" | "center" | null = null;
 
     for (let i = 0; i < raw.length; i++) {
       const ch = raw[i];
 
       if (ch === ESC) {
         const cmd = raw[i + 1];
-        if (cmd === 'E') { bold = raw[i + 2] === '1'; i += 2; continue; }
-        if (cmd === 'a') { align = raw[i + 2] === '1' ? 'center' : 'left'; i += 2; continue; }
-        if (cmd === 't' || cmd === '3' || cmd === 'M') { i += 2; continue; }
-        if (cmd === 'd') { i += 2; continue; }
-        if (cmd === '@' || cmd === '2' || cmd === 'm') { i += 1; continue; }
+        if (cmd === "E") {
+          bold = raw[i + 2] === "1";
+          i += 2;
+          continue;
+        }
+        if (cmd === "a") {
+          align = raw[i + 2] === "1" ? "center" : "left";
+          i += 2;
+          continue;
+        }
+        if (cmd === "t" || cmd === "3" || cmd === "M") {
+          i += 2;
+          continue;
+        }
+        if (cmd === "d") {
+          i += 2;
+          continue;
+        }
+        if (cmd === "@" || cmd === "2" || cmd === "m") {
+          i += 1;
+          continue;
+        }
         i += 1;
         continue;
       }
 
-      if (ch === FS) { i += 1; continue; }
+      if (ch === FS) {
+        i += 1;
+        continue;
+      }
 
       if (ch === GS) {
-        if (raw[i + 1] === '!') {
+        if (raw[i + 1] === "!") {
           const n = raw.charCodeAt(i + 2);
-          size = n === 0x11 ? 'BIG' : n === 0x01 ? 'TALL' : 'NORMAL';
+          size = n === 0x11 ? "BIG" : n === 0x01 ? "TALL" : "NORMAL";
           i += 2;
           continue;
         }
         // `GS ( k` — the QR block. Its payload is binary and several
         // commands long, so the whole line is reported as a QR and nothing
         // of it is printed as text.
-        if (raw[i + 1] === '(') { qr = true; text = ''; i = raw.length; continue; }
+        if (raw[i + 1] === "(") {
+          qr = true;
+          text = "";
+          i = raw.length;
+          continue;
+        }
         i += 1;
         continue;
       }
@@ -2034,14 +2358,21 @@ export function renderPreview(
     }
 
     if (qr) {
-      out.push({ text: '', size: 'NORMAL', bold: false, align: 'center', qr: true, element });
+      out.push({
+        text: "",
+        size: "NORMAL",
+        bold: false,
+        align: "center",
+        qr: true,
+        element,
+      });
       continue;
     }
 
     // Centring is the printer's job, not the builder's, so the preview has
     // to do it too — otherwise every centred line shows up hard left.
     const shown = lineAlign ?? align;
-    const trimmed = shown === 'center' ? text.trim() : text;
+    const trimmed = shown === "center" ? text.trim() : text;
     out.push({
       text: trimmed,
       size: lineSize ?? size,
@@ -2051,7 +2382,11 @@ export function renderPreview(
     });
   }
 
-  while (out.length > 0 && out[out.length - 1].text === '' && !out[out.length - 1].qr) {
+  while (
+    out.length > 0 &&
+    out[out.length - 1].text === "" &&
+    !out[out.length - 1].qr
+  ) {
     out.pop();
   }
   return out;
@@ -2085,7 +2420,9 @@ const bit = (byte: number, n: number) => (byte & (1 << n)) !== 0;
 
 /// Decodes the four reply bytes. Bits 0, 1, 4 and 7 are fixed in every reply;
 /// the rest are the machine's actual condition.
-export function decodeStatus(bytes: number[]): Omit<PrinterStatus, 'reachable' | 'error'> {
+export function decodeStatus(
+  bytes: number[],
+): Omit<PrinterStatus, "reachable" | "error"> {
   if (bytes.length < 4) {
     return {
       statusKnown: false,
@@ -2133,11 +2470,13 @@ export function probeStatus(
     // A printer that opened the connection is reachable even if it answers no
     // status query — plenty do not support them, and the timeout is the only
     // way to find that out. Only a refused connection means unreachable.
-    socket.on('timeout', () => finish({ reachable: connected, ...decodeStatus(bytes) }));
-    socket.on('error', (err) =>
+    socket.on("timeout", () =>
+      finish({ reachable: connected, ...decodeStatus(bytes) }),
+    );
+    socket.on("error", (err) =>
       finish({ reachable: false, ...UNKNOWN, error: err.message }),
     );
-    socket.on('data', (chunk) => {
+    socket.on("data", (chunk) => {
       for (const byte of chunk) bytes.push(byte);
       if (bytes.length >= STATUS_QUERIES.length) {
         finish({ reachable: true, ...decodeStatus(bytes) });
@@ -2156,12 +2495,12 @@ export function probeStatus(
 /// stands in the way. Used to keep an order out of SENT_TO_KITCHEN when the
 /// paper it claims to be on does not exist.
 export function blockingFault(status: PrinterStatus): string | null {
-  if (!status.reachable) return status.error ?? 'unreachable';
+  if (!status.reachable) return status.error ?? "unreachable";
   if (!status.statusKnown) return null;
   // An open cover also reads as no paper, so name the cause, not the symptom.
-  if (status.coverOpen) return 'cover open';
-  if (status.paperOut) return 'out of paper';
-  if (!status.online) return 'offline';
+  if (status.coverOpen) return "cover open";
+  if (status.paperOut) return "out of paper";
+  if (!status.online) return "offline";
   return null;
 }
 
@@ -2194,13 +2533,15 @@ export function sendTicket(
     };
 
     socket.setTimeout(timeoutMs);
-    socket.on('timeout', () => finish({ success: false, error: 'timeout' }));
-    socket.on('error', (err) => {
+    socket.on("timeout", () => finish({ success: false, error: "timeout" }));
+    socket.on("error", (err) => {
       logger.warn(`Print to ${ip}:${port} failed: ${err.message}`);
       finish({ success: false, error: err.message });
     });
     socket.connect(port, ip, () => {
-      const payload = Buffer.isBuffer(ticket) ? ticket : encodeTicket(ticket, model);
+      const payload = Buffer.isBuffer(ticket)
+        ? ticket
+        : encodeTicket(ticket, model);
       socket.write(payload, (err) => {
         if (err) finish({ success: false, error: err.message });
         else finish({ success: true });
