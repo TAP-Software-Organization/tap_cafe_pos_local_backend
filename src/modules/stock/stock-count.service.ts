@@ -233,15 +233,28 @@ export class StockCountService {
     return this.listFor(branchId, allowed);
   }
 
-  private listFor(branchId: string, allowed: string[] | null) {
-    return this.prisma.stockCount.findMany({
+  private async listFor(branchId: string, allowed: string[] | null) {
+    const counts = await this.prisma.stockCount.findMany({
       // A count of the whole branch (no place) belongs to whoever may work
       // all of it; a narrowed person sees the counts of their own places.
       where: { branchId, ...(allowed ? { storagePlaceId: { in: allowed } } : {}) },
       orderBy: { countedAt: 'desc' },
       take: 50,
-      include: { storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } } },
+      include: {
+        storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } },
+        createdByUser: { select: { id: true, username: true, phone: true } },
+        postedByUser: { select: { id: true, username: true, phone: true } },
+        // Сколько строк разошлось — то, ради чего список и открывают
+        // (Расул, 15 дек 2026). Расхождение считается при проведении, у
+        // черновика его ещё нет: там это просто число вписанных строк.
+        lines: { select: { diffQty: true } },
+      },
     });
+    return counts.map(({ lines, ...count }) => ({
+      ...count,
+      typedLines: lines.length,
+      differences: lines.filter((l) => l.diffQty !== null && !l.diffQty.isZero()).length,
+    }));
   }
 
   // ---------------------------------------------------------------------
