@@ -17,6 +17,7 @@ import {
 } from '../realtime/order-events.service';
 import { RequestContext } from '../../common/types/request-context';
 import { KitchenScreensService } from '../realtime/kitchen-screens.service';
+import { appliesTo } from '../stock/recipe-order-types';
 import { detached } from '../../common/detached';
 import { CreateStationDto } from './dto/create-station.dto';
 import { UpdateStationDto } from './dto/update-station.dto';
@@ -1294,6 +1295,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
       include: {
         extras: true,
         comboSlots: { include: { options: { include: { extras: true } } } },
+        order: { select: { orderType: true } },
       },
     });
     if (!item) throw new NotFoundException('Line not found');
@@ -1353,6 +1355,9 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
     const lines = parts.flatMap((part) =>
       recipe
         .filter((l) => l.ownerKind === part.kind && l.ownerId === part.id)
+        // Коробка на карточке заказа в зал сбивала бы с толку: её туда не
+        // кладут, и склад её не спишет.
+        .filter((l) => appliesTo(l, item.order.orderType))
         .map((l) => {
           const product = byId.get(l.productId);
           return {

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { RECIPE_ORDER_TYPES, appliesTo } from './recipe-order-types';
 
 /**
  * What the kitchen can still make (card #115).
@@ -80,7 +81,7 @@ export class StockAvailabilityService {
         // broth is out, not when the bones are. Boiling a new pot is the
         // cook's job, not a conclusion the system may draw for them.
         where: { branchId, ownerKind: { in: ['DISH', 'EXTRA'] } },
-        select: { ownerKind: true, ownerId: true, productId: true, grossQty: true },
+        select: { ownerKind: true, ownerId: true, productId: true, grossQty: true, orderTypes: true },
       }),
     ]);
 
@@ -88,10 +89,19 @@ export class StockAvailabilityService {
       balances.map((b) => [b.productId, b._sum.qtyDelta ?? new Prisma.Decimal(0)]),
     );
 
+    // Out only when no kind of order can have it. With the pizza boxes gone
+    // the pizza is still served in the hall, and this answer is one for the
+    // whole menu — it does not know who is asking.
+    const stopped = new Map<string, Set<string>>();
     const short: Short = { dishes: new Set(), extras: new Set() };
     for (const line of lines) {
       const have = onHand.get(line.productId) ?? new Prisma.Decimal(0);
       if (have.gte(line.grossQty)) continue;
+      const key = `${line.ownerKind}:${line.ownerId}`;
+      const types = stopped.get(key) ?? new Set<string>();
+      for (const t of RECIPE_ORDER_TYPES) if (appliesTo(line, t)) types.add(t);
+      stopped.set(key, types);
+      if (types.size < RECIPE_ORDER_TYPES.length) continue;
       (line.ownerKind === 'EXTRA' ? short.extras : short.dishes).add(line.ownerId);
     }
 

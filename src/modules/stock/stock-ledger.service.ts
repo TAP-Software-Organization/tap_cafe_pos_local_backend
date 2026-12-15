@@ -3,6 +3,7 @@ import { $Enums, Prisma } from '@prisma/client';
 import { v5 as uuidv5 } from 'uuid';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { appliesTo } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
 
 /**
@@ -164,6 +165,7 @@ export class StockLedgerService {
         id: true,
         branchId: true,
         closedAt: true,
+        orderType: true,
         items: {
           where: { cancelledAt: null },
           select: {
@@ -231,7 +233,7 @@ export class StockLedgerService {
       items.push({
         id: item.id,
         name: item.nameSnapshot,
-        used: await this.consumed(tx, order.branchId, owners),
+        used: await this.consumed(tx, order.branchId, owners, order.orderType),
       });
     }
     return { branchId: order.branchId, closedAt: order.closedAt, items };
@@ -411,22 +413,28 @@ export class StockLedgerService {
    * Gross, not net: what leaves the shelf includes the trimmings. A recipe
    * line pointing at a semi-finished good stops there and is not expanded —
    * see saleDrafts.
+   *
+   * `orderType` leaves out the lines that are not for this kind of order: a
+   * pizza box goes with a delivery and stays on the shelf for the hall. A
+   * production has no order, so every line of it counts.
    */
   private async consumed(
     tx: Tx,
     branchId: string,
     owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[],
+    orderType: $Enums.OrderType | null = null,
   ): Promise<Map<string, Prisma.Decimal>> {
     const used = new Map<string, Prisma.Decimal>();
     if (!owners.length) return used;
 
     const lines = await tx.stockRecipeLine.findMany({
       where: { branchId, OR: owners.map((o) => ({ ownerKind: o.kind, ownerId: o.id })) },
-      select: { ownerKind: true, ownerId: true, productId: true, grossQty: true },
+      select: { ownerKind: true, ownerId: true, productId: true, grossQty: true, orderTypes: true },
     });
     for (const o of owners) {
       for (const l of lines) {
         if (l.ownerKind !== o.kind || l.ownerId !== o.id) continue;
+        if (orderType && !appliesTo(l, orderType)) continue;
         const add = l.grossQty.mul(o.times);
         used.set(l.productId, (used.get(l.productId) ?? new Prisma.Decimal(0)).add(add));
       }

@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
 import { StockAvailabilityService } from '../stock/stock-availability.service';
+import { orderTypesData } from '../stock/recipe-order-types';
 import { StockCatalogService } from '../stock/stock-catalog.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { imageUrl } from '../../common/utils/image-url';
@@ -385,6 +386,9 @@ export class MenuService {
       const nets = recipe?.length
         ? await this.catalog.netsFor(tx, ctx.branchId, 'DISH', null, recipe)
         : new Map();
+      const types: Map<string, string[]> = recipe?.length
+        ? await this.catalog.orderTypesFor(tx, ctx.branchId, 'DISH', null, recipe)
+        : new Map();
       for (const line of recipe ?? []) {
         await tx.stockRecipeLine.create({
           data: {
@@ -394,6 +398,7 @@ export class MenuService {
             productId: line.productId,
             grossQty: line.grossQty,
             netQty: nets.get(line.productId) ?? null,
+            ...orderTypesData(types.get(line.productId) ?? []),
           },
         });
       }

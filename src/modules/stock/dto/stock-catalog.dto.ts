@@ -2,9 +2,11 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayNotEmpty,
   IsArray,
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -15,6 +17,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { RECIPE_ORDER_TYPES, type RecipeOrderType } from '../recipe-order-types';
 
 /// The catalogue as the till writes it. Field for field the same shape the
 /// cafe admin sends to the cloud (`stock-admin.dto.ts` there): the two write
@@ -180,6 +183,20 @@ export class RecipeLineDto {
   @IsNumber()
   @Min(0)
   netQty?: number | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Which orders take this line off the shelf: a pizza box only for TAKEAWAY and DELIVERY. ' +
+      'Null: every type. Left out: the line keeps what it had. Ignored for a semi-finished good.',
+    enum: RECIPE_ORDER_TYPES,
+    isArray: true,
+    nullable: true,
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayNotEmpty()
+  @IsIn(RECIPE_ORDER_TYPES, { each: true })
+  orderTypes?: RecipeOrderType[] | null;
 }
 
 /** A whole recipe, replacing whatever the owner had. */

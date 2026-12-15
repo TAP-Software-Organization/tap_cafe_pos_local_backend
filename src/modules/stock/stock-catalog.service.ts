@@ -13,6 +13,7 @@ import {
   UpdateProductDto,
 } from './dto/stock-catalog.dto';
 import { resolveNet, wasteOf, yieldOf, type IncomingLine } from './recipe-net';
+import { costByOrderType, dearestCost, orderTypesData, resolveOrderTypes } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
 
 const ZERO = new Prisma.Decimal(0);
@@ -554,17 +555,23 @@ export class StockCatalogService {
       const unit = byId.get(l.productId)?.baseUnit;
       if (unit) yieldByUnit[unit] = yieldByUnit[unit].add(yieldOf(l));
     }
+    const lineCost = (l: (typeof lines)[number]) => (costs.get(l.productId) ?? ZERO).mul(l.grossQty);
+    const byType = costByOrderType(lines.map((l) => ({ orderTypes: l.orderTypes, cost: lineCost(l) })));
     return {
       ownerKind,
       ownerId,
       lines: lines.map((l) => ({
         ...l,
+        // Null: the line counts for every kind of order.
+        orderTypes: l.orderTypes?.length ? l.orderTypes : null,
         wastePercent: wasteOf(l),
         product: byId.get(l.productId) ?? null,
         // Себестоимость — по брутто: платят за то, что сняли с полки.
-        cost: (costs.get(l.productId) ?? ZERO).mul(l.grossQty),
+        cost: lineCost(l),
       })),
-      cost: lines.reduce((sum, l) => sum.add((costs.get(l.productId) ?? ZERO).mul(l.grossQty)), ZERO),
+      // The dearest kind of order; the breakdown is beside it.
+      cost: dearestCost(byType),
+      costByOrderType: byType,
       yield: {
         grams: yieldByUnit.G.add(yieldByUnit.ML),
         pieces: yieldByUnit.PCS,
@@ -605,6 +612,7 @@ export class StockCatalogService {
 
     await this.prisma.$transaction(async (tx) => {
       const nets = await this.netsFor(tx, branchId, dto.ownerKind, dto.ownerId, dto.lines);
+      const types = await this.orderTypesFor(tx, branchId, dto.ownerKind, dto.ownerId, dto.lines);
       await tx.stockRecipeLine.deleteMany({
         where: { branchId, ownerKind: dto.ownerKind, ownerId: dto.ownerId },
       });
@@ -617,6 +625,7 @@ export class StockCatalogService {
             productId: line.productId,
             grossQty: line.grossQty,
             netQty: nets.get(line.productId) ?? null,
+            ...orderTypesData(types.get(line.productId) ?? []),
           },
         });
       }
@@ -654,6 +663,35 @@ export class StockCatalogService {
     const waste = new Map(products.map((p) => [p.id, p.wastePercent]));
     return new Map(
       lines.map((l) => [l.productId, resolveNet(l, before.get(l.productId), waste.get(l.productId))]),
+    );
+  }
+
+  /**
+   * Which orders each line of a recipe is saved for (see recipe-order-types.ts).
+   *
+   * Read before the old lines are deleted, like the nets: a client that has
+   * never heard of order types must not wipe them by saving a quantity. A
+   * semi-finished good is made by the cook and not by an order, so its lines
+   * always count.
+   */
+  async orderTypesFor(
+    tx: Prisma.TransactionClient,
+    branchId: string,
+    ownerKind: string,
+    ownerId: string | null,
+    lines: RecipeLineDto[],
+  ): Promise<Map<string, string[]>> {
+    if (ownerKind === 'PRODUCT') return new Map();
+    const previous =
+      ownerId && lines.some((l) => l.orderTypes === undefined)
+        ? await tx.stockRecipeLine.findMany({
+            where: { branchId, ownerKind: ownerKind as $Enums.StockRecipeOwner, ownerId },
+            select: { productId: true, orderTypes: true },
+          })
+        : [];
+    const before = new Map(previous.map((l) => [l.productId, l.orderTypes]));
+    return new Map(
+      lines.map((l) => [l.productId, resolveOrderTypes(l.orderTypes, before.get(l.productId))]),
     );
   }
 
