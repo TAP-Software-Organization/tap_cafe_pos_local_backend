@@ -213,6 +213,21 @@ describe('who may work which warehouse', () => {
     const peek = await as(request(server()).get(`/stock/counts/${theirs.body.id}`), barman);
     expect(peek.status).toBe(403);
 
+    // В историю попадают только проведённые листы, и только своих мест:
+    // чужой склад барману не виден и здесь.
+    await as(request(server()).patch(`/stock/counts/${mine.body.id}`), barman)
+      .send({ lines: [{ productId: rice, countedQty: 1, reason: 'SHRINKAGE' }] })
+      .expect(200);
+    await as(request(server()).post(`/stock/counts/${mine.body.id}/post`), barman).expect(
+      201,
+    );
+    await as(request(server()).patch(`/stock/counts/${theirs.body.id}`), anyone)
+      .send({ lines: [{ productId: rice, countedQty: 1, reason: 'SHRINKAGE' }] })
+      .expect(200);
+    await as(request(server()).post(`/stock/counts/${theirs.body.id}/post`), anyone).expect(
+      201,
+    );
+
     const list = await as(request(server()).get('/stock/counts'), barman).expect(200);
     expect(list.body.map((c: { id: string }) => c.id)).toEqual([mine.body.id]);
   });

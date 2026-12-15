@@ -28,6 +28,11 @@ import { StockLedgerService } from './stock-ledger.service';
  * 3. **Every correction says why.** Without a reason a count just overwrites
  *    a number, and the cafe learns nothing from having walked round.
  */
+/// Сколько живёт незаконченный лист. Считают ночью, после закрытия смены
+/// (Расул, 16 дек 2026), и за одну ночь лист закрывают; к следующему вечеру
+/// книга ушла вперёд, и мерить сегодняшнюю полку по вчерашней отметке нельзя.
+const RESUME_WINDOW_MS = 12 * 60 * 60 * 1000;
+
 @Injectable()
 export class StockCountService {
   constructor(
@@ -66,6 +71,30 @@ export class StockCountService {
         )?.id ?? null)
       : null;
     if (dto.storagePlaceId && !placeId) throw new NotFoundException('Storage place not found');
+
+    // Лист, уже открытый на этом месте, продолжается, а не заводится заново:
+    // иначе каждое нажатие кнопки и каждое переключение места плодит
+    // брошенный черновик (у «Алтын Бильярда» их набралось 34 за вечер).
+    // Отметка времени у него своя, прежняя, — расхождение так и считается от
+    // момента, когда человек пошёл считать.
+    //
+    // Лист живёт до конца ночи: считают после закрытия смены, и считают
+    // долго — полторы сотни позиций руками. Если касса закрылась или
+    // перезапустилась, человек возвращается к своим числам, а не начинает
+    // заново. Вчерашний лист не подхватываем: за день книга ушла вперёд.
+    const resumable = await this.prisma.stockCount.findFirst({
+      where: {
+        branchId: ctx.branchId,
+        storagePlaceId: placeId,
+        status: 'DRAFT',
+        countedAt: { gt: new Date(at.getTime() - RESUME_WINDOW_MS) },
+      },
+      orderBy: { countedAt: 'desc' },
+    });
+    // Продолжение отдаётся тем же путём, что и открытие по ссылке: с уже
+    // вписанными числами и причинами, иначе человек увидит пустой лист и
+    // перепишет свою же работу.
+    if (resumable) return this.get(ctx, resumable.id);
 
     const count = await this.prisma.stockCount.create({
       data: {
@@ -237,7 +266,14 @@ export class StockCountService {
     const counts = await this.prisma.stockCount.findMany({
       // A count of the whole branch (no place) belongs to whoever may work
       // all of it; a narrowed person sees the counts of their own places.
-      where: { branchId, ...(allowed ? { storagePlaceId: { in: allowed } } : {}) },
+      // Только проведённые: история — запись о том, что случилось, а не о
+      // том, что кто-то открыл лист и бросил (Расул, 16 дек 2026). Открытый
+      // лист возвращается сам, когда инвентаризацию открывают снова.
+      where: {
+        branchId,
+        status: 'POSTED',
+        ...(allowed ? { storagePlaceId: { in: allowed } } : {}),
+      },
       orderBy: { countedAt: 'desc' },
       take: 50,
       include: {

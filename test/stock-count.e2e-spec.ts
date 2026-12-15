@@ -281,14 +281,69 @@ describe('a stocktake', () => {
       expect(res.body[0].differences).toBe(0);
     });
 
-    it('черновик ещё ничего не разошёл — он просто в списке', async () => {
-      const sheet = await start();
+    it('незаконченный лист в историю не попадает', async () => {
+      // История — запись о том, что случилось. Открытых и брошенных листов в
+      // ней быть не должно: за вечер их набирается десятками.
+      await start();
 
       const res = await as(request(server()).get('/stock/counts')).expect(200);
 
-      expect(res.body[0].id).toBe(sheet.id);
-      expect(res.body[0].status).toBe('DRAFT');
-      expect(res.body[0].differences).toBe(0);
+      expect(res.body).toHaveLength(0);
+    });
+  });
+
+  describe('повторное открытие', () => {
+    it('продолжает уже открытый лист, а не заводит новый', async () => {
+      const first = await start();
+      await save(first.id, [{ productId: riceId, countedQty: 42 }]).expect(200);
+
+      const again = await start();
+
+      expect(again.id).toBe(first.id);
+      expect(await fixture.prisma.stockCount.count()).toBe(1);
+      // Вписанное возвращается: человек продолжает считать с того же места.
+      const line = again.lines.find(
+        (l: { productId: string }) => l.productId === riceId,
+      );
+      expect(Number(line.countedQty)).toBe(42);
+    });
+
+    it('у продолженного листа своя прежняя отметка времени', async () => {
+      // От неё считается расхождение. Ночью, после закрытия смены, полка
+      // стоит на месте, но приход прошлого дня мог быть вбит задним числом —
+      // отметка держит лист на том, что книга говорила в начале счёта.
+      const first = await start();
+      const again = await start();
+
+      expect(new Date(again.countedAt).getTime()).toBe(
+        new Date(first.countedAt).getTime(),
+      );
+    });
+
+    it('вчерашний лист не подхватывается', async () => {
+      const stale = await start();
+      await fixture.prisma.stockCount.update({
+        where: { id: stale.id },
+        data: { countedAt: new Date(Date.now() - 20 * 60 * 60 * 1000) },
+      });
+
+      const fresh = await start();
+
+      expect(fresh.id).not.toBe(stale.id);
+    });
+
+    it('проведённый лист не продолжается — открывается новый', async () => {
+      await arrived(50000, 200);
+      const done = await start();
+      await save(done.id, [{ productId: riceId, countedQty: 50000 }]).expect(
+        200,
+      );
+      await post(done.id).expect(201);
+
+      const next = await start();
+
+      expect(next.id).not.toBe(done.id);
+      expect(next.status).toBe('DRAFT');
     });
   });
 });
