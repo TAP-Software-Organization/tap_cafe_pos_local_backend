@@ -171,11 +171,18 @@ export class ProfitService {
               SELECT m.* FROM stock_movements m
               WHERE m.branch_id = ANY(${ids}::uuid[]) AND m.occurred_at >= ${start} AND m.occurred_at < ${end}
                 AND m.reason IN ('SALE', 'SALE_RETURN', 'WASTE', 'COUNT_ADJ')
+                -- The restart of the books is not a loss.
+                AND NOT EXISTS (
+                  SELECT 1 FROM stock_products p
+                  WHERE p.id = m.product_id AND p.cost_from = m.occurred_at AND m.reason = 'COUNT_ADJ'
+                )
             ),
             avg AS (
               SELECT a.product_id, SUM(a.value_delta) / NULLIF(SUM(a.qty_delta), 0) AS cost
               FROM stock_movements a
+              JOIN stock_products p ON p.id = a.product_id
               WHERE a.branch_id = ANY(${ids}::uuid[]) AND a.qty_delta > 0
+                AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
                 AND a.product_id IN (SELECT DISTINCT product_id FROM moved)
               GROUP BY a.product_id
             ),
@@ -200,8 +207,9 @@ export class ProfitService {
             WHERE m.branch_id = ANY(${ids}::uuid[]) AND m.occurred_at >= ${start} AND m.occurred_at < ${end}
               AND m.reason = 'SALE' AND m.value_delta = 0
               AND NOT EXISTS (
-                SELECT 1 FROM stock_movements a
+                SELECT 1 FROM stock_movements a JOIN stock_products p ON p.id = a.product_id
                 WHERE a.branch_id = m.branch_id AND a.product_id = m.product_id AND a.qty_delta > 0 AND a.value_delta > 0
+                  AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
               )`,
       this.prisma.$queryRaw<{ categoryId: string; month: string; paidOn: string; accrual: boolean; amount: string }[]>`
         SELECT e.category_id::text AS "categoryId", to_char(e.period_month, 'YYYY-MM-DD') AS month,
@@ -376,12 +384,18 @@ export class ProfitService {
           JOIN stock_movements m ON m.branch_id = s.branch_id
             AND m.occurred_at >= s.opened_at AND m.occurred_at <= COALESCE(s.closed_at, now())
             AND m.reason IN ('SALE', 'SALE_RETURN', 'WASTE', 'COUNT_ADJ')
+            AND NOT EXISTS (
+              SELECT 1 FROM stock_products p
+              WHERE p.id = m.product_id AND p.cost_from = m.occurred_at AND m.reason = 'COUNT_ADJ'
+            )
           WHERE s.id = ANY(${list}::uuid[])
         ),
         avg AS (
           SELECT a.product_id, SUM(a.value_delta) / NULLIF(SUM(a.qty_delta), 0) AS cost
           FROM stock_movements a
+          JOIN stock_products p ON p.id = a.product_id
           WHERE a.branch_id = ANY(${ids}::uuid[]) AND a.qty_delta > 0
+            AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
             AND a.product_id IN (SELECT DISTINCT product_id FROM moved)
           GROUP BY a.product_id
         ),

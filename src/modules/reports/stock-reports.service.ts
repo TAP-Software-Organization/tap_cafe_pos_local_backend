@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { $Enums, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { pricedArrivals } from '../stock/priced-arrivals';
 
 const ZERO = new Prisma.Decimal(0);
 
@@ -282,7 +283,7 @@ export class StockReportsService {
   private async averageCosts(branchId: string): Promise<Map<string, Prisma.Decimal>> {
     const rows = await this.prisma.stockMovement.groupBy({
       by: ['productId'],
-      where: { branchId, qtyDelta: { gt: 0 } },
+      where: { branchId, ...(await pricedArrivals(this.prisma, { branchId })) },
       _sum: { qtyDelta: true, valueDelta: true },
     });
     const out = new Map<string, Prisma.Decimal>();

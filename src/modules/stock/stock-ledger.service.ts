@@ -6,6 +6,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { PrepRecipe, spendWithPrepFloor } from './prep-floor';
 import { appliesTo } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
+import { pricedArrivals } from './priced-arrivals';
 
 /**
  * Fixed namespace for movement ids. Any constant uuid does, as long as it
@@ -468,7 +469,7 @@ export class StockLedgerService {
    */
   async averageCost(tx: Tx, productId: string): Promise<Prisma.Decimal> {
     const agg = await tx.stockMovement.aggregate({
-      where: { productId, qtyDelta: { gt: 0 } },
+      where: { productId, ...(await pricedArrivals(tx, { id: productId })) },
       _sum: { qtyDelta: true, valueDelta: true },
     });
     const qty = agg._sum.qtyDelta ?? new Prisma.Decimal(0);

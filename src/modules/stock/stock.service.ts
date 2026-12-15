@@ -11,6 +11,7 @@ import { MovementQueryDto } from './dto/stock-movements.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
 import { StockAccessService } from './stock-access.service';
 import { StockLedgerService } from './stock-ledger.service';
+import { pricedArrivals } from './priced-arrivals';
 
 /// What the production screen asks for and what it posts back.
 @Injectable()
@@ -130,12 +131,14 @@ export class StockService {
       // 30 m. / кг» beside the price box (Rasul, 5 Dec 2026). A free arrival
       // is not a price and is skipped.
       this.prisma.$queryRaw<{ productId: string; qty: Prisma.Decimal; value: Prisma.Decimal; at: Date }[]>`
-        SELECT DISTINCT ON (product_id)
-               product_id AS "productId", qty_delta AS qty, value_delta AS value, occurred_at AS at
-          FROM stock_movements
-         WHERE branch_id = ${branchId}::uuid
-           AND reason = 'PURCHASE' AND qty_delta > 0 AND value_delta > 0
-         ORDER BY product_id, occurred_at DESC, created_at DESC`,
+        SELECT DISTINCT ON (m.product_id)
+               m.product_id AS "productId", m.qty_delta AS qty, m.value_delta AS value, m.occurred_at AS at
+          FROM stock_movements m
+          JOIN stock_products p ON p.id = m.product_id
+         WHERE m.branch_id = ${branchId}::uuid
+           AND m.reason = 'PURCHASE' AND m.qty_delta > 0 AND m.value_delta > 0
+           AND (p.cost_from IS NULL OR m.occurred_at > p.cost_from)
+         ORDER BY m.product_id, m.occurred_at DESC, m.created_at DESC`,
     ]);
     const onHand = new Map(sums.map((s) => [s.productId, s._sum.qtyDelta ?? new Prisma.Decimal(0)]));
     const last = new Map(
@@ -300,6 +303,7 @@ export class StockService {
     // is not shown the store room's rice, and the arithmetic behind the number
     // is the same sum over the same ledger, narrowed by place.
     const place = await this.access.placeFilter(ctx.userId, branchId);
+    const priced = await pricedArrivals(this.prisma, { branchId });
     const [products, sums, costs] = await Promise.all([
       this.prisma.stockProduct.findMany({
         where: { branchId, isActive: true },
@@ -320,7 +324,7 @@ export class StockService {
       }),
       this.prisma.stockMovement.groupBy({
         by: ['productId'],
-        where: { branchId, qtyDelta: { gt: 0 }, ...place },
+        where: { branchId, ...priced, ...place },
         _sum: { qtyDelta: true, valueDelta: true },
       }),
     ]);
