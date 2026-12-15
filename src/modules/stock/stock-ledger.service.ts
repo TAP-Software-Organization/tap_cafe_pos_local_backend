@@ -43,6 +43,8 @@ export function movementId(d: Pick<MovementDraft, 'sourceKind' | 'sourceId' | 's
 /** Which revision of a line a sale and its undo are. */
 export const SALE_SEQ = 0;
 export const RETURN_SEQ = 1;
+/** From here up: corrections of a sale whose order changed its type. */
+export const RETYPE_SEQ = 2;
 
 type Tx = Prisma.TransactionClient;
 
@@ -206,7 +208,7 @@ export class StockLedgerService {
       ).map((r) => r.ownerId),
     );
 
-    const items: { id: string; name: string; used: Map<string, Prisma.Decimal> }[] = [];
+    const items: { id: string; name: string; used: Map<string, Prisma.Decimal>; typed: Set<string> }[] = [];
     for (const item of order.items) {
       // Everything one line of the order consumes, as (owner, multiplier).
       const owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[] = [];
@@ -230,13 +232,72 @@ export class StockLedgerService {
           }
         }
       }
+      const typed = new Set<string>();
       items.push({
         id: item.id,
         name: item.nameSnapshot,
-        used: await this.consumed(tx, order.branchId, owners, order.orderType),
+        used: await this.consumed(tx, order.branchId, owners, order.orderType, typed),
+        typed,
       });
     }
     return { branchId: order.branchId, closedAt: order.closedAt, items };
+  }
+
+  /**
+   * What a second close has to correct.
+   *
+   * A bill is closed as takeaway, the payment is voided, the order moves to a
+   * table and is paid again. The sale's ids are the same, so writing it again
+   * changes nothing — and the pizza box the first close took would stay gone
+   * although the pizza went out on a plate. So for the products whose recipe
+   * line depends on the order type, the difference between what the ledger
+   * says and what this type uses is written as a row of its own.
+   *
+   * Only those products: an ingredient every order uses keeps the first
+   * close's answer, as it always did. Nothing to correct writes nothing, so
+   * a retried close is still harmless.
+   */
+  private async retypeDrafts(tx: Tx, orderId: string): Promise<MovementDraft[]> {
+    const usage = await this.orderUsage(tx, orderId);
+    const typed = usage?.items.filter((i) => i.typed.size) ?? [];
+    if (!usage || !typed.length) return [];
+
+    const rows = await tx.stockMovement.findMany({
+      where: { sourceKind: 'ORDER_ITEM', sourceId: { in: typed.map((i) => i.id) } },
+      orderBy: { sourceSeq: 'asc' },
+      select: { sourceId: true, productId: true, storagePlaceId: true, qtyDelta: true, sourceSeq: true },
+    });
+    const drafts: MovementDraft[] = [];
+    for (const item of typed) {
+      const ofItem = rows.filter((r) => r.sourceId === item.id);
+      // Never sold: the first close writes it whole.
+      if (!ofItem.length) continue;
+      for (const productId of item.typed) {
+        const own = ofItem.filter((r) => r.productId === productId);
+        // Not taken before: the sale itself adds it.
+        if (!own.length) continue;
+        const net = own.reduce((sum, r) => sum.add(r.qtyDelta), new Prisma.Decimal(0));
+        const delta = (item.used.get(productId) ?? new Prisma.Decimal(0)).negated().sub(net);
+        if (delta.isZero()) continue;
+        const back = delta.gt(0);
+        drafts.push({
+          productId,
+          storagePlaceId: own[0].storagePlaceId,
+          qtyDelta: delta,
+          // A row that adds stock without a value makes the product cheaper on
+          // average, so what comes back comes back at its price.
+          ...(back
+            ? { valueDelta: delta.mul(await this.averageCost(tx, productId)).toDecimalPlaces(2) }
+            : {}),
+          reason: back ? 'SALE_RETURN' : 'SALE',
+          sourceKind: 'ORDER_ITEM',
+          sourceId: item.id,
+          sourceSeq: Math.max(RETYPE_SEQ, own[own.length - 1].sourceSeq + 1),
+          occurredAt: usage.closedAt ?? new Date(),
+        });
+      }
+    }
+    return drafts;
   }
 
   /**
@@ -261,10 +322,19 @@ export class StockLedgerService {
     ).map((i) => i.id);
     if (!neverCooked.length) return [];
     const sold = await tx.stockMovement.findMany({
-      where: { sourceKind: 'ORDER_ITEM', sourceSeq: SALE_SEQ, sourceId: { in: neverCooked } },
+      // Everything but the return itself: a sale may have been corrected since
+      // (retypeDrafts), and only what is still off the shelf goes back.
+      where: { sourceKind: 'ORDER_ITEM', sourceSeq: { not: RETURN_SEQ }, sourceId: { in: neverCooked } },
+      orderBy: { sourceSeq: 'asc' },
       select: { productId: true, storagePlaceId: true, qtyDelta: true, sourceId: true },
     });
-    return sold.map((m) => ({
+    const net = new Map<string, (typeof sold)[number]>();
+    for (const m of sold) {
+      const key = `${m.sourceId}:${m.productId}`;
+      const seen = net.get(key);
+      net.set(key, seen ? { ...seen, qtyDelta: seen.qtyDelta.add(m.qtyDelta) } : m);
+    }
+    return [...net.values()].map((m) => ({
       productId: m.productId,
       storagePlaceId: m.storagePlaceId,
       qtyDelta: m.qtyDelta.negated(),
@@ -278,7 +348,8 @@ export class StockLedgerService {
 
   /** Deduct an order's lines. Safe to call again: the ids are the same. */
   async deductForOrder(tx: Tx, orderId: string): Promise<number> {
-    const drafts = await this.saleDrafts(tx, orderId);
+    // Corrections first: they compare with what was written before this close.
+    const drafts = [...(await this.retypeDrafts(tx, orderId)), ...(await this.saleDrafts(tx, orderId))];
     if (!drafts.length) return 0;
     const branchId = (await tx.order.findUniqueOrThrow({ where: { id: orderId }, select: { branchId: true } })).branchId;
     const n = await this.record(tx, branchId, drafts);
@@ -417,12 +488,16 @@ export class StockLedgerService {
    * `orderType` leaves out the lines that are not for this kind of order: a
    * pizza box goes with a delivery and stays on the shelf for the hall. A
    * production has no order, so every line of it counts.
+   *
+   * `typed` collects the products that have such a line, whether or not this
+   * order uses it.
    */
   private async consumed(
     tx: Tx,
     branchId: string,
     owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[],
     orderType: $Enums.OrderType | null = null,
+    typed?: Set<string>,
   ): Promise<Map<string, Prisma.Decimal>> {
     const used = new Map<string, Prisma.Decimal>();
     if (!owners.length) return used;
@@ -434,6 +509,7 @@ export class StockLedgerService {
     for (const o of owners) {
       for (const l of lines) {
         if (l.ownerKind !== o.kind || l.ownerId !== o.id) continue;
+        if (l.orderTypes.length) typed?.add(l.productId);
         if (orderType && !appliesTo(l, orderType)) continue;
         const add = l.grossQty.mul(o.times);
         used.set(l.productId, (used.get(l.productId) ?? new Prisma.Decimal(0)).add(add));

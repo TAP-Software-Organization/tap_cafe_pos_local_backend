@@ -93,7 +93,7 @@ describe('типы заказа у строки техкарты', () => {
   /** Что ушло с полки: продукт → сколько. */
   const gone = async () => {
     const rows = await fixture.prisma.stockMovement.findMany({
-      where: { productId: { in: [doughId, boxId] }, reason: 'SALE' },
+      where: { productId: { in: [doughId, boxId] }, reason: { in: ['SALE', 'SALE_RETURN'] } },
     });
     const sum = (id: string) =>
       rows.filter((r) => r.productId === id).reduce((s, r) => s - Number(r.qtyDelta), 0);
@@ -146,6 +146,88 @@ describe('типы заказа у строки техкарты', () => {
         .send({ type: 'CASH', amount: total, givenAmount: total })
         .expect(201);
       expect((await gone()).box).toBe(1);
+    });
+
+    describe('оплату отменили, тип заказа сменили, оплатили снова', () => {
+      const pay = async (id: string) => {
+        const { total } = await fixture.prisma.order.findUniqueOrThrow({ where: { id } });
+        await as(request(server()).post(`/orders/${id}/payments`))
+          .send({ type: 'CASH', amount: Number(total), givenAmount: Number(total) })
+          .expect(201);
+      };
+      const unpay = async (id: string) => {
+        const p = await fixture.prisma.orderPayment.findFirstOrThrow({ where: { orderId: id, status: 'CAPTURED' } });
+        await as(request(server()).post(`/payments/${p.id}/void`)).expect((r) => expect(r.status).toBeLessThan(300));
+        expect((await fixture.prisma.order.findUniqueOrThrow({ where: { id } })).orderStatus).not.toBe('CLOSED');
+      };
+      const retype = (id: string, orderType: 'TAKEAWAY' | 'STAFF') =>
+        fixture.prisma.order.update({ where: { id }, data: { orderType } });
+
+      beforeEach(async () => {
+        // Отмену оплаты делает тот, у кого есть на неё право.
+        const { roleId } = world.cashierCtx;
+        const permission = await fixture.prisma.permission.upsert({
+          where: { name: 'payments.void' },
+          update: {},
+          create: { name: 'payments.void', groupName: 'payments' },
+        });
+        await fixture.prisma.rolePermission.createMany({
+          data: [{ roleId, permissionId: permission.id }],
+          skipDuplicates: true,
+        });
+        await pizza();
+      });
+
+      it('коробка возвращается, уходит и возвращается вслед за типом', async () => {
+        const o = await order('TAKEAWAY', 2);
+        await pay(o.id);
+        expect(await gone()).toEqual({ dough: 600, box: 2 });
+        for (const [type, box] of [['STAFF', 0], ['TAKEAWAY', 2], ['STAFF', 0]] as const) {
+          await unpay(o.id);
+          await retype(o.id, type);
+          await pay(o.id);
+          expect(await gone()).toEqual({ dough: 600, box });
+        }
+      });
+
+      it('повтор закрытия ничего не добавляет', async () => {
+        const o = await order('TAKEAWAY');
+        await pay(o.id);
+        await unpay(o.id);
+        await retype(o.id, 'STAFF');
+        await pay(o.id);
+        expect(await fixture.app.get(StockLedgerService).deductForOrder(fixture.prisma, o.id)).toBe(0);
+        expect(await gone()).toEqual({ dough: 300, box: 0 });
+      });
+
+      it('отмена возвращает только то, что ещё не вернулось', async () => {
+        const o = await order('TAKEAWAY');
+        await pay(o.id);
+        await unpay(o.id);
+        await retype(o.id, 'STAFF');
+        await pay(o.id);
+        await fixture.prisma.orderItem.updateMany({ where: { orderId: o.id }, data: { printedAt: null } });
+        const ledger = fixture.app.get(StockLedgerService);
+        await ledger.returnForOrder(fixture.prisma, o.id);
+        await ledger.returnForOrder(fixture.prisma, o.id);
+        expect(await gone()).toEqual({ dough: 0, box: 0 });
+      });
+
+      it('вернувшаяся коробка не удешевляет остальные', async () => {
+        await fixture.prisma.stockMovement.create({
+          data: {
+            id: crypto.randomUUID(), branchId: world.branchId, storagePlaceId: placeId, productId: boxId,
+            qtyDelta: 10, valueDelta: 15, reason: 'PURCHASE', sourceKind: 'PURCHASE_LINE',
+            sourceId: crypto.randomUUID(), occurredAt: new Date(),
+          },
+        });
+        const o = await order('TAKEAWAY', 2);
+        await pay(o.id);
+        await unpay(o.id);
+        await retype(o.id, 'STAFF');
+        await pay(o.id);
+        expect(Number(await fixture.app.get(StockLedgerService).averageCost(fixture.prisma, boxId))).toBe(1.5);
+      });
     });
 
     it('добавка живёт по тому же правилу', async () => {
