@@ -176,6 +176,55 @@ export class StockService {
    * makes average cost a question to the ledger rather than a number somebody
    * maintains.
    */
+  /**
+   * Приходы этого филиала, свежие сверху — последние пятьдесят.
+   *
+   * Накладная — бумага поставщика, превращённая в остаток и в цену: из неё
+   * считается себестоимость каждого блюда. Поэтому её надо уметь открыть и
+   * перечитать — чья машина привезла, по какой цене, кто принял (Расул,
+   * 16 дек 2026). Узкий кладовщик видит приходы только своих мест.
+   */
+  async invoices(ctx: RequestContext) {
+    const allowed = await this.access.placesFor(ctx.userId, ctx.branchId);
+    const rows = await this.prisma.supplyInvoice.findMany({
+      where: {
+        branchId: ctx.branchId,
+        ...(allowed ? { storagePlaceId: { in: allowed } } : {}),
+      },
+      orderBy: { receivedAt: 'desc' },
+      take: 50,
+      include: {
+        supplier: { select: { id: true, name: true } },
+        storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } },
+        createdByUser: { select: { id: true, username: true, phone: true } },
+        _count: { select: { lines: true } },
+      },
+    });
+    return rows.map(({ _count, ...invoice }) => ({ ...invoice, lines: _count.lines }));
+  }
+
+  /** Одна накладная со строками: что привезли, сколько и почём. */
+  async invoice(ctx: RequestContext, id: string) {
+    const invoice = await this.prisma.supplyInvoice.findFirst({
+      where: { id, branchId: ctx.branchId },
+      include: {
+        supplier: { select: { id: true, name: true } },
+        storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } },
+        createdByUser: { select: { id: true, username: true, phone: true } },
+        lines: {
+          include: {
+            product: {
+              select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true },
+            },
+          },
+        },
+      },
+    });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    await this.access.assertMay(ctx.userId, ctx.branchId, invoice.storagePlaceId);
+    return invoice;
+  }
+
   async receive(ctx: RequestContext, dto: ReceiveGoodsDto) {
     await this.access.assertMay(ctx.userId, ctx.branchId, dto.storagePlaceId);
     const place = await this.placeFor(ctx.branchId, dto.storagePlaceId, await this.access.placesFor(ctx.userId, ctx.branchId));

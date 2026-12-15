@@ -205,4 +205,63 @@ describe('receiving goods', () => {
     });
     expect(move.occurredAt.toISOString()).toBe(yesterday);
   });
+
+  describe('история приходов', () => {
+    /// Накладная — бумага поставщика, превращённая в остаток и в цену: из неё
+    /// считается себестоимость блюда. Поэтому её надо уметь перечитать
+    /// (Расул, 16 дек 2026).
+    it('перечисляет приходы, свежие сверху, с суммой и числом строк', async () => {
+      await as(
+        request(server())
+          .post('/stock/receive')
+          .send({
+            number: 'A-17',
+            lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }],
+          }),
+      ).expect(201);
+      await as(
+        request(server())
+          .post('/stock/receive')
+          .send({ lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }] }),
+      ).expect(201);
+
+      const res = await as(request(server()).get('/stock/invoices')).expect(200);
+
+      expect(res.body).toHaveLength(2);
+      const paper = res.body.find((i: { number: string }) => i.number === 'A-17');
+      expect(Number(paper.total)).toBe(240);
+      expect(paper.lines).toBe(1);
+      expect(paper.createdByUser).toBeTruthy();
+      expect(paper.storagePlace).toBeTruthy();
+    });
+
+    it('открывает одну накладную со строками — что, сколько и почём', async () => {
+      const made = await as(
+        request(server())
+          .post('/stock/receive')
+          .send({
+            number: 'B-2',
+            lines: [{ productId: riceId, quantity: 2, unitId: caseId, unitPrice: 120 }],
+          }),
+      ).expect(201);
+
+      const res = await as(
+        request(server()).get(`/stock/invoices/${made.body.id}`),
+      ).expect(200);
+
+      expect(res.body.number).toBe('B-2');
+      expect(res.body.lines).toHaveLength(1);
+      const line = res.body.lines[0];
+      // Мешки, в которых принимали, а не граммы, в которых считают.
+      expect(Number(line.enteredQty)).toBe(2);
+      expect(Number(line.unitPrice)).toBe(120);
+      expect(Number(line.lineTotal)).toBe(240);
+      expect(Number(line.baseQty)).toBe(50000);
+      expect(line.product.nameEn).toBeTruthy();
+    });
+
+    it('чужой накладной нет', async () => {
+      await as(request(server()).get('/stock/invoices/' + crypto.randomUUID())).expect(404);
+    });
+  });
 });

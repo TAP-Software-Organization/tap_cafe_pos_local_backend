@@ -90,6 +90,22 @@ export class StockController {
     return this.stock.produce(ctx, dto);
   }
 
+  // ----- приходы, какими они были (Расул, 16 дек 2026) -----
+
+  @Get('invoices')
+  @RequirePermission('stock.view', 'stock.move')
+  @ApiOperation({ summary: 'Deliveries this branch took in, newest first' })
+  listInvoices(@CurrentContext() ctx: RequestContext) {
+    return this.stock.invoices(ctx);
+  }
+
+  @Get('invoices/:id')
+  @RequirePermission('stock.view', 'stock.move')
+  @ApiOperation({ summary: 'One delivery: what came in, how much of it and at what price' })
+  getInvoice(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.stock.invoice(ctx, id);
+  }
+
   // ----- stocktaking (card #115) -----
 
   @Get('counts')
