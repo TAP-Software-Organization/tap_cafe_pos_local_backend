@@ -247,4 +247,48 @@ describe('a stocktake', () => {
       await save(count.id, [{ productId: riceId, countedQty: 1 }]).expect(400);
     });
   });
+
+  describe('список проведённых пересчётов', () => {
+    /// Пересчёт — единственное место, где человек правит книгу рукой, поэтому
+    /// список нужен как доказательство: когда, где, сколько разошлось и кто
+    /// считал (Расул, 15 дек 2026).
+    it('говорит, сколько строк разошлось и кто считал', async () => {
+      await arrived(50000, 200);
+      const sheet = await start();
+      await save(sheet.id, [
+        { productId: riceId, countedQty: 49000, reason: 'SHRINKAGE' },
+      ]).expect(200);
+      await post(sheet.id).expect(201);
+
+      const res = await as(request(server()).get('/stock/counts')).expect(200);
+
+      expect(res.body).toHaveLength(1);
+      expect(res.body[0].status).toBe('POSTED');
+      expect(res.body[0].differences).toBe(1);
+      expect(res.body[0].typedLines).toBe(1);
+      expect(res.body[0].createdByUser).toBeTruthy();
+    });
+
+    it('у строки, которая сошлась, расхождения нет', async () => {
+      await arrived(50000, 200);
+      const sheet = await start();
+      await save(sheet.id, [{ productId: riceId, countedQty: 50000 }]).expect(200);
+      await post(sheet.id).expect(201);
+
+      const res = await as(request(server()).get('/stock/counts')).expect(200);
+
+      expect(res.body[0].typedLines).toBe(1);
+      expect(res.body[0].differences).toBe(0);
+    });
+
+    it('черновик ещё ничего не разошёл — он просто в списке', async () => {
+      const sheet = await start();
+
+      const res = await as(request(server()).get('/stock/counts')).expect(200);
+
+      expect(res.body[0].id).toBe(sheet.id);
+      expect(res.body[0].status).toBe('DRAFT');
+      expect(res.body[0].differences).toBe(0);
+    });
+  });
 });
