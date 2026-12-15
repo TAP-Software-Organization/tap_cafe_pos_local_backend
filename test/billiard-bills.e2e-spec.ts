@@ -298,4 +298,59 @@ describe('бильярд и счета стола', () => {
     const next = await start(world.assignedTableId, { newBill: true });
     expect(next.orderId).not.toBe(first.orderId);
   });
+
+  it('один стол, два счёта: время идёт в один, второй — только еда', async () => {
+    await hour();
+    // Заказали, потом сели играть: время ложится в их же счёт.
+    const first = await order(world.assignedTableId);
+    const game = await start(world.assignedTableId);
+    expect(game.orderId).toBe(first.id);
+    await back(game.id, 60);
+    // Дозаказ во время игры — туда же; другие люди — отдельно.
+    expect((await order(world.assignedTableId)).id).toBe(first.id);
+    const second = await order(world.assignedTableId, { newBill: true });
+    expect((await games(second.id)).games).toEqual([]);
+
+    // Второй счёт платят, пока первый играет: стол занят, время цело.
+    await pay(second.id);
+    expect((await bill(second.id)).orderStatus).toBe('CLOSED');
+    expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+    expect((await games(first.id)).running).toBe(true);
+
+    await stop(game.id);
+    expect(await lines(second.id)).toEqual([]);
+    expect(await lines(first.id)).toEqual(['Время · Table 1 · 1 ч 60.00']);
+    await pay(first.id);
+    expect(await table(world.assignedTableId)).toBe('FREE');
+  });
+
+  it('один стол, два счёта: играет тот, кого выбрали; ошиблись — переложили', async () => {
+    await hour();
+    const first = await order(world.assignedTableId);
+    const second = await order(world.assignedTableId, { newBill: true });
+    const game = await start(world.assignedTableId, { orderId: second.id });
+    expect(game.orderId).toBe(second.id);
+    await back(game.id, 30);
+    await ok(`/table-time/sessions/${game.id}/bill`, { orderId: first.id });
+    expect((await bill(second.id)).orderStatus).not.toBe('CANCELLED');
+    await stop(game.id);
+    expect(await lines(first.id)).toEqual(['Время · Table 1 · 30 мин 30.00']);
+    expect(await lines(second.id)).toEqual([]);
+
+    // Первые доиграли и ещё не заплатили, а за кий берутся вторые.
+    const next = await start(world.assignedTableId, { orderId: second.id });
+    expect(next.orderId).toBe(second.id);
+  });
+
+  it('один стол, два счёта: игра переезжает со своим счётом, второй остаётся', async () => {
+    await hour();
+    const first = await order(world.assignedTableId);
+    const game = await start(world.assignedTableId);
+    const second = await order(world.assignedTableId, { newBill: true });
+    await ok(`/table-time/sessions/${game.id}/move`, { tableId: world.otherTableId });
+    expect((await bill(first.id)).tableId).toBe(world.otherTableId);
+    expect((await bill(second.id)).tableId).toBe(world.assignedTableId);
+    expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+    expect((await order(world.assignedTableId)).id).toBe(second.id);
+  });
 });
