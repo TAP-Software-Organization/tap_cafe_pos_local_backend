@@ -1,0 +1,301 @@
+import request from 'supertest';
+import { AppFixture } from './app-fixture';
+import { TestWorld, buildWorld } from './seed-fixture';
+
+/// Бильярдный стол и стол с едой — разные столы, а счёт у гостей один; один
+/// из играющих уходит раньше; партии платит проигравший; за занятым столом
+/// открывают второй счёт (Расул, 15 дек 2026).
+describe('бильярд и счета стола', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let token: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    // Отчёт по столам читает тот, кто видит отчёты. Общий мир это право не
+    // выдаёт — его заводят спеки, которым оно нужно (иначе две спеки
+    // поспорят за уникальное имя права).
+    const reports = await fixture.prisma.permission.create({
+      data: { name: 'reports.view', groupName: 'reports' },
+    });
+    await fixture.prisma.rolePermission.create({
+      data: { roleId: world.cashierCtx.roleId, permissionId: reports.id },
+    });
+    // Время столов продаёт не всякое кафе: галочку ставит платформа, и без
+    // неё бокс отказывает даже заведению правила цены.
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { sellsTableTime: true },
+    });
+    token = fixture.tokenFor(world.cashierCtx);
+  });
+
+  const server = () => fixture.app.getHttpServer();
+  const as = (t: string) => (req: request.Test) => req.set('Authorization', `Bearer ${t}`);
+
+  /** Цена часа на весь филиал: круглосуточно, минималка и шаг. */
+  const priceHour = async (over: Record<string, unknown> = {}) => {
+    const res = await as(token)(request(server()).post('/table-time/tariffs'))
+      .send({ name: 'День', pricePerHour: 40, minMinutes: 30, roundingMinutes: 15, ...over })
+      .expect(201);
+    return res.body as { id: string; name: string };
+  };
+
+  const start = async (tableId: string, body: Record<string, unknown> = {}) => {
+    const res = await as(token)(request(server()).post('/table-time/sessions'))
+      .send({ tableId, ...body })
+      .expect(201);
+    return res.body as {
+      id: string;
+      status: string;
+      minutes: number;
+      amount: string;
+      orderId: string;
+      prepaidWarning: boolean;
+      prepaidMinutes: number | null;
+    };
+  };
+
+  const stop = async (id: string) => {
+    const res = await as(token)(request(server()).post(`/table-time/sessions/${id}/stop`)).expect(
+      201,
+    );
+    return res.body as { status: string; minutesBilled: number; billedAmount: string };
+  };
+
+  const board = async () => {
+    const res = await as(token)(request(server()).get('/table-time/board')).expect(200);
+    return res.body as {
+      items: {
+        tableId: string;
+        tableName: string;
+        sellsTime: boolean;
+        pricePerHour: string | null;
+        session: null | { id: string; status: string; minutes: number; prepaidWarning: boolean };
+        orderNumber: number | null;
+        billTotal: string | null;
+      }[];
+    };
+  };
+
+  const bill = async (orderId: string) => {
+    const order = await fixture.prisma.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: { serviceCharges: true, items: true },
+    });
+    return order;
+  };
+
+  const post = (path: string, body: object = {}) =>
+    as(token)(request(server()).post(path)).send(body);
+  const ok = async (path: string, body: object = {}) => {
+    const res = await post(path, body);
+    if (res.status !== 201) throw new Error(`${path}: ${res.status} ${JSON.stringify(res.body)}`);
+    return res.body;
+  };
+  const games = async (orderId: string) =>
+    (await as(token)(request(server()).get(`/table-time/orders/${orderId}`)).expect(200)).body;
+  const order = (tableId: string, over: object = {}) =>
+    ok('/orders', {
+      orderType: 'DINE_IN',
+      tableId,
+      items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 2 }],
+      ...over,
+    });
+  /** Игра началась столько минут назад. */
+  const back = async (id: string, minutes: number) => {
+    const t = new Date(Date.now() - minutes * 60_000 + 2_000);
+    await fixture.prisma.tableSession.update({ where: { id }, data: { startedAt: t, resumedAt: t } });
+  };
+  const lines = async (orderId: string) =>
+    (await bill(orderId)).serviceCharges
+      .filter((c) => c.tableSessionId)
+      .map((c) => `${c.nameSnapshot} ${c.direction === 'DISCOUNT' ? '-' : ''}${c.total.toFixed(2)}`)
+      .sort();
+  const table = async (id: string) =>
+    (await fixture.prisma.diningTable.findUniqueOrThrow({ where: { id } })).status;
+  const pay = async (orderId: string) =>
+    ok(`/orders/${orderId}/payments`, {
+      type: 'CASH',
+      amount: Number((await bill(orderId)).total),
+    });
+  const hour = () => priceHour({ pricePerHour: 60, minMinutes: 0, roundingMinutes: 1 });
+
+  it('второй счёт за занятым столом — рядом, а дозаказ идёт в первый', async () => {
+    const first = await order(world.otherTableId);
+    const second = await order(world.otherTableId, { newBill: true });
+    expect(second.id).not.toBe(first.id);
+    expect(second.tableId).toBe(world.otherTableId);
+
+    const more = await order(world.otherTableId);
+    expect(more.id).toBe(first.id);
+
+    await pay(first.id);
+    expect(await table(world.otherTableId)).toBe('OCCUPIED');
+    expect((await order(world.otherTableId)).id).toBe(second.id);
+    await pay(second.id);
+    expect(await table(world.otherTableId)).toBe('FREE');
+  });
+
+  it('играют на одном столе, едят за другим — счёт один', async () => {
+    await hour();
+    const food = await order(world.otherTableId);
+    const game = await start(world.assignedTableId, { orderId: food.id });
+    expect(game.orderId).toBe(food.id);
+    expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+    await back(game.id, 60);
+
+    // Посреди игры счёт не закрыть: время бы пропало.
+    for (const [path, body] of [
+      ['payments', { type: 'CASH', amount: 1 }],
+      ['close', { writeOffReason: 'ушли' }],
+      ['cancel', { reason: 'ушли' }],
+      ['bill', {}],
+    ] as const) {
+      const res = await post(`/orders/${food.id}/${path}`, body);
+      expect([path, res.status]).toEqual([path, 409]);
+      expect(res.body.message).toContain('ещё играет');
+    }
+
+    await stop(game.id);
+    expect(await table(world.assignedTableId)).toBe('FREE');
+    expect(await lines(food.id)).toEqual(['Время · Table 1 · 1 ч 60.00']);
+    const total = Number((await bill(food.id)).total);
+    expect(total).toBe(Number((await bill(food.id)).subtotal) + 60);
+    await pay(food.id);
+    expect((await bill(food.id)).orderStatus).toBe('CLOSED');
+  });
+
+  it('игру со своим счётом переносят на счёт стола и обратно', async () => {
+    await hour();
+    const game = await start(world.assignedTableId);
+    await back(game.id, 30);
+    const food = await order(world.otherTableId);
+    await ok(`/table-time/sessions/${game.id}/bill`, { orderId: food.id });
+    expect((await bill(game.orderId)).orderStatus).toBe('CANCELLED');
+    expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+
+    const apart = await ok(`/table-time/sessions/${game.id}/bill`, { orderId: null });
+    expect(apart.orderId).not.toBe(food.id);
+    await stop(game.id);
+    expect(await lines(apart.orderId)).toEqual(['Время · Table 1 · 30 мин 30.00']);
+    // И после стопа — пока не заплатили.
+    await ok(`/table-time/sessions/${game.id}/bill`, { orderId: food.id });
+    expect(await lines(food.id)).toEqual(['Время · Table 1 · 30 мин 30.00']);
+    expect((await bill(apart.orderId)).orderStatus).toBe('CANCELLED');
+    expect(await table(world.assignedTableId)).toBe('FREE');
+  });
+
+  it('один ушёл раньше: половина ему, остальное — на стопе тому, кто остался', async () => {
+    await hour();
+    const food = await order(world.otherTableId);
+    const game = await start(world.assignedTableId, { orderId: food.id });
+    await back(game.id, 60);
+
+    const item = (await bill(food.id)).items[0];
+    const body = { parts: 2, lines: [{ itemId: item.id, quantity: 1 }] };
+    const ask = await ok(`/table-time/orders/${food.id}/settle/preview`, body);
+    expect(ask).toEqual({ timeTotal: '60.00', settledTotal: '0.00', remaining: '60.00', share: '30.00' });
+    const { guest } = await ok(`/table-time/orders/${food.id}/settle`, body);
+    expect(await lines(guest.id)).toEqual(['Время · Table 1 · 1 ч · доля 1/2 30.00']);
+    const guestRow = await bill(guest.id);
+    expect(Number(guestRow.total)).toBe(30 + Number(item.unitPrice));
+    await ok(`/orders/${guest.id}/bill`);
+    await pay(guest.id);
+
+    const mid = await games(food.id);
+    expect(mid.running).toBe(true);
+    expect(mid.timeDue).toBe('30.00');
+    expect(mid.settled).toMatchObject([{ name: 'Гость 1', amount: '30.00', paid: true }]);
+
+    await back(game.id, 120);
+    await stop(game.id);
+    const no = (await games(food.id)).settled[0].orderNumber;
+    expect(await lines(food.id)).toEqual([
+      'Время · Table 1 · 2 ч 120.00',
+      `Гость 1 рассчитался · счёт №${no} -30.00`,
+    ]);
+    expect(Number((await bill(food.id)).total)).toBe(90 + Number(item.unitPrice));
+  });
+
+  it('счёт ушедшего отменили — доля вернулась в главный счёт', async () => {
+    await hour();
+    const game = await start(world.assignedTableId);
+    await back(game.id, 60);
+    const { guest } = await ok(`/table-time/orders/${game.orderId}/settle`, { parts: 3 });
+    expect(Number(guest.total)).toBe(20);
+    await stop(game.id);
+    expect(Number((await bill(game.orderId)).total)).toBe(40);
+    await ok(`/orders/${guest.id}/cancel`, { reason: 'ошибка' });
+    expect(Number((await bill(game.orderId)).total)).toBe(60);
+  });
+
+  it('партии: каждый платит за проигранные', async () => {
+    await hour();
+    const game = await start(world.assignedTableId);
+    await back(game.id, 40);
+    await ok(`/table-time/sessions/${game.id}/round`, { payers: ['Мурат'] });
+    // Вторая партия — двадцать минут, её проиграли двое.
+    const span = await fixture.prisma.tableSessionSpan.findFirstOrThrow({ where: { sessionId: game.id } });
+    const shift = (d: Date) => new Date(d.getTime() - 20 * 60_000 + 2_000);
+    await fixture.prisma.tableSessionSpan.update({
+      where: { id: span.id },
+      data: { startedAt: shift(span.startedAt), endedAt: shift(span.endedAt) },
+    });
+    await fixture.prisma.tableSession.update({
+      where: { id: game.id },
+      data: { startedAt: shift(span.startedAt), resumedAt: shift(span.endedAt) },
+    });
+    await ok(`/table-time/sessions/${game.id}/round`, { payers: ['Мурат', 'Аман'] });
+
+    const now = await games(game.orderId);
+    expect(now.games[0].rounds.map((r: { name: string }) => r.name)).toEqual(['Мурат', 'Мурат, Аман']);
+    const owed = now.games[0].payers.filter((p: { name: string | null }) => p.name);
+    // Сорок минут Мурата и по десять каждому; минута округления — туда или сюда.
+    expect(owed.map((p: { name: string }) => p.name)).toEqual(['Мурат', 'Аман']);
+    expect(Math.abs(Number(owed[0].due) - 50)).toBeLessThan(1);
+    expect(Math.abs(Number(owed[1].due) - 10)).toBeLessThan(1);
+
+    const { guest } = await ok(`/table-time/orders/${game.orderId}/settle`, { payer: 'Аман' });
+    expect(guest.total).toBe(String(Number(owed[1].due)));
+    await as(token)(request(server()).delete(`/table-time/sessions/${game.id}/round`)).expect(200);
+    await ok(`/table-time/sessions/${game.id}/round`, { payers: ['Мурат', 'Аман'] });
+    const done = await stop(game.id);
+    const main = Number((await bill(game.orderId)).total);
+    expect(main + Number(guest.total)).toBeCloseTo(Number(done.billedAmount), 2);
+    expect((await lines(game.orderId)).filter((l) => l.includes('Мурат'))).toHaveLength(1);
+  });
+
+  it('цену сменили и тариф убрали посреди игры — сыгранное стоит как стоило', async () => {
+    const tariff = await hour();
+    const game = await start(world.assignedTableId);
+    await back(game.id, 60);
+    await as(token)(request(server()).patch(`/table-time/tariffs/${tariff.id}`)).send({ pricePerHour: 600 }).expect(200);
+    await as(token)(request(server()).delete(`/table-time/tariffs/${tariff.id}`)).expect(200);
+    expect(Number((await stop(game.id)).billedAmount)).toBeLessThan(75);
+  });
+
+  it('перенос: счёт едет за игрой, старый стол свободен, лимит не начинается заново', async () => {
+    await hour();
+    const game = await start(world.assignedTableId, { prepaidMinutes: 60 });
+    await back(game.id, 50);
+    const moved = await ok(`/table-time/sessions/${game.id}/move`, { tableId: world.otherTableId });
+    expect((new Date(moved.prepaidEndsAt).getTime() - Date.now()) / 60_000).toBeLessThan(11);
+    expect((await bill(game.orderId)).tableId).toBe(world.otherTableId);
+    expect(await table(world.assignedTableId)).toBe('FREE');
+    await start(world.assignedTableId);
+  });
+
+  it('прошлая игра не оплачена — новая компания начинает новым счётом', async () => {
+    await hour();
+    const first = await start(world.assignedTableId);
+    await stop(first.id);
+    await post('/table-time/sessions', { tableId: world.assignedTableId }).expect(409);
+    const next = await start(world.assignedTableId, { newBill: true });
+    expect(next.orderId).not.toBe(first.orderId);
+  });
+});

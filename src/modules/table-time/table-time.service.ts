@@ -5,14 +5,21 @@ import { httpFail } from '../../common/utils/http-fail';
 import { money, round2, ZERO, type Money } from '../../common/utils/money';
 import type { RequestContext } from '../../common/types/request-context';
 import { OrderJournalService } from '../order-journal/order-journal.service';
-import { OrdersService } from '../orders/orders.service';
+import { publicOrderNumber } from '../../common/utils/public-order-number';
+import { guestBillTail, OrdersService, type TimeLine } from '../orders/orders.service';
 import { TablesService } from '../tables/tables.service';
 import {
   billSession,
   humanMinutes,
+  payerTotals,
+  roundOf,
+  roundsOf,
+  withoutCrumbs,
   splitSpans,
   fitsPlace,
-  tariffAt,
+  tariffOrLast,
+  withRound,
+  type Bill,
   type TablePlace,
   type TimeSpan,
   type TimeTariff,
@@ -22,6 +29,7 @@ import type {
   ExtendSessionDto,
   MoveSessionDto,
   PauseSessionDto,
+  SettleDto,
   StartSessionDto,
   UpdateTariffDto,
 } from './table-time.dto';
@@ -82,6 +90,77 @@ export interface TableTimer {
   prepaidEndsAt: string | null;
   prepaidWarning: boolean;
   prepaidOver: boolean;
+  /// На чей счёт идёт игра: он бывает и у другого стола — там, где едят.
+  orderId: string | null;
+  orderNumber: number | null;
+  orderTableId: string | null;
+  orderTableName: string | null;
+}
+
+/** Кому уже сделали отдельный счёт за эту игру. */
+interface Settled {
+  orderId: string;
+  orderNumber: number;
+  name: string;
+  amount: Money;
+  paid: boolean;
+}
+
+/** Игра целиком — со всеми переносами, как если бы её остановили сейчас. */
+interface Game {
+  tail: SessionRow;
+  chain: SessionRow[];
+  tableNames: string;
+  bill: Bill;
+  settled: Settled[];
+  settledTotal: Money;
+  remaining: Money;
+}
+
+/** Счёт, который ещё можно менять. */
+const DEAD = ['CLOSED', 'CANCELLED'];
+
+interface GameBill {
+  id: string;
+  orderNumber: number;
+  total: Money;
+  tableId: string | null;
+  tableName: string | null;
+}
+
+const billPlace = (bill: GameBill | undefined) => ({
+  orderId: bill?.id ?? null,
+  orderNumber: bill ? publicOrderNumber(bill.orderNumber) : null,
+  orderTableId: bill?.tableId ?? null,
+  orderTableName: bill?.tableName ?? null,
+});
+
+const sum = (amounts: readonly Money[]): Money =>
+  round2(amounts.reduce((total, a) => total.add(a), ZERO));
+
+const atLeastZero = (amount: Money): Money => (amount.lt(0) ? ZERO : round2(amount));
+
+const settledBy = (game: Game, name: string): Money =>
+  sum(game.settled.filter((s) => s.name === name).map((s) => s.amount));
+
+/** Записанный отрезок — с точными минутами, а не с округлёнными для отчёта. */
+function spanOf(r: {
+  tariffId: string | null;
+  nameSnapshot: string;
+  startedAt: Date;
+  endedAt: Date;
+  pricePerHour: Prisma.Decimal;
+  amount: Prisma.Decimal;
+}): TimeSpan {
+  return {
+    tariffId: r.tariffId,
+    name: r.nameSnapshot,
+    startedAt: r.startedAt,
+    endedAt: r.endedAt,
+    minutes: Math.max(0, (r.endedAt.getTime() - r.startedAt.getTime()) / 60_000),
+    pricePerHour: r.pricePerHour,
+    amount: r.amount,
+  };
 }
 
 /**
@@ -147,6 +226,7 @@ export class TableTimeService {
   async createTariff(ctx: RequestContext, dto: CreateTariffDto) {
     await this.assertSellsTime(ctx.branchId);
     await this.assertPlaceOfTariff(ctx.branchId, dto);
+    await this.freezeRunning(ctx.branchId);
     const created = await this.prisma.tableTariff.create({
       data: {
         branchId: ctx.branchId,
@@ -175,6 +255,7 @@ export class TableTimeService {
     });
     if (!row) throw new NotFoundException('Тариф не найден');
     await this.assertPlaceOfTariff(ctx.branchId, dto);
+    await this.freezeRunning(ctx.branchId);
     await this.prisma.tableTariff.update({
       where: { id },
       data: {
@@ -202,11 +283,32 @@ export class TableTimeService {
       where: { id, branchId: ctx.branchId, deletedAt: null },
     });
     if (!row) throw new NotFoundException('Тариф не найден');
+    await this.freezeRunning(ctx.branchId);
     await this.prisma.tableTariff.update({
       where: { id },
       data: { deletedAt: new Date(), updatedBy: ctx.userId ?? null },
     });
     return { ok: true };
+  }
+
+  /// Цену меняют, а столы играют: натикавшее дописывается отрезком по старой
+  /// цене, и новая действует только с этой минуты.
+  private async freezeRunning(branchId: string) {
+    const running = await this.prisma.tableSession.findMany({
+      where: { branchId, status: 'RUNNING' },
+    });
+    if (!running.length) return;
+    const tariffs = await this.tariffsOf(branchId);
+    const tz = await this.timeZone(branchId);
+    for (const session of running) {
+      const place = await this.placeOf(branchId, session.tableId).catch(() => null);
+      if (!place) continue;
+      const now = new Date();
+      await this.prisma.$transaction(async (tx) => {
+        await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
+        await tx.tableSession.update({ where: { id: session.id }, data: { resumedAt: now } });
+      });
+    }
   }
 
   private async assertPlaceOfTariff(
@@ -245,7 +347,7 @@ export class TableTimeService {
     const tz = await this.timeZone(ctx.branchId);
     const now = new Date();
 
-    const rule = tariffAt(tariffs, now, place, tz);
+    const rule = tariffOrLast(tariffs, now, place, tz);
     if (!rule) {
       // Тариф у стола есть, но не на сейчас — обычная вещь в зале, который
       // работает за полночь: правила заведены с 12:00 до 24:00, и в 00:04
@@ -284,16 +386,21 @@ export class TableTimeService {
     // свой — пауза, а счёт стола живёт, пока по нему не заплатили: не
     // останови мы здесь новую игру, следующая компания села бы в чужой счёт
     // и три игры слиплись бы в 180 манат, за которые никто не отвечает.
-    // Второй счёт стола открыть нельзя — это запрещено индексом
-    // `orders_one_active_per_table`.
-    const unpaid = await this.billOfLastGame(place.tableId);
-    if (unpaid) {
-      httpFail(
-        409,
-        `Счёт №${unpaid.orderNumber} за прошлую игру не оплачен — закройте его, прежде чем начинать новую`,
-      );
+    // Новая компания получает свой счёт рядом (`newBill`), а игра гостей,
+    // которые едят за другим столом, идёт на их счёт (`orderId`).
+    let bill: { id: string };
+    if (dto.orderId) {
+      bill = await this.liveBill(ctx.branchId, dto.orderId);
+    } else {
+      const unpaid = dto.newBill ? null : await this.billOfLastGame(place.tableId);
+      if (unpaid) {
+        httpFail(
+          409,
+          `Счёт №${publicOrderNumber(unpaid.orderNumber)} за прошлую игру не оплачен — закройте его или начните игру новым счётом`,
+        );
+      }
+      bill = await this.orders.openTableBill(ctx, place.tableId, dto.newBill === true);
     }
-    const bill = await this.orders.openTableBill(ctx, place.tableId);
     const session = await this.prisma.tableSession.create({
       data: {
         branchId: ctx.branchId,
@@ -310,6 +417,7 @@ export class TableTimeService {
       },
     });
 
+    await this.tables.markOccupied(place.tableId);
     await this.journal.recordAfter(ctx, {
       action: 'table_time.started',
       order: { id: bill.id },
@@ -418,6 +526,11 @@ export class TableTimeService {
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
     const now = new Date();
+    // Перенесли на паузе — сама пауза тоже не игра.
+    const pausedNow =
+      session.status === 'PAUSED' && session.pausedAt
+        ? Math.max(0, Math.round((now.getTime() - session.pausedAt.getTime()) / 1000))
+        : 0;
 
     const moved = await this.prisma.$transaction(async (tx) => {
       if (session.status === 'RUNNING') {
@@ -437,7 +550,7 @@ export class TableTimeService {
           status: 'RUNNING',
           startedAt: now,
           resumedAt: now,
-          pausedSeconds: session.pausedSeconds,
+          pausedSeconds: session.pausedSeconds + pausedNow,
           prepaidMinutes: session.prepaidMinutes,
           guestsCount: session.guestsCount,
           openedBy: ctx.userId ?? null,
@@ -446,8 +559,23 @@ export class TableTimeService {
       });
     });
 
+    // Счёт едет за игрой, если он стоял на этом же бильярдном столе. Счёт
+    // стола, где едят, остаётся на месте.
+    const bill = session.orderId
+      ? await this.prisma.order.findUnique({
+          where: { id: session.orderId },
+          select: { id: true, tableId: true, orderStatus: true },
+        })
+      : null;
+    if (bill && bill.tableId === from.tableId && !DEAD.includes(bill.orderStatus)) {
+      await this.orders.moveToTable(ctx, bill.id, {
+        tableId: to.tableId,
+        overrideBookingHold: true,
+      });
+    }
     // Стол, с которого ушли, свободен только если на нём нет счёта.
     await this.tables.markOccupied(to.tableId);
+    await this.tables.releaseIfNoActiveOrders(from.tableId);
     await this.journal.recordAfter(ctx, {
       action: 'table_time.moved',
       order: session.orderId ? { id: session.orderId } : null,
@@ -473,15 +601,16 @@ export class TableTimeService {
     if (!played?.orderId) return null;
     const order = await this.prisma.order.findUnique({
       where: { id: played.orderId },
-      select: { orderNumber: true, orderStatus: true },
+      select: { orderNumber: true, orderStatus: true, tableId: true },
     });
-    if (!order) return null;
+    // Счёт другого стола (играли на него или уехал с игрой) этот не держит.
+    if (!order || order.tableId !== tableId) return null;
     if (order.orderStatus === 'CLOSED' || order.orderStatus === 'CANCELLED') return null;
     return order;
   }
 
   async stop(ctx: RequestContext, id: string) {
-    const session = await this.owned(ctx.branchId, id);
+    let session = await this.owned(ctx.branchId, id);
     if (session.status === 'CLOSED') httpFail(400, 'Сеанс уже закрыт');
 
     const place = await this.placeOf(ctx.branchId, session.tableId);
@@ -489,12 +618,27 @@ export class TableTimeService {
     const tz = await this.timeZone(ctx.branchId);
     const now = new Date();
 
-    const chain = await this.chainOf(session);
-    const first = chain[0];
-    const firstPlace = await this.placeOf(ctx.branchId, first.tableId);
-    const rule = tariffAt(tariffs, first.startedAt, firstPlace, tz);
+    // Счёт закрыли в обход бокса (облако, старая касса) — время ложится в
+    // новый, а не пропадает.
+    if (session.orderId) {
+      const order = await this.prisma.order.findUnique({
+        where: { id: session.orderId },
+        select: { orderStatus: true },
+      });
+      if (!order || DEAD.includes(order.orderStatus)) {
+        const bill = await this.orders.openTableBill(ctx, place.tableId, true);
+        await this.prisma.tableSession.updateMany({
+          where: { id: { in: (await this.chainOf(session)).map((s) => s.id) } },
+          data: { orderId: bill.id },
+        });
+        session = await this.owned(ctx.branchId, id);
+      }
+    }
 
-    const closed = await this.prisma.$transaction(async (tx) => {
+    const chain = await this.chainOf(session);
+    const rule = await this.ruleOf(chain, tariffs, tz);
+
+    const { closed, bill } = await this.prisma.$transaction(async (tx) => {
       if (session.status === 'RUNNING') {
         await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
       }
@@ -502,17 +646,8 @@ export class TableTimeService {
         where: { sessionId: { in: chain.map((s) => s.id) } },
         orderBy: { startedAt: 'asc' },
       });
-      const spans: TimeSpan[] = rows.map((r) => ({
-        tariffId: r.tariffId,
-        name: r.nameSnapshot,
-        startedAt: r.startedAt,
-        endedAt: r.endedAt,
-        minutes: Math.max(0, (r.endedAt.getTime() - r.startedAt.getTime()) / 60_000),
-        pricePerHour: r.pricePerHour,
-        amount: r.amount,
-      }));
       const bill = billSession({
-        spans,
+        spans: withoutCrumbs(rows.map(spanOf)),
         minMinutes: rule?.minMinutes ?? 0,
         roundingMinutes: rule?.roundingMinutes ?? 1,
       });
@@ -525,11 +660,11 @@ export class TableTimeService {
         if (!priced) continue;
         await tx.tableSessionSpan.update({
           where: { id: row.id },
-          data: { minutes: priced.minutes, amount: priced.amount },
+          data: { minutes: priced.minutes, amount: priced.amount, nameSnapshot: priced.name },
         });
       }
 
-      return tx.tableSession.update({
+      const closed = await tx.tableSession.update({
         where: { id: session.id },
         data: {
           status: 'CLOSED',
@@ -540,33 +675,466 @@ export class TableTimeService {
           closedBy: ctx.userId ?? null,
         },
       });
+      return { closed, bill };
     });
 
-    const minutes = closed.minutesBilled ?? 0;
-    const played = playedMinutes(closed);
     const chainNames = [...new Set(await this.namesOf(chain))].join(' → ');
-    if (session.orderId && closed.amount.gt(0)) {
-      // Сколько играли и сколько насчитали — обе цифры в строке счёта.
-      // Гость, отыгравший пять минут и платящий за полчаса, спрашивает об
-      // этом первым, а «Время · 30 мин» на вопрос не отвечает.
-      const howLong =
-        played > 0 && played !== minutes
-          ? `${humanMinutes(played)} · к оплате ${humanMinutes(minutes)}`
-          : humanMinutes(minutes);
-      await this.orders.putTimeCharge(ctx, session.orderId, {
-        sessionId: closed.id,
-        name: `Время · ${chainNames} · ${howLong}`,
-        amount: closed.amount,
-      });
+    if (closed.orderId) {
+      if (closed.amount.gt(0)) await this.writeGame(ctx, closed);
+      else await this.dropEmptyBill(ctx, closed.orderId, 'Игра без времени');
     }
+    // Играли на чужой счёт — своего у стола нет, и он свободен сразу.
+    await this.tables.releaseIfNoActiveOrders(closed.tableId);
 
     await this.journal.recordAfter(ctx, {
       action: 'table_time.stopped',
-      order: session.orderId ? { id: session.orderId } : null,
+      order: closed.orderId ? { id: closed.orderId } : null,
       amount: closed.amount,
-      details: { table: chainNames, minutes, tariff: rule?.name ?? null },
+      details: { table: chainNames, minutes: bill.minutesBilled, tariff: rule?.name ?? null },
     });
     return this.view(closed, { tariffs, tz, place });
+  }
+
+  // ───────────────────────── счёт игры ─────────────────────────
+
+  /**
+   * Перенести игру на другой счёт: гости сели есть за соседний стол (или
+   * наоборот, захотели платить за бильярд отдельно — `orderId: null`).
+   *
+   * Переносится только время. Блюда, заказанные прямо у бильярдного стола,
+   * остаются в его счёте; пустой счёт отменяется сам.
+   */
+  async setBill(ctx: RequestContext, id: string, orderId: string | null) {
+    const session = await this.owned(ctx.branchId, id);
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    const tail = await this.tailOf(session);
+    const oldId = tail.orderId;
+    if (oldId) {
+      const old = await this.prisma.order.findUnique({
+        where: { id: oldId },
+        select: { orderStatus: true },
+      });
+      if (tail.status === 'CLOSED' && old && DEAD.includes(old.orderStatus)) {
+        httpFail(400, 'Счёт этой игры уже закрыт');
+      }
+    }
+    const target = orderId
+      ? await this.liveBill(ctx.branchId, orderId)
+      : await this.orders.openTableBill(ctx, place.tableId, true);
+    if (target.id === oldId) return this.ofOrder(ctx, target.id);
+
+    const chain = await this.chainOf(tail);
+    const ids = chain.map((s) => s.id);
+    await this.prisma.tableSession.updateMany({
+      where: { id: { in: ids } },
+      data: { orderId: target.id },
+    });
+    if (tail.status === 'CLOSED') {
+      if (oldId) await this.orders.putTimeLines(ctx, oldId, ids, []);
+      await this.writeGame(ctx, await this.owned(ctx.branchId, tail.id));
+    }
+    if (oldId) await this.dropEmptyBill(ctx, oldId, 'Игра перенесена на другой счёт');
+    if (tail.status !== 'CLOSED') await this.tables.markOccupied(place.tableId);
+    else await this.tables.releaseIfNoActiveOrders(place.tableId);
+
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.rebilled',
+      order: { id: target.id },
+      details: { table: place.name, fromOrderId: oldId },
+    });
+    return this.ofOrder(ctx, target.id);
+  }
+
+  /// Партия кончилась: всё время с прошлой отметки — на того, кто проиграл.
+  /// Часы идут дальше.
+  async round(ctx: RequestContext, id: string, names: string[]) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status === 'CLOSED') httpFail(400, 'Сеанс закрыт');
+    const payers = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
+    if (!payers.length) httpFail(400, 'Кто платит за партию?');
+    if (payers.join(', ').length > 80) httpFail(400, 'Слишком длинные имена — сократите');
+
+    const place = await this.placeOf(ctx.branchId, session.tableId);
+    const tariffs = await this.tariffsOf(ctx.branchId);
+    const tz = await this.timeZone(ctx.branchId);
+    const chain = (await this.chainOf(session)).map((s) => s.id);
+    const now = new Date();
+
+    await this.prisma.$transaction(async (tx) => {
+      if (session.status === 'RUNNING') {
+        await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
+        await tx.tableSession.update({ where: { id: session.id }, data: { resumedAt: now } });
+      }
+      const spans = await tx.tableSessionSpan.findMany({ where: { sessionId: { in: chain } } });
+      const open = spans.filter((s) => !roundOf(s.nameSnapshot));
+      if (!open.length) httpFail(400, 'С прошлой партии время ещё не шло');
+      const no = Math.max(0, ...spans.map((s) => roundOf(s.nameSnapshot)?.no ?? 0)) + 1;
+      for (const s of open) {
+        await tx.tableSessionSpan.update({
+          where: { id: s.id },
+          data: { nameSnapshot: withRound(s.nameSnapshot, no, payers) },
+        });
+      }
+    });
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.round',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { table: place.name, payers: payers.join(', ') },
+    });
+    return this.ofSession(ctx, session);
+  }
+
+  async undoRound(ctx: RequestContext, id: string) {
+    const session = await this.owned(ctx.branchId, id);
+    if (session.status === 'CLOSED') httpFail(400, 'Сеанс закрыт');
+    const chain = (await this.chainOf(session)).map((s) => s.id);
+    const spans = await this.prisma.tableSessionSpan.findMany({
+      where: { sessionId: { in: chain } },
+    });
+    const last = Math.max(0, ...spans.map((s) => roundOf(s.nameSnapshot)?.no ?? 0));
+    if (!last) httpFail(400, 'Партий ещё не отмечали');
+    const undone = spans.filter((s) => roundOf(s.nameSnapshot)?.no === last);
+    await this.prisma.$transaction(
+      undone.map((s) =>
+        this.prisma.tableSessionSpan.update({
+          where: { id: s.id },
+          data: { nameSnapshot: roundOf(s.nameSnapshot)!.tariff },
+        }),
+      ),
+    );
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.round_undone',
+      order: session.orderId ? { id: session.orderId } : null,
+      details: { payers: roundOf(undone[0].nameSnapshot)!.payers.join(', ') },
+    });
+    return this.ofSession(ctx, session);
+  }
+
+  /** Игры счёта: сколько натикало, по партиям, кто уже рассчитался. */
+  async ofOrder(ctx: RequestContext, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, branchId: ctx.branchId },
+      select: { id: true },
+    });
+    if (!order) throw new NotFoundException('Счёт не найден');
+    return this.gamesView(orderId, await this.gamesOf(orderId));
+  }
+
+  async settlePreview(ctx: RequestContext, orderId: string, dto: SettleDto) {
+    await this.liveBill(ctx.branchId, orderId);
+    const { games, shares } = await this.sharesOf(orderId, dto);
+    const total = sum(games.map((g) => g.bill.amount));
+    const settled = sum(games.map((g) => g.settledTotal));
+    return {
+      timeTotal: total.toFixed(2),
+      settledTotal: settled.toFixed(2),
+      remaining: sum(games.map((g) => g.remaining)).toFixed(2),
+      share: sum(shares.map((s) => money(s.amount))).toFixed(2),
+    };
+  }
+
+  /**
+   * Один уходит раньше, остальные играют дальше.
+   *
+   * Гость получает свой счёт: доля натикавшего и его блюда. Часы не
+   * останавливаются; на стопе главный счёт покажет всё время целиком и
+   * отдельной строкой вычтет то, за что гость рассчитался. Так обе бумаги
+   * читаются без объяснений, а вместе дают ровно стоимость игры.
+   */
+  async settle(ctx: RequestContext, orderId: string, dto: SettleDto) {
+    await this.liveBill(ctx.branchId, orderId);
+    const { games, shares } = await this.sharesOf(orderId, dto);
+    const lines = dto.lines ?? [];
+    if (!shares.length && !lines.length) httpFail(400, 'Рассчитывать пока нечего');
+
+    const before = new Set(games.flatMap((g) => g.settled.map((s) => s.orderId))).size;
+    const name = (dto.name?.trim() || dto.payer?.trim() || `Гость ${before + 1}`).slice(0, 50);
+    const { split } = await this.orders.splitOrder(ctx, orderId, { lines }, { name, time: shares });
+    for (const g of games) {
+      if (g.tail.status === 'CLOSED') await this.writeGame(ctx, g.tail);
+    }
+    await this.journal.recordAfter(ctx, {
+      action: 'table_time.guest_settled',
+      order: { id: split.id, orderNumber: split.orderNumber },
+      amount: split.total,
+      details: { guest: name, parts: dto.parts ?? null, fromOrderId: orderId },
+    });
+    return {
+      source: await this.orders.getOrder(ctx, orderId),
+      guest: await this.orders.getOrder(ctx, split.id),
+    };
+  }
+
+  /** Доля уходящего в каждой игре счёта. */
+  private async sharesOf(orderId: string, dto: SettleDto) {
+    const payer = dto.payer?.trim();
+    if (!!dto.parts === !!payer) {
+      httpFail(400, 'Укажите, на сколько человек делим время, или кто из игроков уходит');
+    }
+    const games = await this.gamesOf(orderId);
+    const shares: TimeLine[] = [];
+    for (const g of games) {
+      const howLong = humanMinutes(g.bill.minutesBilled);
+      if (payer) {
+        const mine = payerTotals(roundsOf(g.bill.spans)).find((p) => p.name === payer);
+        if (!mine) continue;
+        const due = atLeastZero(mine.amount.sub(settledBy(g, payer)));
+        const amount = due.gt(g.remaining) ? g.remaining : due;
+        if (amount.lte(0)) continue;
+        shares.push({
+          sessionId: g.tail.id,
+          name: `Время · ${g.tableNames} · ${payer} · ${humanMinutes(mine.minutes)}`,
+          amount,
+        });
+        continue;
+      }
+      const amount = round2(g.remaining.div(dto.parts!));
+      if (amount.lte(0)) continue;
+      shares.push({
+        sessionId: g.tail.id,
+        name: `Время · ${g.tableNames} · ${howLong} · доля 1/${dto.parts}`,
+        amount,
+      });
+    }
+    return { games, shares };
+  }
+
+  /**
+   * Положить закрытую игру в её счёт — заново, целиком.
+   *
+   * Без партий это одна строка за всю игру, с партиями — по строке на
+   * игрока. Дальше «минус» за каждого, кто рассчитался раньше.
+   */
+  private async writeGame(ctx: RequestContext, tail: SessionRow) {
+    if (!tail.orderId) return;
+    const game = await this.gameOf(tail);
+    const { bill, tableNames } = game;
+    const payers = payerTotals(roundsOf(bill.spans));
+    const lines: TimeLine[] = [];
+    if (payers.some((p) => p.name !== null)) {
+      for (const p of payers) {
+        if (p.amount.lte(0)) continue;
+        lines.push({
+          sessionId: tail.id,
+          name: `Время · ${tableNames} · ${p.name ?? 'общее'} · ${humanMinutes(p.minutes)}`,
+          amount: p.amount,
+        });
+      }
+    } else if (bill.amount.gt(0)) {
+      // Сколько играли и сколько насчитали — обе цифры в строке счёта.
+      // Гость, отыгравший пять минут и платящий за полчаса, спрашивает об
+      // этом первым, а «Время · 30 мин» на вопрос не отвечает.
+      const { minutesPlayed: played, minutesBilled: minutes } = bill;
+      lines.push({
+        sessionId: tail.id,
+        name: `Время · ${tableNames} · ${
+          played > 0 && played !== minutes
+            ? `${humanMinutes(played)} · к оплате ${humanMinutes(minutes)}`
+            : humanMinutes(minutes)
+        }`,
+        amount: bill.amount,
+      });
+    }
+    for (const s of game.settled) {
+      lines.push({
+        sessionId: tail.id,
+        name: `${s.name} рассчитался ${guestBillTail(s.orderNumber)}`,
+        amount: s.amount,
+        discount: true,
+      });
+    }
+    await this.orders.putTimeLines(ctx, tail.orderId, game.chain.map((s) => s.id), lines);
+  }
+
+  private async gamesOf(orderId: string): Promise<Game[]> {
+    const rows = await this.prisma.tableSession.findMany({
+      where: { orderId },
+      orderBy: { startedAt: 'asc' },
+    });
+    // Перенесённая игра — одна: её представляет последний стол.
+    const moved = new Set(rows.map((r) => r.movedFromSessionId).filter(Boolean));
+    return Promise.all(rows.filter((r) => !moved.has(r.id)).map((r) => this.gameOf(r)));
+  }
+
+  private async gameOf(tail: SessionRow): Promise<Game> {
+    const chain = await this.chainOf(tail);
+    const ids = chain.map((s) => s.id);
+    const stored = await this.prisma.tableSessionSpan.findMany({
+      where: { sessionId: { in: ids } },
+      orderBy: { startedAt: 'asc' },
+    });
+    const spans = stored.map(spanOf);
+    let bill: Bill;
+    if (tail.status === 'CLOSED') {
+      // Посчитано на стопе — тем, что записано, и отвечаем.
+      const billed = stored.map((r, i) => ({ ...spans[i], minutes: r.minutes, amount: money(r.amount) }));
+      const played = spans.reduce((n, s) => n + s.minutes, 0);
+      bill = {
+        spans: billed,
+        minutesPlayed: Math.ceil(played - 1e-9),
+        minutesBilled: tail.minutesBilled ?? billed.reduce((n, s) => n + s.minutes, 0),
+        amount: money(tail.amount),
+      };
+    } else {
+      const tariffs = await this.tariffsOf(tail.branchId);
+      const tz = await this.timeZone(tail.branchId);
+      if (tail.status === 'RUNNING') {
+        const place = await this.placeOf(tail.branchId, tail.tableId);
+        spans.push(
+          ...splitSpans({ tariffs, place, timeZone: tz, from: tail.resumedAt, to: new Date() }),
+        );
+      }
+      const rule = await this.ruleOf(chain, tariffs, tz);
+      bill = billSession({
+        spans: withoutCrumbs(spans),
+        minMinutes: rule?.minMinutes ?? 0,
+        roundingMinutes: rule?.roundingMinutes ?? 1,
+      });
+    }
+
+    const paidApart = await this.prisma.orderServiceCharge.findMany({
+      where: {
+        tableSessionId: { in: ids },
+        direction: 'CHARGE',
+        order: { orderStatus: { not: 'CANCELLED' } },
+        ...(tail.orderId ? { orderId: { not: tail.orderId } } : {}),
+      },
+      include: {
+        order: { select: { id: true, orderNumber: true, customerName: true, orderStatus: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    const settled = paidApart.map((c) => ({
+      orderId: c.order.id,
+      orderNumber: c.order.orderNumber,
+      name: c.order.customerName ?? 'Гость',
+      amount: money(c.amount),
+      paid: c.order.orderStatus === 'CLOSED',
+    }));
+    const settledTotal = sum(settled.map((s) => s.amount));
+    return {
+      tail,
+      chain,
+      tableNames: [...new Set(await this.namesOf(chain))].join(' → '),
+      bill,
+      settled,
+      settledTotal,
+      remaining: atLeastZero(bill.amount.sub(settledTotal)),
+    };
+  }
+
+  private gamesView(orderId: string, games: Game[]) {
+    const settled = new Map<string, Settled>();
+    for (const s of games.flatMap((g) => g.settled)) {
+      const row = settled.get(s.orderId);
+      settled.set(s.orderId, row ? { ...row, amount: round2(row.amount.add(s.amount)) } : s);
+    }
+    return {
+      orderId,
+      running: games.some((g) => g.tail.status !== 'CLOSED'),
+      games: games.map((g) => {
+        const rounds = roundsOf(g.bill.spans);
+        const seconds = g.bill.spans.reduce(
+          (n, s) => n + (s.endedAt.getTime() - s.startedAt.getTime()) / 1000,
+          0,
+        );
+        return {
+          id: g.tail.id,
+          tableId: g.tail.tableId,
+          tableName: g.tableNames,
+          status: g.tail.status,
+          startedAt: g.chain[0].startedAt.toISOString(),
+          endedAt: g.tail.endedAt?.toISOString() ?? null,
+          resumedAt: g.tail.resumedAt.toISOString(),
+          minutes: Math.floor(seconds / 60),
+          seconds: Math.floor(seconds),
+          amount: g.bill.amount.toFixed(2),
+          minutesBilled: g.bill.minutesBilled,
+          rounds: rounds
+            .filter((r) => r.minutes > 0 || r.no !== null)
+            .map((r) => ({
+              name: r.payers.length ? r.payers.join(', ') : null,
+              payers: r.payers,
+              startedAt: r.startedAt.toISOString(),
+              endedAt: r.endedAt.toISOString(),
+              minutes: r.minutes,
+              amount: r.amount.toFixed(2),
+            })),
+          payers: payerTotals(rounds).map((p) => {
+            const paid = p.name ? settledBy(g, p.name) : ZERO;
+            return {
+              name: p.name,
+              minutes: p.minutes,
+              amount: p.amount.toFixed(2),
+              settled: paid.toFixed(2),
+              due: atLeastZero(p.amount.sub(paid)).toFixed(2),
+            };
+          }),
+        };
+      }),
+      settled: [...settled.values()].map((s) => ({
+        ...s,
+        orderNumber: publicOrderNumber(s.orderNumber),
+        amount: s.amount.toFixed(2),
+      })),
+      timeTotal: sum(games.map((g) => g.bill.amount)).toFixed(2),
+      settledTotal: sum(games.map((g) => g.settledTotal)).toFixed(2),
+      timeDue: sum(games.map((g) => g.remaining)).toFixed(2),
+    };
+  }
+
+  private async ofSession(ctx: RequestContext, session: SessionRow) {
+    if (session.orderId) return this.ofOrder(ctx, session.orderId);
+    return this.gamesView('', [await this.gameOf(await this.owned(ctx.branchId, session.id))]);
+  }
+
+  /** Счёт, на который ещё можно записать время. */
+  private async liveBill(branchId: string, orderId: string): Promise<{ id: string }> {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, branchId },
+      select: { id: true, orderStatus: true, orderType: true },
+    });
+    if (!order) throw new NotFoundException('Счёт не найден');
+    if (DEAD.includes(order.orderStatus)) httpFail(400, 'Этот счёт уже закрыт');
+    if (order.orderType !== 'DINE_IN') httpFail(400, 'Игру записывают на счёт стола');
+    return { id: order.id };
+  }
+
+  /// Счёт, который открыли только ради игры, а она ушла: ни блюд, ни времени,
+  /// ни денег. Оставь его — и стол числился бы занятым, а закрыть нечего.
+  private async dropEmptyBill(ctx: RequestContext, orderId: string, reason: string) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        items: { select: { id: true } },
+        serviceCharges: { select: { tableSessionId: true } },
+      },
+    });
+    if (!order || DEAD.includes(order.orderStatus)) return;
+    if (order.items.length || order.amountPaid.gt(0) || order.bookingFee.gt(0)) return;
+    if (order.serviceCharges.some((c) => c.tableSessionId)) return;
+    if (await this.prisma.tableSession.count({ where: { orderId, status: { not: 'CLOSED' } } })) return;
+    await this.orders.cancelOrder(ctx, orderId, { reason }, { internal: true });
+  }
+
+  /** Условия игры — по минуте, в которую она началась. */
+  private async ruleOf(chain: SessionRow[], tariffs: readonly TimeTariff[], tz: string) {
+    const first = chain[0];
+    const place = await this.placeOf(first.branchId, first.tableId);
+    return tariffOrLast(tariffs, first.startedAt, place, tz);
+  }
+
+  /** Последний стол игры: на него смотрят счёт и часы. */
+  private async tailOf(session: SessionRow): Promise<SessionRow> {
+    let tail = session;
+    for (let guard = 0; guard < 20; guard++) {
+      const next = await this.prisma.tableSession.findFirst({
+        where: { movedFromSessionId: tail.id },
+      });
+      if (!next) break;
+      tail = next;
+    }
+    return tail;
   }
 
   /**
@@ -621,7 +1189,7 @@ export class TableTimeService {
     });
     for (const table of tables) {
       const place: TablePlace = { tableId: table.id, hallId: table.hallId };
-      const rule = tariffAt(tariffs, now, place, tz);
+      const rule = tariffOrLast(tariffs, now, place, tz);
       if (!rule) continue;
       out.set(table.id, {
         pricePerHour: money(rule.pricePerHour).toFixed(2),
@@ -629,6 +1197,25 @@ export class TableTimeService {
       });
     }
     return out;
+  }
+
+  /** Счета идущих игр и столы, за которыми эти счета открыты. */
+  private async billsOf(sessions: readonly SessionRow[]): Promise<Map<string, GameBill>> {
+    const ids = sessions.map((s) => s.orderId).filter((v): v is string => !!v);
+    if (!ids.length) return new Map();
+    const orders = await this.prisma.order.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, orderNumber: true, total: true, tableId: true },
+    });
+    const tableIds = orders.map((o) => o.tableId).filter((v): v is string => !!v);
+    const tables = await this.prisma.diningTable.findMany({
+      where: { id: { in: tableIds } },
+      select: { id: true, name: true },
+    });
+    const names = new Map(tables.map((t) => [t.id, t.name]));
+    return new Map(
+      orders.map((o) => [o.id, { ...o, tableName: o.tableId ? (names.get(o.tableId) ?? null) : null }]),
+    );
   }
 
   async timersByTable(branchId: string): Promise<Map<string, TableTimer>> {
@@ -640,6 +1227,7 @@ export class TableTimeService {
 
     const tz = await this.timeZone(branchId);
     const tariffs = await this.tariffsOf(branchId);
+    const bills = await this.billsOf(sessions);
     const now = new Date();
     for (const session of sessions) {
       const place = await this.placeOf(branchId, session.tableId).catch(() => null);
@@ -657,6 +1245,7 @@ export class TableTimeService {
         prepaidEndsAt: live.prepaidEndsAt,
         prepaidWarning: live.prepaidWarning,
         prepaidOver: live.prepaidOver,
+        ...billPlace(session.orderId ? bills.get(session.orderId) : undefined),
       });
     }
     return out;
@@ -676,19 +1265,12 @@ export class TableTimeService {
       where: { branchId: ctx.branchId, status: { not: 'CLOSED' } },
     });
     const byTable = new Map(sessions.map((s) => [s.tableId, s]));
-    const orderIds = sessions.map((s) => s.orderId).filter((v): v is string => !!v);
-    const orders = orderIds.length
-      ? await this.prisma.order.findMany({
-          where: { id: { in: orderIds } },
-          select: { id: true, orderNumber: true, total: true },
-        })
-      : [];
-    const byOrder = new Map(orders.map((o) => [o.id, o]));
+    const byOrder = await this.billsOf(sessions);
 
     const items = [] as unknown[];
     for (const table of tables) {
       const place: TablePlace = { tableId: table.id, hallId: table.hallId };
-      const rule = tariffAt(tariffs, now, place, tz);
+      const rule = tariffOrLast(tariffs, now, place, tz);
       const session = byTable.get(table.id);
       const live = session
         ? await this.liveOf(session, place, tariffs, tz, now)
@@ -706,6 +1288,8 @@ export class TableTimeService {
         session: live,
         orderId: session?.orderId ?? null,
         orderNumber: order?.orderNumber ?? null,
+        orderTableId: order?.tableId ?? null,
+        orderTableName: order?.tableName ?? null,
         billTotal: order ? order.total.toFixed(2) : null,
       });
     }
@@ -976,26 +1560,12 @@ export class TableTimeService {
     tz: string,
     now: Date,
   ) {
+    const chain = await this.chainOf(session);
     const stored = await this.prisma.tableSessionSpan.findMany({
-      where: { sessionId: session.id },
+      where: { sessionId: { in: chain.map((s) => s.id) } },
       orderBy: { startedAt: 'asc' },
     });
-    const chainSpans = session.movedFromSessionId
-      ? await this.prisma.tableSessionSpan.findMany({
-          where: { sessionId: { in: (await this.chainOf(session)).map((s) => s.id) } },
-          orderBy: { startedAt: 'asc' },
-        })
-      : stored;
-
-    const past: TimeSpan[] = chainSpans.map((r) => ({
-      tariffId: r.tariffId,
-      name: r.nameSnapshot,
-      startedAt: r.startedAt,
-      endedAt: r.endedAt,
-      minutes: Math.max(0, (r.endedAt.getTime() - r.startedAt.getTime()) / 60_000),
-      pricePerHour: r.pricePerHour,
-      amount: r.amount,
-    }));
+    const past: TimeSpan[] = stored.map(spanOf);
     const running =
       session.status === 'RUNNING'
         ? splitSpans({ tariffs, place, timeZone: tz, from: session.resumedAt, to: now })
@@ -1004,11 +1574,19 @@ export class TableTimeService {
     const minutes = all.reduce((sum, s) => sum + s.minutes, 0);
     const amount = round2(all.reduce((sum, s) => sum.add(s.amount), ZERO));
 
+    // Предел считается от начала всей игры, а не от переноса, и стоит вместе
+    // с часами, пока они на паузе.
+    const pausedNow =
+      session.status === 'PAUSED' && session.pausedAt
+        ? Math.max(0, now.getTime() - session.pausedAt.getTime())
+        : 0;
     const prepaidEndsAt =
       session.prepaidMinutes != null
         ? new Date(
-            session.startedAt.getTime() +
-              (session.prepaidMinutes + Math.round(session.pausedSeconds / 60)) * 60_000,
+            chain[0].startedAt.getTime() +
+              session.prepaidMinutes * 60_000 +
+              session.pausedSeconds * 1000 +
+              pausedNow,
           )
         : null;
 

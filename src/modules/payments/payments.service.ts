@@ -83,6 +83,7 @@ export class PaymentsService {
     if (TERMINAL_STATUSES.includes(order.orderStatus)) {
       httpFail(400, 'Order is already paid, closed, or cancelled');
     }
+    await this.orders.assertNoRunningGame(orderId);
 
     // A bill can be settled in several goes — half cash, half card — so each
     // capture is checked against what is still owed rather than the total.
@@ -566,6 +567,7 @@ export class PaymentsService {
     if (TERMINAL_STATUSES.includes(order.orderStatus)) {
       httpFail(400, 'Order is already closed or cancelled');
     }
+    await this.orders.assertNoRunningGame(orderId);
 
     const shortfall = round2(money(order.total).sub(order.amountPaid));
     const isShort = shortfall.gt(0);

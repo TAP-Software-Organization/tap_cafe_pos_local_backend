@@ -1,14 +1,22 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import { SplitLineDto } from '../orders/dto/split-order.dto';
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
   IsBoolean,
   IsInt,
   IsNumber,
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   MaxLength,
   Min,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
 
 export class CreateTariffDto {
@@ -127,6 +135,18 @@ export class StartSessionDto {
   @IsBoolean()
   overrideBookingHold?: boolean;
 
+  /// Гости едят за одним столом, а играют на другом: время идёт на их счёт,
+  /// и своего счёта у бильярдного стола нет.
+  @ApiPropertyOptional({ description: 'Открытый счёт, на который идёт игра' })
+  @IsOptional()
+  @IsUUID()
+  orderId?: string;
+
+  /// За прошлую игру ещё не заплатили, а новая компания уже у стола.
+  @ApiPropertyOptional({ description: 'Открыть этому столу отдельный счёт' })
+  @IsOptional()
+  @IsBoolean()
+  newBill?: boolean;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -161,4 +181,52 @@ export class PauseSessionDto {
   @IsString()
   @MaxLength(250)
   reason?: string;
+}
+
+export class SessionBillDto {
+  @ApiProperty({ description: 'Счёт, на который перенести игру; null — отдельный счёт стола', nullable: true })
+  @ValidateIf((o) => o.orderId !== null)
+  @IsUUID()
+  orderId!: string | null;
+}
+
+export class RoundDto {
+  @ApiProperty({ type: [String], description: 'Кто платит за партию; несколько — поровну' })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(6)
+  @IsString({ each: true })
+  @MaxLength(30, { each: true })
+  // Запятая и двоеточие разделяют имена в строке партии.
+  @Matches(/^[^,:·]*\S[^,:·]*$/, { each: true, message: 'Имя игрока — без запятых и двоеточий' })
+  payers!: string[];
+}
+
+export class SettleDto {
+  @ApiPropertyOptional({ description: 'Сколько человек играет, вместе с уходящим' })
+  @IsOptional()
+  @IsInt()
+  @Min(2)
+  @Max(10)
+  parts?: number;
+
+  @ApiPropertyOptional({ description: 'Игрок, который платит за свои партии' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  payer?: string;
+
+  @ApiPropertyOptional({ description: 'Как назвать гостя в счёте' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  name?: string;
+
+  @ApiPropertyOptional({ type: [SplitLineDto], description: 'Его блюда' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(200)
+  @ValidateNested({ each: true })
+  @Type(() => SplitLineDto)
+  lines?: SplitLineDto[];
 }

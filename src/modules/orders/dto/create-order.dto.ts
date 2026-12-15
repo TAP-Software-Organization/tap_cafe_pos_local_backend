@@ -52,6 +52,14 @@ export class CreateOrderDto {
   @IsBoolean()
   overrideBookingHold?: boolean;
 
+  /// Новые гости за столом, чей прошлый счёт ещё открыт: попросили счёт, но
+  /// не заплатили, или его забыли закрыть. Заказ встаёт рядом отдельным
+  /// счётом. Без поля блюда, как и раньше, ложатся в открытый счёт стола.
+  @ApiProperty({ required: false, description: 'Open a separate bill at an occupied table' })
+  @IsOptional()
+  @IsBoolean()
+  newBill?: boolean;
+
   /// STAFF — «Персонал»: сотрудникам и знакомым, без стола; платится как
   /// обычный заказ (8 дек 2026).
   @ApiProperty({ enum: ['DINE_IN', 'TAKEAWAY', 'DELIVERY', 'STAFF'] })

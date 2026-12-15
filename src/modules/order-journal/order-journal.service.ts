@@ -72,6 +72,12 @@ export type OrderEventAction =
   | 'table_time.moved'
   | 'table_time.extended'
   | 'table_time.stopped'
+  // Игра перенесена на другой счёт, партия записана на игрока, отметка
+  // отменена, уходящий гость рассчитан отдельно (15 дек 2026).
+  | 'table_time.rebilled'
+  | 'table_time.round'
+  | 'table_time.round_undone'
+  | 'table_time.guest_settled'
   // «На проверке»: админ отметил пункт (ключ пункта в details.key).
   | 'review.checked'
   | 'review.question';

@@ -10,6 +10,9 @@ import {
   ExtendSessionDto,
   MoveSessionDto,
   PauseSessionDto,
+  RoundDto,
+  SessionBillDto,
+  SettleDto,
   StartSessionDto,
   UpdateTariffDto,
 } from './table-time.dto';
@@ -145,5 +148,59 @@ export class TableTimeController {
   @ApiOperation({ summary: 'Время кончилось: счёт за игру ложится в счёт стола' })
   stop(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.time.stop(ctx, id);
+  }
+
+  @Post('sessions/:id/bill')
+  @RequirePermission('orders.table_time')
+  @ApiOperation({ summary: 'Перенести игру на счёт другого стола или на отдельный счёт' })
+  bill(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: SessionBillDto,
+  ) {
+    return this.time.setBill(ctx, id, dto.orderId);
+  }
+
+  @Post('sessions/:id/round')
+  @RequirePermission('orders.table_time')
+  @ApiOperation({ summary: 'Партия кончилась: записать её время на того, кто платит' })
+  round(@CurrentContext() ctx: RequestContext, @Param('id') id: string, @Body() dto: RoundDto) {
+    return this.time.round(ctx, id, dto.payers);
+  }
+
+  @Delete('sessions/:id/round')
+  @RequirePermission('orders.table_time')
+  @ApiOperation({ summary: 'Отменить последнюю отметку партии' })
+  undoRound(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.time.undoRound(ctx, id);
+  }
+
+  @Get('orders/:orderId')
+  @RequirePermission('orders.view')
+  @ApiOperation({ summary: 'Игры счёта: время, партии, кто уже рассчитался' })
+  ofOrder(@CurrentContext() ctx: RequestContext, @Param('orderId') orderId: string) {
+    return this.time.ofOrder(ctx, orderId);
+  }
+
+  @Post('orders/:orderId/settle/preview')
+  @RequirePermission('orders.table_time')
+  @ApiOperation({ summary: 'Сколько заплатит за время гость, который уходит' })
+  settlePreview(
+    @CurrentContext() ctx: RequestContext,
+    @Param('orderId') orderId: string,
+    @Body() dto: SettleDto,
+  ) {
+    return this.time.settlePreview(ctx, orderId, dto);
+  }
+
+  @Post('orders/:orderId/settle')
+  @RequirePermission('orders.table_time')
+  @ApiOperation({ summary: 'Рассчитать уходящего гостя отдельным счётом, игра идёт дальше' })
+  settle(
+    @CurrentContext() ctx: RequestContext,
+    @Param('orderId') orderId: string,
+    @Body() dto: SettleDto,
+  ) {
+    return this.time.settle(ctx, orderId, dto);
   }
 }

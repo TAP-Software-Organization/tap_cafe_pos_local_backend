@@ -168,7 +168,7 @@ const ROLE_PERMISSIONS: Record<string, string[]> = {
     'tables.set_status',
     'customers.manage',
   ],
-  WAITER: ['orders.create', 'orders.view', 'menu.view', 'tables.view', 'tables.set_status'],
+  WAITER: ['orders.create', 'orders.view', 'orders.table_time', 'menu.view', 'tables.view', 'tables.set_status'],
   KITCHEN: ['kitchen.view', 'kitchen.update_status', 'orders.view'],
   // 8 Dec 2026 — the same sets as the cloud's seed and its migration
   // 20261208150000_staff_roles. Sees orders, reports and stock; changes nothing.

@@ -581,7 +581,14 @@ export class TablesService {
         orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] },
       },
     });
-    if (active === 0) {
+    // На столе играют, а счёт — у стола, где едят: стол занят игрой.
+    const playing =
+      active === 0
+        ? await this.prisma.tableSession.count({
+            where: { tableId, status: { not: 'CLOSED' } },
+          })
+        : 0;
+    if (active === 0 && playing === 0) {
       await this.prisma.diningTable.update({
         where: { id: tableId },
         data: { status: status satisfies TableStatusValue },

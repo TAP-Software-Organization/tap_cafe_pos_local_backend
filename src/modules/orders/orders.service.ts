@@ -368,6 +368,17 @@ type BillableLine = {
 dayjs.extend(utcPlugin);
 dayjs.extend(timezonePlugin);
 
+/// Одна строка времени в счёте. `discount` — за неё уже заплатил ушедший гость.
+export interface TimeLine {
+  sessionId: string;
+  name: string;
+  amount: Prisma.Decimal | number | string;
+  discount?: boolean;
+}
+
+/// Чем кончается строка «Гость 1 рассчитался · счёт №5» — по номеру её находят.
+export const guestBillTail = (orderNumber: number) => `· счёт №${publicOrderNumber(orderNumber)}`;
+
 @Injectable()
 export class OrdersService {
   private readonly logger = new Logger(OrdersService.name);
@@ -769,6 +780,7 @@ export class OrdersService {
     const manualDeliveryFee = dto.deliveryFee != null ? money(dto.deliveryFee) : null;
 
     let hold: BookingHold | null = null;
+    let besideOrderId: string | null = null;
     if (dto.orderType === 'DINE_IN') {
       if (!dto.tableId) {
         httpFail(400, 'tableId is required for a DINE_IN order');
@@ -808,7 +820,11 @@ export class OrdersService {
       // table, fills the basket and sends it exactly as they did the first
       // time.
       const active = await this.findActiveOrderForTable(dto.tableId!);
-      if (active) {
+      if (active && dto.newBill === true) {
+        // Второй счёт того же стола: стоит рядом с основным, как отделённый
+        // (split_from_order_id), — правило «один основной счёт на стол» цело.
+        besideOrderId = active.splitFromOrderId ?? active.id;
+      } else if (active) {
         await this.tables.markOccupied(dto.tableId);
         // Order-level words — the note, the customer's name — are not
         // carried over. The order already has its own, and replacing the
@@ -853,6 +869,7 @@ export class OrdersService {
         tenantId: ctx.tenantId,
         branchId: ctx.branchId,
         tableId: dto.orderType === 'DINE_IN' ? dto.tableId : undefined,
+        splitFromOrderId: besideOrderId,
         orderType: dto.orderType,
         guestsCount: dto.guestsCount,
         customerName: dto.customerName,
@@ -1688,7 +1705,10 @@ export class OrdersService {
   ///
   /// Счёт уже открыт — возвращаем его: время ложится на тот же счёт, что и
   /// еда, и стол держит его до оплаты.
-  async openTableBill(ctx: RequestContext, tableId: string) {
+  ///
+  /// `separate` — новая компания, а прошлый счёт стола ещё не закрыт: счёт
+  /// встаёт рядом, как второй счёт стола в createOrder.
+  async openTableBill(ctx: RequestContext, tableId: string, separate = false) {
     const shift = await this.prisma.shift.findFirst({
       where: { branchId: ctx.branchId, status: 'OPEN' },
     });
@@ -1705,7 +1725,7 @@ export class OrdersService {
     const head = table!.parentTableId ?? table!.id;
 
     const active = await this.activeOrderRowForTable(head);
-    if (active) {
+    if (active && !separate) {
       await this.tables.markOccupied(head);
       return { id: active.id, orderNumber: active.orderNumber, tableId: head, opened: false };
     }
@@ -1714,6 +1734,7 @@ export class OrdersService {
       tenantId: ctx.tenantId,
       branchId: ctx.branchId,
       tableId: head,
+      splitFromOrderId: active ? (active.splitFromOrderId ?? active.id) : null,
       orderType: 'DINE_IN',
       createdBy: ctx.userId,
       servedBy: ctx.userId,
@@ -1742,53 +1763,115 @@ export class OrdersService {
     return { id: opened.id, orderNumber: opened.orderNumber, tableId: head, opened: true };
   }
 
-  /// Строка счёта за время стола.
+  /// Строки счёта за время стола: игра целиком или по игрокам, и «минус» за
+  /// каждого, кто уже рассчитался отдельным счётом.
   ///
-  /// Фиксированная сумма, посчитанная сеансом, с названием, которое гость
-  /// читает: «Бильярд · Стол 3 · 1 ч 40 мин». Процент за обслуживание на неё
-  /// не встаёт — он считается от еды после акций (order-pricing.ts).
+  /// Фиксированные суммы, посчитанные сеансом, с названиями, которые гость
+  /// читает. Процент за обслуживание на них не встаёт — он считается от еды
+  /// после акций (order-pricing.ts).
   ///
-  /// Повторный вызов по тому же сеансу переписывает его строку, а не
-  /// добавляет вторую: поправленное время должно менять счёт, а не удваивать
-  /// его.
-  async putTimeCharge(
+  /// Строки этой игры (`sessionIds` — вся цепочка переносов) переписываются,
+  /// а не добавляются: поправленное время меняет счёт, а не удваивает его.
+  async putTimeLines(
     ctx: RequestContext,
     orderId: string,
-    line: { sessionId: string; name: string; amount: Prisma.Decimal | number | string },
+    sessionIds: string[],
+    lines: TimeLine[],
   ) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
 
     await this.prisma.$transaction(async (tx) => {
       await tx.orderServiceCharge.deleteMany({
-        where: { orderId: order.id, tableSessionId: line.sessionId },
+        where: { orderId: order.id, tableSessionId: { in: sessionIds } },
       });
-      await tx.orderServiceCharge.create({
-        data: {
-          orderId: order.id,
-          serviceChargeId: null,
-          tableSessionId: line.sessionId,
-          nameSnapshot: line.name,
-          nameRuSnapshot: line.name,
-          direction: 'CHARGE',
-          chargeType: 'FIXED',
-          amount: money(line.amount),
-          atCost: false,
-          createdBy: ctx.userId ?? null,
-        },
-      });
+      for (const line of lines) await this.writeTimeLine(tx, ctx, order.id, line);
       await this.recomputeTotalsIn(tx, order.id);
     });
 
     const updated = await this.findOwned(order.id, ctx.branchId);
-    await this.journal.recordAfter(ctx, {
-      action: 'order.service_added',
-      order: { id: updated.id, orderNumber: updated.orderNumber },
-      amount: money(line.amount),
-      details: { name: line.name },
-    });
+    for (const line of lines) {
+      await this.journal.recordAfter(ctx, {
+        action: 'order.service_added',
+        order: { id: updated.id, orderNumber: updated.orderNumber },
+        amount: money(line.amount),
+        details: { name: line.name },
+      });
+    }
     await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
     return updated;
+  }
+
+  private async writeTimeLine(
+    tx: Prisma.TransactionClient,
+    ctx: RequestContext,
+    orderId: string,
+    line: TimeLine,
+  ) {
+    const name = line.name.slice(0, 120);
+    await tx.orderServiceCharge.create({
+      data: {
+        orderId,
+        serviceChargeId: null,
+        tableSessionId: line.sessionId,
+        nameSnapshot: name,
+        nameRuSnapshot: name,
+        direction: line.discount ? 'DISCOUNT' : 'CHARGE',
+        chargeType: 'FIXED',
+        amount: money(line.amount),
+        atCost: false,
+        createdBy: ctx.userId ?? null,
+      },
+    });
+  }
+
+  /// Пока игра идёт, её времени в счёте нет: закрыть такой счёт — значит
+  /// подарить время (15 дек 2026 — так оно и терялось, если за еду платили
+  /// посреди игры).
+  async assertNoRunningGame(orderId: string): Promise<void> {
+    const game = await this.prisma.tableSession.findFirst({
+      where: { orderId, status: { not: 'CLOSED' } },
+      select: { tableId: true },
+    });
+    if (!game) return;
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: game.tableId },
+      select: { name: true },
+    });
+    httpFail(
+      409,
+      `Стол «${table?.name ?? '—'}» ещё играет — остановите игру или рассчитайте уходящего гостя отдельно`,
+    );
+  }
+
+  /// Счёт ушедшего гостя отменили, а игра уже посчитана: его доля
+  /// возвращается в главный счёт, иначе её не заплатит никто. Пока игра идёт,
+  /// возвращать нечего — на стопе отменённый счёт просто не вычтется.
+  private async returnGuestShare(
+    ctx: RequestContext,
+    order: { id: string; orderNumber: number; serviceCharges: { tableSessionId: string | null }[] },
+  ) {
+    const sessionIds = order.serviceCharges
+      .map((c) => c.tableSessionId)
+      .filter((id): id is string => !!id);
+    if (!sessionIds.length) return;
+    const minus = await this.prisma.orderServiceCharge.findMany({
+      where: {
+        tableSessionId: { in: sessionIds },
+        direction: 'DISCOUNT',
+        nameSnapshot: { endsWith: guestBillTail(order.orderNumber) },
+        order: { orderStatus: { notIn: ['CLOSED', 'CANCELLED'] } },
+      },
+      select: { id: true, orderId: true },
+    });
+    for (const line of minus) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.orderServiceCharge.delete({ where: { id: line.id } });
+        await this.recomputeTotalsIn(tx, line.orderId);
+      });
+      const main = await this.findOwned(line.orderId, ctx.branchId);
+      await this.notifyOrderChanged(main, 'ORDER_UPDATED', main);
+    }
   }
 
   async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
@@ -2454,7 +2537,15 @@ export class OrdersService {
    * отметками «напечатано», «готовится», «готово», «подано». Всё — одна
    * транзакция: номер, строки, услуги и пересчёт обоих заказов.
    */
-  async splitOrder(ctx: RequestContext, orderId: string, dto: SplitOrderDto) {
+  async splitOrder(
+    ctx: RequestContext,
+    orderId: string,
+    dto: SplitOrderDto,
+    /// Счёт гостя, который уходит раньше остальных: его доля времени, по
+    /// желанию — его блюда. Блюд может не быть вовсе, и может не остаться ни
+    /// одного у тех, кто играет дальше.
+    guest?: { name: string; time: TimeLine[] },
+  ) {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, SPLITTABLE_STATUSES, 'Only a live order can be split');
     if (order.orderType === 'DELIVERY') {
@@ -2482,7 +2573,7 @@ export class OrdersService {
     }
     const leftBehind = live.reduce((n, i) => n + i.quantity, 0) -
       picks.reduce((n, p) => n + p.quantity, 0);
-    if (leftBehind <= 0) {
+    if (leftBehind <= 0 && !guest) {
       httpFail(400, 'Nothing would be left on this order — move the table instead');
     }
 
@@ -2546,8 +2637,8 @@ export class OrdersService {
             sentAt: order.sentAt,
             readyAt: order.readyAt,
             servedAt: order.servedAt,
-            customerName: order.customerName,
-            customerPhone: order.customerPhone,
+            customerName: guest?.name ?? order.customerName,
+            customerPhone: guest ? null : order.customerPhone,
             note: target || sameTable ? origin : `${origin}. Без стола`,
             createdBy: ctx.userId,
             servedBy: order.servedBy,
@@ -2600,15 +2691,20 @@ export class OrdersService {
         }
         // Автоуслуги — того стола, куда встал заказ, или того, за которым
         // гости сидели, если стола нет.
-        await this.attachAutoServices(
-          {
-            id: created.id,
-            branchId: order.branchId,
-            orderType: order.orderType,
-            tableId: target?.id ?? order.tableId,
-          },
-          tx,
-        );
+        // Уходящему гостю — нет: проценты он получил выше, а твёрдая плата за
+        // стол остаётся тем, кто за ним сидит.
+        if (!guest) {
+          await this.attachAutoServices(
+            {
+              id: created.id,
+              branchId: order.branchId,
+              orderType: order.orderType,
+              tableId: target?.id ?? order.tableId,
+            },
+            tx,
+          );
+        }
+        for (const line of guest?.time ?? []) await this.writeTimeLine(tx, ctx, created.id, line);
 
         await this.recomputeTotalsIn(tx, order.id);
         await this.recomputeTotalsIn(tx, created.id);
@@ -3316,6 +3412,8 @@ export class OrdersService {
       httpFail(400, 'This order is already closed');
     }
     const copyOnly = order.orderStatus === 'CLOSED';
+    // Времени в счёте ещё нет — гость получил бы бумагу на одну еду.
+    if (!copyOnly) await this.assertNoRunningGame(order.id);
     // Счёт бильярдного стола часто состоит из одного времени: компания
     // отыграла час и ушла, ничего не заказав. Пока бумагу давали только за
     // еду, кассир не мог напечатать такой счёт вовсе (Расул, 15 дек 2026).
@@ -3667,6 +3765,7 @@ export class OrdersService {
     { internal = false }: { internal?: boolean } = {},
   ) {
     const order = await this.findOwned(orderId, ctx.branchId);
+    if (!internal) await this.assertNoRunningGame(order.id);
     this.requireStatus(order, CANCELLABLE_STATUSES, 'Order can no longer be cancelled');
     // A delivery the courier has paid for is the courier's money in the
     // drawer. Cancelling it here would leave that money CAPTURED against an
@@ -3711,6 +3810,7 @@ export class OrdersService {
       });
     });
     await this.tables.releaseIfNoActiveOrders(order.tableId);
+    await this.returnGuestShare(ctx, order);
     await this.printKitchenStop(order, dto.reason);
     await this.notifyOrderChanged(cancelled, 'ORDER_UPDATED', cancelled);
     return cancelled;

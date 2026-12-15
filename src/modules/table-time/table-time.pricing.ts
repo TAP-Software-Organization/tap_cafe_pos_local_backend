@@ -114,6 +114,44 @@ export function tariffAt(
   )[0];
 }
 
+/** Сколько минут после закрытия окна ещё держится его цена. */
+export const TAIL_MINUTES = 12 * 60;
+
+/**
+ * Правило на эту минуту — а если окна кончились, то последнее из них.
+ *
+ * Тарифы зала заводят до 24:00, а зал играет за полночь: раньше такая игра
+ * после двенадцати шла бесплатно, а новую нельзя было начать. Теперь цена
+ * последнего окна держится, пока не начнётся следующее (но не дольше
+ * двенадцати часов: стол, который продаётся только в выходные, в среду
+ * по-прежнему не продаётся).
+ */
+export function tariffOrLast(
+  tariffs: readonly TimeTariff[],
+  at: Date,
+  place: TablePlace,
+  timeZone: string,
+): TimeTariff | null {
+  const live = tariffAt(tariffs, at, place, timeZone);
+  if (live) return live;
+  const { minutes } = minutesInZone(at, timeZone);
+  const ends = [
+    ...new Set(
+      tariffs
+        .filter((t) => fitsPlace(t, place))
+        .map((t) => (minutes - t.toMinute + 2 * DAY) % DAY),
+    ),
+  ]
+    .filter((ago) => ago <= TAIL_MINUTES)
+    .sort((a, b) => a - b);
+  for (const ago of ends) {
+    // Минута до конца окна: именно в ней правило ещё действовало.
+    const last = tariffAt(tariffs, new Date(at.getTime() - (ago + 1) * 60_000), place, timeZone);
+    if (last) return last;
+  }
+  return null;
+}
+
 /**
  * Ближайшая минута, в которой может смениться правило: край любого окна или
  * полночь (с ней меняется день недели). Так разбивка не перебирает минуты по
@@ -161,7 +199,7 @@ export function splitSpans(input: {
   // Хватает на неделю непрерывной игры: дальше — испорченные данные, и
   // бесконечный цикл в кассе хуже обрезанного счёта.
   for (let guard = 0; guard < 400 && cursor < to; guard++) {
-    const t = tariffAt(tariffs, cursor, place, timeZone);
+    const t = tariffOrLast(tariffs, cursor, place, timeZone);
     const boundary = nextBoundary(tariffs, cursor, place, timeZone);
     const end = boundary < to ? boundary : to;
     const minutes = minutesBetween(cursor, end);
@@ -236,7 +274,18 @@ export function billSession(input: {
     ceilTo(minutesPlayed, input.roundingMinutes),
   );
 
-  const spans = input.spans.map((s) => ({ ...s, minutes: Math.floor(s.minutes) }));
+  // Целые минуты — нарастающим итогом: если округлять каждый отрезок сам по
+  // себе, потерянные доли собираются на последнем, и партии одного игрока
+  // доплачивал бы другой.
+  let exact = 0;
+  let given = 0;
+  const spans = input.spans.map((s) => {
+    exact += s.minutes;
+    const upTo = Math.floor(exact + 1e-9);
+    const minutes = upTo - given;
+    given = upTo;
+    return { ...s, minutes };
+  });
   if (spans.length === 0) {
     return { spans: [], minutesBilled: 0, minutesPlayed: 0, amount: ZERO };
   }
@@ -255,4 +304,119 @@ export function humanMinutes(minutes: number): string {
   if (h === 0) return `${m} мин`;
   if (m === 0) return `${h} ч`;
   return `${h} ч ${m} мин`;
+}
+
+// ───────────────────────── партии ─────────────────────────
+
+/**
+ * Партия записана в имени отрезка: «VIP · день · партия 3: Мурат, Аман».
+ *
+ * Отрезок и так хранит начало, конец и деньги партии — не хватало только
+ * того, кто платит. В имени это видно везде, где отрезки уже показывают, и
+ * боксу с облаком не нужна новая колонка.
+ */
+const ROUND = /^(.*) · партия (\d+): (.+)$/;
+const NAME_LIMIT = 120;
+
+export function roundOf(name: string): { tariff: string; no: number; payers: string[] } | null {
+  const m = ROUND.exec(name);
+  if (!m) return null;
+  return { tariff: m[1], no: Number(m[2]), payers: m[3].split(', ') };
+}
+
+export function withRound(tariff: string, no: number, payers: readonly string[]): string {
+  const tail = ` · партия ${no}: ${payers.join(', ')}`;
+  return `${tariff.slice(0, NAME_LIMIT - tail.length)}${tail}`;
+}
+
+export interface GameRound {
+  /** Номер партии; null — время, которое ещё никому не записали. */
+  no: number | null;
+  payers: string[];
+  startedAt: Date;
+  endedAt: Date;
+  minutes: number;
+  amount: Money;
+}
+
+/** Отрезки по партиям: партия через границу цены — два отрезка, но одна. */
+export function roundsOf(spans: readonly TimeSpan[]): GameRound[] {
+  const out: GameRound[] = [];
+  for (const s of spans) {
+    const r = roundOf(s.name);
+    const no = r?.no ?? null;
+    const last = out[out.length - 1];
+    if (last && last.no === no) {
+      last.endedAt = s.endedAt;
+      last.minutes += s.minutes;
+      last.amount = round2(last.amount.add(s.amount));
+      continue;
+    }
+    out.push({
+      no,
+      payers: r?.payers ?? [],
+      startedAt: s.startedAt,
+      endedAt: s.endedAt,
+      minutes: s.minutes,
+      amount: money(s.amount),
+    });
+  }
+  return out;
+}
+
+/** Поделить сумму поровну до копейки: остаток достаётся последнему. */
+export function shareOut(amount: Money, parts: number): Money[] {
+  const each = round2(amount.div(parts));
+  const out = Array.from({ length: parts }, () => each);
+  out[parts - 1] = round2(amount.sub(each.mul(parts - 1)));
+  return out;
+}
+
+export interface PayerTotal {
+  /** null — время без отметки, оно общее. */
+  name: string | null;
+  minutes: number;
+  amount: Money;
+}
+
+/** Кто сколько должен: партии игрока суммой, общее время — последним. */
+export function payerTotals(rounds: readonly GameRound[]): PayerTotal[] {
+  const by = new Map<string | null, PayerTotal>();
+  const add = (name: string | null, minutes: number, amount: Money) => {
+    const row = by.get(name) ?? { name, minutes: 0, amount: ZERO };
+    row.minutes += minutes;
+    row.amount = round2(row.amount.add(amount));
+    by.set(name, row);
+  };
+  for (const r of rounds) {
+    if (!r.payers.length) {
+      add(null, r.minutes, r.amount);
+      continue;
+    }
+    const money_ = shareOut(r.amount, r.payers.length);
+    const minutes = shareMinutes(r.minutes, r.payers.length);
+    r.payers.forEach((p, i) => add(p, minutes[i], money_[i]));
+  }
+  const rows = [...by.values()];
+  return [...rows.filter((r) => r.name !== null), ...rows.filter((r) => r.name === null)];
+}
+
+function shareMinutes(minutes: number, parts: number): number[] {
+  const each = Math.floor(minutes / parts);
+  const out = Array.from({ length: parts }, () => each);
+  out[parts - 1] = minutes - each * (parts - 1);
+  return out;
+}
+
+/**
+ * Секунды между последней партией и «Стоп» — не отдельная игра: без этого
+ * счёт заканчивался бы строкой «общее · 1 мин», о которой никто не играл.
+ */
+export function withoutCrumbs(spans: readonly TimeSpan[]): TimeSpan[] {
+  const last = spans.map((s) => roundOf(s.name)).findLastIndex((r) => r !== null);
+  if (last < 0) return [...spans];
+  const rest = spans.slice(last + 1).reduce((n, s) => n + s.minutes, 0);
+  if (rest >= 1) return [...spans];
+  const round = roundOf(spans[last].name)!;
+  return spans.map((s, i) => (i > last ? { ...s, name: withRound(s.name, round.no, round.payers) } : s));
 }
