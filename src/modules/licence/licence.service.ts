@@ -11,6 +11,7 @@ import {
   OPEN_SHIFT_LIMIT_MS,
   parsePublicKey,
   replacement,
+  SignedLicence,
   verifyLicence,
 } from './licence-rules';
 import { LICENCE_CLOCK, LicenceTime, parseStoredTime } from './licence-time';
@@ -63,6 +64,26 @@ export class LicenceService implements OnModuleDestroy {
     if (!held) return { state: 'NONE', daysLeft: null, validUntil: null };
     const { state, daysLeft } = this.step(held);
     return { state, daysLeft, validUntil: new Date(held.validUntil).toISOString() };
+  }
+
+  /**
+   * The signed licence this box holds, for the guest tablets on its LAN.
+   *
+   * Handed over exactly as the cloud sent it, because a tablet checks the
+   * signature itself rather than taking this box's word for anything. That is
+   * the point of serving it at all: a tablet keeps its own menu and runs for
+   * weeks out of reach, so one that trusted a live answer would light up the
+   * moment a cafe that had stopped paying unplugged this box.
+   *
+   * No licence to hand over, and the caller is told why in the same words the
+   * box uses about itself.
+   */
+  forTablets(): { state: LicenceStatus['state']; signed: SignedLicence | null } {
+    if (!this.key) return { state: 'OFF', signed: null };
+    if (this.standingDown()) return { state: 'NOT_ENFORCED', signed: null };
+    const held = this.held();
+    if (!held) return { state: 'NONE', signed: null };
+    return { state: this.step(held).state, signed: held.signed };
   }
 
   /**

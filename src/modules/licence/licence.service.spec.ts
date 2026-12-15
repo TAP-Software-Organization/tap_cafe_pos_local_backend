@@ -313,6 +313,48 @@ describe('LicenceService', () => {
     });
   });
 
+  describe('what the tablets are given', () => {
+    it('hands over the signed licence exactly as it came', () => {
+      const signed = issuer.licence(BRANCH, issuedAt, validUntil);
+      const service = boot();
+      service.accept(signed, 'cloud');
+
+      const answer = service.forTablets();
+
+      expect(answer.state).toBe('OK');
+      // Byte for byte: a tablet checks this signature itself, and
+      // re-serialising would break it.
+      expect(answer.signed).toEqual(signed);
+    });
+
+    it('says the state a tablet needs, with nothing to hand over', () => {
+      expect(boot().forTablets()).toEqual({ state: 'NONE', signed: null });
+    });
+
+    it('says OFF where the mechanism is not switched on', () => {
+      delete process.env.LICENCE_PUBLIC_KEY;
+
+      expect(boot().forTablets()).toEqual({ state: 'OFF', signed: null });
+    });
+
+    it('says NOT_ENFORCED while the cloud says so, and holds the licence back', () => {
+      const service = licensed();
+      service.standDown();
+
+      expect(service.forTablets()).toEqual({ state: 'NOT_ENFORCED', signed: null });
+    });
+
+    it('still hands over a licence that has run out, so a tablet can see that too', () => {
+      const service = licensed();
+      liveThrough(service, -5, 23);
+
+      const answer = service.forTablets();
+
+      expect(answer.state).toBe('BLOCKED');
+      expect(answer.signed).not.toBeNull();
+    });
+  });
+
   describe('the clock', () => {
     it('does not go back when the system clock does', () => {
       const service = licensed();
