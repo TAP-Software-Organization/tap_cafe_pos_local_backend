@@ -217,6 +217,7 @@ export class TablesService {
         name: dto.name,
         parentTableId: dto.parentTableId,
         maxPeople: dto.maxPeople,
+        timeOnly: dto.timeOnly ?? false,
       },
       include: { waiterAssignments: true, childTables: JOINED_TABLES },
     });

@@ -711,6 +711,24 @@ export class OrdersService {
 
   /// Официант берёт заказ «со стола», если стол его — или ничей: о таком
   /// заказе тогда слышат все официанты, и принять его должен мочь любой.
+  /// Стол, который продаётся часами и только часами: бильярд, приставка,
+  /// караоке-комната. Еду в его счёт не пробивают — рядом стоит обычный
+  /// столик, и она идёт туда, своим счётом и своим чеком (Расул, 16 дек
+  /// 2026: «за время платит отдельно, за еду отдельно»).
+  ///
+  /// Время сюда не попадает: его счёт открывает `openTableBill`, минуя этот
+  /// путь, — иначе игру нельзя было бы ни начать, ни остановить.
+  private async assertTableTakesFood(tableId: string | null | undefined) {
+    if (!tableId) return;
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      select: { name: true, timeOnly: true },
+    });
+    if (table?.timeOnly) {
+      httpFail(400, `Стол «${table.name}» продаётся только временем — еда идёт на обычный стол`);
+    }
+  }
+
   private async assertWaiterMayTakeFromTable(ctx: RequestContext, tableId: string) {
     if (!(await this.isWaiterRole(ctx.roleId))) return;
     const holders = await this.prisma.waiterTableAssignment.findMany({
@@ -797,6 +815,9 @@ export class OrdersService {
       // one party, so the order opens at the head table whichever of them
       // was tapped.
       dto = { ...dto, tableId: table!.parentTableId ?? table!.id };
+      // Проверяем головной стол, а не тот, на который нажали: счёт откроется
+      // у него, и именно его правило решает, можно ли сюда еду.
+      await this.assertTableTakesFood(dto.tableId);
 
       // A waiter serves their own section. The same rule already guarded
       // accepting and editing an order; opening one was the way around it.
@@ -1035,6 +1056,8 @@ export class OrdersService {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
     await this.assertCanEditOrder(ctx, order);
+    // Счёт игры открыт на бильярдном столе — дописать в него еду нельзя.
+    await this.assertTableTakesFood(order.tableId);
 
     // Staff put it on the ticket themselves, so there is nobody left to
     // confirm it — unless the order has not been accepted at all yet, in
@@ -1178,6 +1201,8 @@ export class OrdersService {
     const order = await this.findOwned(orderId, ctx.branchId);
     this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed for new items');
     await this.assertCanEditOrder(ctx, order);
+    // Счёт игры открыт на бильярдном столе — дописать в него еду нельзя.
+    await this.assertTableTakesFood(order.tableId);
 
     const acceptedAt = this.staffAcceptanceStamp(order);
     // One number for the whole submission: a waiter adding three dishes at
@@ -4126,6 +4151,9 @@ export class OrdersService {
         })
       : tapped;
     const branchId = table.hall.branchId;
+    // Планшет на бильярдном столе (если он там вообще стоит) заказывает в
+    // пустоту: еда идёт на обычный стол, а не в счёт игры.
+    await this.assertTableTakesFood(table.id);
     const branch = await this.prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
 
     // The guest path is where the branch's own switches apply. The till is
