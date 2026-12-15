@@ -179,11 +179,13 @@ describe('qa/18 — stock, end to end', () => {
     // cannot verify stock and must not refuse a guest over it.
     await sell();
 
-    expect(await onHand(brothId)).toBe(-300);
-    const broth = await balance(brothId);
-    // The minus is the report: this is the line the cafe follows back to a
-    // production act nobody wrote.
-    expect(Number(broth.onHand)).toBe(-300);
+    // Варку не записали, но бульон в минус не уходит: 300 мл — это 3 % карты,
+    // значит с полки ушли кости, из которых его варят (15 дек 2026). Отчётом
+    // служит их расход, а не отрицательный полуфабрикат.
+    expect(await onHand(brothId)).toBe(0);
+    expect(await onHand(bonesId)).toBe(8910);
+    const bones = await balance(bonesId);
+    expect(Number(bones.onHand)).toBe(8910);
   });
 
   it('puts back what a cancelled line never cooked, and keeps what it did', async () => {
