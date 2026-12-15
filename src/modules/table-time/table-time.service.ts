@@ -797,6 +797,13 @@ export class TableTimeService {
       const spans = await tx.tableSessionSpan.findMany({ where: { sessionId: { in: chain } } });
       const open = spans.filter((s) => !roundOf(s.nameSnapshot));
       if (!open.length) httpFail(400, 'С прошлой партии время ещё не шло');
+      // Два нажатия подряд: отрезок с прошлой отметки есть, а времени в нём
+      // нет. Такие «Партия 1 · 0 мин · 0.00 m» засоряли список партий и чек
+      // (Расул, 16 дек 2026, со скриншота теста). Партия — это сыгранное
+      // время, а не нажатие кнопки.
+      if (!open.some((s) => s.minutes > 0)) {
+        httpFail(400, 'С прошлой партии время ещё не шло');
+      }
       const no = Math.max(0, ...spans.map((s) => roundOf(s.nameSnapshot)?.no ?? 0)) + 1;
       for (const s of open) {
         await tx.tableSessionSpan.update({
