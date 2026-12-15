@@ -83,10 +83,25 @@ function scopeRank(t: TimeTariff): number {
 export interface TablePlace {
   tableId: string;
   hallId: string | null;
+  /** Стол продаётся только временем — бильярд, приставка, караоке. */
+  timeOnly?: boolean;
+  /** В этом зале есть хотя бы один стол «только время». */
+  hallHasTimeOnly?: boolean;
 }
 
 export function fitsPlace(t: TimeTariff, place: TablePlace): boolean {
   if (t.tableId) return t.tableId === place.tableId;
+  // Правило на зал в размеченном зале достаёт только до бильярдных столов.
+  //
+  // Расул, 16 дек 2026: «Создай просто 2 тарифа. VIP и Default» — одно
+  // правило на все восемь столов зала, то есть на зал. Но в том же зале
+  // стоят восемь обычных столиков, и правило на зал накрыло бы и их:
+  // гостю, который пришёл поужинать, насчитали бы часы.
+  //
+  // Если в зале не размечен ни один стол, правило действует на весь зал,
+  // как и раньше: караоке-комнаты, где время продают и едят прямо там,
+  // признака не ставят.
+  if (place.hallHasTimeOnly && !place.timeOnly) return false;
   if (t.hallId) return t.hallId === place.hallId;
   return true;
 }

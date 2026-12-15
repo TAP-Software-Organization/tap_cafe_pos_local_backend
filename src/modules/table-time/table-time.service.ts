@@ -1221,10 +1221,18 @@ export class TableTimeService {
     const now = tableTimeNow();
     const tables = await this.prisma.diningTable.findMany({
       where: { hall: { branchId } },
-      select: { id: true, hallId: true },
+      select: { id: true, hallId: true, timeOnly: true },
     });
+    const marked = new Set(
+      tables.filter((t) => t.timeOnly).map((t) => t.hallId),
+    );
     for (const table of tables) {
-      const place: TablePlace = { tableId: table.id, hallId: table.hallId };
+      const place: TablePlace = {
+        tableId: table.id,
+        hallId: table.hallId,
+        timeOnly: table.timeOnly,
+        hallHasTimeOnly: marked.has(table.hallId),
+      };
       const rule = tariffOrLast(tariffs, now, place, tz);
       if (!rule) continue;
       out.set(table.id, {
@@ -1303,9 +1311,17 @@ export class TableTimeService {
     const byTable = new Map(sessions.map((s) => [s.tableId, s]));
     const byOrder = await this.billsOf(sessions);
 
+    const marked = new Set(
+      tables.filter((t) => t.timeOnly).map((t) => t.hallId),
+    );
     const items = [] as unknown[];
     for (const table of tables) {
-      const place: TablePlace = { tableId: table.id, hallId: table.hallId };
+      const place: TablePlace = {
+        tableId: table.id,
+        hallId: table.hallId,
+        timeOnly: table.timeOnly,
+        hallHasTimeOnly: marked.has(table.hallId),
+      };
       const rule = tariffOrLast(tariffs, now, place, tz);
       const session = byTable.get(table.id);
       const live = session
@@ -1499,7 +1515,26 @@ export class TableTimeService {
         })
       : table;
     const live = head ?? table;
-    return { tableId: live.id, hallId: live.hallId, name: live.name };
+    return {
+      tableId: live.id,
+      hallId: live.hallId,
+      name: live.name,
+      timeOnly: live.timeOnly,
+      hallHasTimeOnly: await this.hallHasTimeOnly(live.hallId),
+    };
+  }
+
+  /// Размечен ли зал на бильярдные столы.
+  ///
+  /// От этого зависит, достаёт ли правило на зал до обычных столиков: в
+  /// размеченном зале — нет (Расул, 16 дек 2026), в прежних кафе, где
+  /// признак не ставили, — да, как и раньше.
+  private async hallHasTimeOnly(hallId: string | null): Promise<boolean> {
+    if (!hallId) return false;
+    const marked = await this.prisma.diningTable.count({
+      where: { hallId, timeOnly: true },
+    });
+    return marked > 0;
   }
 
   private async tariffsOf(branchId: string): Promise<TimeTariff[]> {

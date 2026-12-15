@@ -115,4 +115,51 @@ describe('стол продаётся только временем', () => {
       .expect(200);
     expect(off.body.timeOnly).toBe(false);
   });
+
+  describe('один тариф на зал', () => {
+    // Расул, 16 дек 2026: «Создай просто 2 тарифа. VIP и Default» — одно
+    // правило на все бильярдные столы зала. В том же зале стоят обычные
+    // столики, и часы им считать нечего.
+    const hallTariff = async () => {
+      const table = await fixture.prisma.diningTable.findUniqueOrThrow({
+        where: { id: world.assignedTableId },
+      });
+      await as(token)(request(server()).post('/table-time/tariffs'))
+        .send({ name: 'Default', pricePerHour: 40, hallId: table.hallId })
+        .expect(201);
+      return table.hallId;
+    };
+
+    const board = async () => {
+      const res = await as(token)(request(server()).get('/table-time/board')).expect(200);
+      return (res.body as { items: { tableId: string; sellsTime: boolean }[] }).items;
+    };
+
+    it('часы идут бильярдному столу, а соседнему столику — нет', async () => {
+      await billiard();
+      await hallTariff();
+
+      const items = await board();
+      const game = items.find((i) => i.tableId === world.assignedTableId);
+      const plain = items.find((i) => i.tableId === world.otherTableId);
+      expect(game?.sellsTime).toBe(true);
+      expect(plain?.sellsTime).toBe(false);
+    });
+
+    it('зал без размеченных столов работает как раньше — часы всем', async () => {
+      await hallTariff();
+
+      const items = await board();
+      expect(items.filter((i) => i.sellsTime)).toHaveLength(items.length);
+    });
+
+    it('на обычном столике время не запустить', async () => {
+      await billiard();
+      await hallTariff();
+
+      await as(token)(request(server()).post('/table-time/sessions'))
+        .send({ tableId: world.otherTableId })
+        .expect(400);
+    });
+  });
 });

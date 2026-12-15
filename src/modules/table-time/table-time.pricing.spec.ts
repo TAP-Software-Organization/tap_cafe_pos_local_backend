@@ -210,3 +210,38 @@ describe('время стола: счёт', () => {
     expect(humanMinutes(45)).toBe('45 мин');
   });
 });
+
+describe('размеченный зал: правило на зал — только бильярдным столам', () => {
+  // Расул, 16 дек 2026: два тарифа на весь бильярд, VIP и Default. Правило
+  // вешается на зал, а в зале стоят и обычные столики — время за ужином им
+  // считать нечего.
+  const hall = tariff({ id: 'hall', hallId: 'h1', pricePerHour: 40 });
+  const branch = tariff({ id: 'branch', pricePerHour: 25 });
+  const at = local('2026-12-14T15:00:00');
+
+  it('бильярдный стол размеченного зала берёт правило зала', () => {
+    const place = { tableId: 't1', hallId: 'h1', timeOnly: true, hallHasTimeOnly: true };
+    expect(tariffAt([hall, branch], at, place, TZ)?.id).toBe('hall');
+  });
+
+  it('обычный столик того же зала времени не продаёт', () => {
+    const place = { tableId: 't2', hallId: 'h1', timeOnly: false, hallHasTimeOnly: true };
+    expect(tariffAt([hall, branch], at, place, TZ)).toBeNull();
+  });
+
+  it('филиальное правило до обычного столика тоже не достаёт', () => {
+    const place = { tableId: 't2', hallId: 'h1', timeOnly: false, hallHasTimeOnly: true };
+    expect(tariffAt([branch], at, place, TZ)).toBeNull();
+  });
+
+  it('личное правило стола сильнее разметки: его повесили руками', () => {
+    const own = tariff({ id: 'own', tableId: 't2', pricePerHour: 15 });
+    const place = { tableId: 't2', hallId: 'h1', timeOnly: false, hallHasTimeOnly: true };
+    expect(tariffAt([hall, own], at, place, TZ)?.id).toBe('own');
+  });
+
+  it('зал без разметки работает как раньше — правило на все столы', () => {
+    const place = { tableId: 't2', hallId: 'h1', timeOnly: false, hallHasTimeOnly: false };
+    expect(tariffAt([hall], at, place, TZ)?.id).toBe('hall');
+  });
+});
