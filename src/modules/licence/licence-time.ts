@@ -242,17 +242,44 @@ export class LicenceTime {
     if (this.firstLook) {
       return { seen: system, heldMs: step && system >= step.seen ? step.heldMs : 0 };
     }
-    if (!step || Math.abs(system - step.seen - ran) > JUMP_MS) return null;
+    if (!step) return null;
+    /// A step that has served its day is believed, and a clock being set does
+    /// not take that back. Past the ceiling the believed date is never written
+    /// down — rule 3 — so the ladder reads it from the system clock on every
+    /// call, and dropping the step here handed the ladder the date the box had
+    /// before it was switched off: a blocked till opened again on a two-hour
+    /// nudge, either way, and stayed open. The wait is what a nudge can end,
+    /// not the verdict. This step ends where every step ends: when the clock
+    /// comes back to trusted time, in the branch above.
+    if (step.heldMs >= CONFIRM_MS) return { seen: system, heldMs: step.heldMs };
+    if (Math.abs(system - step.seen - ran) > JUMP_MS) return null;
     return { seen: system, heldMs: step.heldMs + ran };
   }
 
   private setUnconfirmed(next: Unconfirmed | null): void {
     if ((next === null) !== (this.unconfirmed === null)) this.changed = true;
     this.unconfirmed = next;
+    /// `stepBelievedAt` describes this step and nothing else, so it goes when
+    /// the step does. Left standing, a date since put right still named the
+    /// start of the block, and the next real block inherited it — handing a
+    /// shift opened weeks inside that block another 24 hours.
+    if (next === null) this.stepBelievedAt = 0;
   }
 
   markBlocked(at: number): void {
     this.blockedSince = at;
+    this.changed = true;
+  }
+
+  /// Forget a start of the block that lies ahead of effective time.
+  ///
+  /// It can only have been written by a date that has since been put right,
+  /// and while it stands it is a promise of 24 more hours on the day real time
+  /// reaches it. Three weeks after the licence lapsed, a shift opened inside
+  /// the block would have been allowed to order again — once, quietly.
+  forgetBlockAhead(now: number): void {
+    if (this.blockedSince === null || this.blockedSince <= now) return;
+    this.blockedSince = null;
     this.changed = true;
   }
 
