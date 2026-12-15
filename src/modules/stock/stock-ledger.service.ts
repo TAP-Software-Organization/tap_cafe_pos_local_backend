@@ -3,6 +3,7 @@ import { $Enums, Prisma } from '@prisma/client';
 import { v5 as uuidv5 } from 'uuid';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { PrepRecipe, spendWithPrepFloor } from './prep-floor';
 import { appliesTo } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
 
@@ -95,6 +96,11 @@ export class StockLedgerService {
    * recorded the production — which is the point of recording it, and why a
    * pot boiled but not sold still shows up (card #130).
    *
+   * Пока заготовка на полке есть. Когда её не хватает, в минус она не уходит:
+   * сколько есть — столько и списывается, остальное берётся её собственной
+   * техкартой (`spendWithPrepFloor`, Расул, 15 дек 2026). Ингредиенты в минус
+   * уходят по-прежнему — там минус честно означает невнесённый приход.
+   *
    * A line that was cancelled is left out. If the kitchen had already cooked
    * it, the food is gone but it is not a sale — that is a write-off with a
    * reason, and it belongs to the waste screen, not here.
@@ -108,7 +114,8 @@ export class StockLedgerService {
 
     const at = usage.closedAt ?? new Date();
     const drafts: MovementDraft[] = [];
-    for (const item of usage.items) {
+    const spent = await this.spendOnShelf(tx, usage.branchId, place, await this.unsold(tx, usage.items));
+    for (const item of spent) {
       for (const [productId, qty] of item.used) {
         drafts.push({
           productId,
@@ -516,6 +523,101 @@ export class StockLedgerService {
       }
     }
     return used;
+  }
+
+  /**
+   * Строки счёта, которых ещё нет в книге.
+   *
+   * Повторное закрытие не пересчитывает списание заново. Раньше пересчёт был
+   * безобиден: идентификаторы движений выводятся из события, и повтор писал
+   * те же строки. Теперь раскладка заготовки зависит от остатка, а после
+   * первого списания остаток уже другой — второй проход насчитал бы
+   * ингредиенты поверх списанной заготовки и съел бы склад дважды.
+   */
+  private async unsold<T extends { id: string }>(tx: Tx, items: T[]): Promise<T[]> {
+    if (!items.length) return [];
+    const done = new Set(
+      (
+        await tx.stockMovement.findMany({
+          where: { sourceKind: 'ORDER_ITEM', sourceSeq: SALE_SEQ, sourceId: { in: items.map((i) => i.id) } },
+          select: { sourceId: true },
+          distinct: ['sourceId'],
+        })
+      ).map((r) => r.sourceId),
+    );
+    return items.filter((i) => !done.has(i.id));
+  }
+
+  /**
+   * Что эти строки счёта на самом деле снимут с полки.
+   *
+   * Заготовка списывается собой, пока она есть, а дальше — своим составом.
+   * Остаток расходуется по ходу: две порции одного соуса в счёте не могут
+   * списать одни и те же граммы дважды.
+   */
+  private async spendOnShelf<T extends { used: Map<string, Prisma.Decimal> }>(
+    tx: Tx,
+    branchId: string,
+    storagePlaceId: string,
+    items: T[],
+  ): Promise<T[]> {
+    if (!items.length) return items;
+    const preps = await this.prepRecipes(tx, branchId);
+    if (!preps.size) return items;
+    // Разворачивать есть что только там, где в карте стоит заготовка.
+    if (!items.some((i) => [...i.used.keys()].some((id) => preps.has(id)))) return items;
+
+    const onHand = await this.prepBalances(tx, storagePlaceId, [...preps.keys()]);
+    return items.map((item) => {
+      const used = spendWithPrepFloor({ demand: item.used, onHand, preps });
+      // Сколько заготовки ушло собой — столько её на полке и убыло.
+      for (const [productId, qty] of used) {
+        if (!preps.has(productId)) continue;
+        const left = (onHand.get(productId) ?? new Prisma.Decimal(0)).sub(qty);
+        onHand.set(productId, left.gt(0) ? left : new Prisma.Decimal(0));
+      }
+      return { ...item, used };
+    });
+  }
+
+  /** Техкарты заготовок филиала: у позиции есть свои строки и плановый выход. */
+  private async prepRecipes(tx: Tx, branchId: string): Promise<Map<string, PrepRecipe>> {
+    const lines = await tx.stockRecipeLine.findMany({
+      where: { branchId, ownerKind: 'PRODUCT' },
+      select: { ownerId: true, productId: true, grossQty: true },
+    });
+    if (!lines.length) return new Map();
+    const yields = new Map(
+      (
+        await tx.stockProduct.findMany({
+          where: { branchId, id: { in: [...new Set(lines.map((l) => l.ownerId))] } },
+          select: { id: true, plannedYield: true },
+        })
+      ).map((p) => [p.id, p.plannedYield]),
+    );
+    const preps = new Map<string, PrepRecipe>();
+    for (const l of lines) {
+      const plannedYield = yields.get(l.ownerId);
+      if (!plannedYield) continue;
+      const prep = preps.get(l.ownerId) ?? { plannedYield, lines: [] };
+      prep.lines.push({ productId: l.productId, grossQty: l.grossQty });
+      preps.set(l.ownerId, prep);
+    }
+    return preps;
+  }
+
+  /** Остаток заготовок в этом месте хранения — сумма их движений. */
+  private async prepBalances(
+    tx: Tx,
+    storagePlaceId: string,
+    productIds: string[],
+  ): Promise<Map<string, Prisma.Decimal>> {
+    const rows = await tx.stockMovement.groupBy({
+      by: ['productId'],
+      where: { storagePlaceId, productId: { in: productIds } },
+      _sum: { qtyDelta: true },
+    });
+    return new Map(rows.map((r) => [r.productId, r._sum.qtyDelta ?? new Prisma.Decimal(0)]));
   }
 
   /**

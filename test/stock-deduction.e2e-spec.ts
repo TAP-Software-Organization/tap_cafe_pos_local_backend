@@ -75,6 +75,23 @@ describe('what a sale takes off the stock', () => {
       },
     });
 
+  /** Put `qty` of a product on the shelf, as a delivery would. */
+  const receive = (productId: string, qty: number) =>
+    fixture.prisma.stockMovement.create({
+      data: {
+        id: crypto.randomUUID(),
+        branchId: world.branchId,
+        storagePlaceId: placeId,
+        productId,
+        qtyDelta: qty,
+        valueDelta: qty / 100,
+        reason: 'PURCHASE',
+        sourceKind: 'PURCHASE_LINE',
+        sourceId: crypto.randomUUID(),
+        occurredAt: new Date(),
+      },
+    });
+
   /** Sell `quantity` of the world's dish and pay for it in full. */
   const sellAndPay = async (quantity = 1) => {
     const created = await request(server())
@@ -138,11 +155,14 @@ describe('what a sale takes off the stock', () => {
         grossQty: 2000,
       },
     });
+    // Бульон сварен и записан: пока он на полке, уходит он сам. Чего не
+    // хватает, берётся рисом — это проверяет prep-floor.e2e-spec.
+    await receive(brothId, 5000);
 
     await sellAndPay(1);
 
     const rows = await movements();
-    expect(rows.map((r) => r.productId)).toEqual([brothId]);
+    expect(rows.filter((r) => r.reason === 'SALE').map((r) => r.productId)).toEqual([brothId]);
     expect(await balance(riceId)).toBe(0);
   });
 
