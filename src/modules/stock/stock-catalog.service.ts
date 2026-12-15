@@ -15,6 +15,7 @@ import {
 import { resolveNet, wasteOf, yieldOf, type IncomingLine } from './recipe-net';
 import { costByOrderType, dearestCost, orderTypesData, resolveOrderTypes } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
+import { pricedArrivals } from './priced-arrivals';
 
 const ZERO = new Prisma.Decimal(0);
 
@@ -737,7 +738,7 @@ export class StockCatalogService {
   async averageCosts(branchId: string): Promise<Map<string, Prisma.Decimal>> {
     const rows = await this.prisma.stockMovement.groupBy({
       by: ['productId'],
-      where: { branchId, qtyDelta: { gt: 0 } },
+      where: { branchId, ...(await pricedArrivals(this.prisma, { branchId })) },
       _sum: { qtyDelta: true, valueDelta: true },
     });
     const out = new Map<string, Prisma.Decimal>();

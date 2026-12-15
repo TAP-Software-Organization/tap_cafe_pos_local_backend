@@ -2305,6 +2305,10 @@ model StockProduct {
   plannedYield   Decimal?  @map("planned_yield") @db.Decimal(18, 6)
   /// Typical trimming loss, in percent — filled into a new tech card line.
   wastePercent   Decimal?  @map("waste_percent") @db.Decimal(5, 2)
+  /// Prices before this moment do not count: the cafe restarted its books.
+  /// Average cost and «last price» read only what arrived after it. Null: the
+  /// whole ledger. A movement AT this moment is the restart itself.
+  costFrom       DateTime? @map("cost_from") @db.Timestamptz(6)
   isActive       Boolean   @default(true) @map("is_active")
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
