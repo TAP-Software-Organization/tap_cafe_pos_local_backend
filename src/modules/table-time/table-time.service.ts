@@ -41,6 +41,35 @@ export const PREPAID_WARN_MINUTES = 5;
 type SessionRow = Prisma.TableSessionGetPayload<Record<string, never>>;
 
 /**
+ * Часы, по которым идёт время столов.
+ *
+ * Обычно это просто текущее время. `TABLE_TIME_SPEED=3` растягивает их втрое
+ * — минута реальная даёт три минуты игры, — чтобы за пять минут проверить
+ * то, на что иначе нужен вечер: тариф по времени суток, минималку,
+ * округление, оплату вперёд, партии (Расул, 16 дек 2026, для теста).
+ *
+ * Ускорение живёт только в этой функции: сеанс, спаны и деньги считаются из
+ * неё, поэтому растягивается всё вместе и ничего не расходится между собой.
+ * Без переменной множитель равен единице, так что на боксе кафе поведение
+ * прежнее байт в байт; значения вне 1..60 игнорируются.
+ */
+const TIME_SPEED = (() => {
+  const raw = Number(process.env.TABLE_TIME_SPEED);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 60 ? raw : 1;
+})();
+
+/** Отсчёт ускорения: до него время настоящее, после — идёт быстрее. */
+const SPEED_ANCHOR = Date.now();
+
+export function tableTimeNow(): Date {
+  if (TIME_SPEED === 1) return new Date();
+  return new Date(SPEED_ANCHOR + (Date.now() - SPEED_ANCHOR) * TIME_SPEED);
+}
+
+export const tableTimeSpeed = TIME_SPEED;
+
+
+/**
  * Счётчик стола, как его рисует карточка на плане зала: ровно то, из чего
  * складываются строка «1:40 · 170 м» и подсветка кончившегося оплаченного
  * времени. Минуты и сумму считает бокс; касса между ответами дотикивает
@@ -64,7 +93,7 @@ export function playedMinutes(row: {
   endedAt: Date | null;
   pausedSeconds: number;
 }): number {
-  const end = row.endedAt ?? new Date();
+  const end = row.endedAt ?? tableTimeNow();
   const seconds = Math.max(
     0,
     Math.round((end.getTime() - row.startedAt.getTime()) / 1000) - row.pausedSeconds,
@@ -286,7 +315,7 @@ export class TableTimeService {
     await this.freezeRunning(ctx.branchId);
     await this.prisma.tableTariff.update({
       where: { id },
-      data: { deletedAt: new Date(), updatedBy: ctx.userId ?? null },
+      data: { deletedAt: tableTimeNow(), updatedBy: ctx.userId ?? null },
     });
     return { ok: true };
   }
@@ -303,7 +332,7 @@ export class TableTimeService {
     for (const session of running) {
       const place = await this.placeOf(branchId, session.tableId).catch(() => null);
       if (!place) continue;
-      const now = new Date();
+      const now = tableTimeNow();
       await this.prisma.$transaction(async (tx) => {
         await this.writeSpans(tx, session, place, tariffs, tz, session.resumedAt, now);
         await tx.tableSession.update({ where: { id: session.id }, data: { resumedAt: now } });
@@ -345,7 +374,7 @@ export class TableTimeService {
     const place = await this.placeOf(ctx.branchId, dto.tableId);
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
-    const now = new Date();
+    const now = tableTimeNow();
 
     const rule = tariffOrLast(tariffs, now, place, tz);
     if (!rule) {
@@ -436,7 +465,7 @@ export class TableTimeService {
   async pause(ctx: RequestContext, id: string, dto: PauseSessionDto = {}) {
     const session = await this.owned(ctx.branchId, id);
     if (session.status !== 'RUNNING') httpFail(400, 'Сеанс и так не идёт');
-    const now = new Date();
+    const now = tableTimeNow();
 
     const place = await this.placeOf(ctx.branchId, session.tableId);
     const tariffs = await this.tariffsOf(ctx.branchId);
@@ -461,7 +490,7 @@ export class TableTimeService {
   async resume(ctx: RequestContext, id: string) {
     const session = await this.owned(ctx.branchId, id);
     if (session.status !== 'PAUSED') httpFail(400, 'Сеанс не на паузе');
-    const now = new Date();
+    const now = tableTimeNow();
     const pausedFor = session.pausedAt
       ? Math.max(0, Math.round((now.getTime() - session.pausedAt.getTime()) / 1000))
       : 0;
@@ -525,7 +554,7 @@ export class TableTimeService {
 
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
-    const now = new Date();
+    const now = tableTimeNow();
     // Перенесли на паузе — сама пауза тоже не игра.
     const pausedNow =
       session.status === 'PAUSED' && session.pausedAt
@@ -616,7 +645,7 @@ export class TableTimeService {
     const place = await this.placeOf(ctx.branchId, session.tableId);
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
-    const now = new Date();
+    const now = tableTimeNow();
 
     // Счёт закрыли в обход бокса (облако, старая касса) — время ложится в
     // новый, а не пропадает.
@@ -758,7 +787,7 @@ export class TableTimeService {
     const tariffs = await this.tariffsOf(ctx.branchId);
     const tz = await this.timeZone(ctx.branchId);
     const chain = (await this.chainOf(session)).map((s) => s.id);
-    const now = new Date();
+    const now = tableTimeNow();
 
     await this.prisma.$transaction(async (tx) => {
       if (session.status === 'RUNNING') {
@@ -768,6 +797,13 @@ export class TableTimeService {
       const spans = await tx.tableSessionSpan.findMany({ where: { sessionId: { in: chain } } });
       const open = spans.filter((s) => !roundOf(s.nameSnapshot));
       if (!open.length) httpFail(400, 'С прошлой партии время ещё не шло');
+      // Два нажатия подряд: отрезок с прошлой отметки есть, а времени в нём
+      // нет. Такие «Партия 1 · 0 мин · 0.00 m» засоряли список партий и чек
+      // (Расул, 16 дек 2026, со скриншота теста). Партия — это сыгранное
+      // время, а не нажатие кнопки.
+      if (!open.some((s) => s.minutes > 0)) {
+        httpFail(400, 'С прошлой партии время ещё не шло');
+      }
       const no = Math.max(0, ...spans.map((s) => roundOf(s.nameSnapshot)?.no ?? 0)) + 1;
       for (const s of open) {
         await tx.tableSessionSpan.update({
@@ -981,7 +1017,7 @@ export class TableTimeService {
       if (tail.status === 'RUNNING') {
         const place = await this.placeOf(tail.branchId, tail.tableId);
         spans.push(
-          ...splitSpans({ tariffs, place, timeZone: tz, from: tail.resumedAt, to: new Date() }),
+          ...splitSpans({ tariffs, place, timeZone: tz, from: tail.resumedAt, to: tableTimeNow() }),
         );
       }
       const rule = await this.ruleOf(chain, tariffs, tz);
@@ -1182,7 +1218,7 @@ export class TableTimeService {
     if (!tariffs.length) return out;
 
     const tz = await this.timeZone(branchId);
-    const now = new Date();
+    const now = tableTimeNow();
     const tables = await this.prisma.diningTable.findMany({
       where: { hall: { branchId } },
       select: { id: true, hallId: true },
@@ -1228,7 +1264,7 @@ export class TableTimeService {
     const tz = await this.timeZone(branchId);
     const tariffs = await this.tariffsOf(branchId);
     const bills = await this.billsOf(sessions);
-    const now = new Date();
+    const now = tableTimeNow();
     for (const session of sessions) {
       const place = await this.placeOf(branchId, session.tableId).catch(() => null);
       if (!place) continue;
@@ -1254,7 +1290,7 @@ export class TableTimeService {
   async board(ctx: RequestContext) {
     const tz = await this.timeZone(ctx.branchId);
     const tariffs = await this.tariffsOf(ctx.branchId);
-    const now = new Date();
+    const now = tableTimeNow();
 
     const tables = await this.prisma.diningTable.findMany({
       where: { hall: { branchId: ctx.branchId } },
@@ -1305,7 +1341,7 @@ export class TableTimeService {
    */
   async report(ctx: RequestContext, range: { from?: string; to?: string }) {
     const from = range.from ? new Date(range.from) : new Date(Date.now() - 7 * 86_400_000);
-    const to = range.to ? new Date(range.to) : new Date();
+    const to = range.to ? new Date(range.to) : tableTimeNow();
 
     const spans = await this.prisma.$queryRaw<
       { table_id: string; minutes: number | null; amount: Prisma.Decimal | null; sessions: bigint }[]
@@ -1623,7 +1659,7 @@ export class TableTimeService {
     const tz = ctxData.tz ?? (await this.timeZone(session.branchId));
     const tariffs = ctxData.tariffs ?? (await this.tariffsOf(session.branchId));
     const place = ctxData.place ?? (await this.placeOf(session.branchId, session.tableId));
-    const live = await this.liveOf(session, place, tariffs, tz, new Date());
+    const live = await this.liveOf(session, place, tariffs, tz, tableTimeNow());
     return {
       ...live,
       tableId: session.tableId,

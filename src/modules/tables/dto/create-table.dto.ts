@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsInt, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsInt, IsOptional, IsString, IsUUID, MaxLength, Min } from 'class-validator';
 
 export class CreateTableDto {
   @ApiProperty()
@@ -21,4 +21,11 @@ export class CreateTableDto {
   @IsInt()
   @Min(1)
   maxPeople?: number;
+
+  /// Стол продаётся часами и только часами — бильярд, приставка, караоке.
+  /// Еду в его счёт пробить нельзя: она идёт на соседний столик.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  timeOnly?: boolean;
 }

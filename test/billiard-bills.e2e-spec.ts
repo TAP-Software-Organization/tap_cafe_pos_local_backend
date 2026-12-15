@@ -234,6 +234,22 @@ describe('бильярд и счета стола', () => {
     expect(Number((await bill(game.orderId)).total)).toBe(60);
   });
 
+  it('партия без сыгранного времени не записывается', async () => {
+    await hour();
+    const game = await start(world.assignedTableId);
+    await back(game.id, 40);
+    await ok(`/table-time/sessions/${game.id}/round`, { payers: ['Мурат'] });
+
+    // Второе нажатие подряд: отрезок с прошлой отметки есть, времени в нём
+    // нет. Такая партия уходила в список нулём и попадала в чек.
+    await as(token)(request(server()).post(`/table-time/sessions/${game.id}/round`))
+      .send({ payers: ['Аман'] })
+      .expect(400);
+
+    const now = await games(game.orderId);
+    expect(now.games[0].rounds).toHaveLength(1);
+  });
+
   it('партии: каждый платит за проигранные', async () => {
     await hour();
     const game = await start(world.assignedTableId);
