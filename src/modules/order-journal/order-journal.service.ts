@@ -18,6 +18,8 @@ export type OrderEventAction =
   | 'order.accepted'
   | 'order.pending_accepted'
   | 'order.pending_rejected'
+  // Непринятые блюда перенесены в другой счёт того же стола (17 дек 2026).
+  | 'order.pending_moved'
   | 'order.bill_printed'
   | 'order.bill_reprinted'
   | 'order.closed'

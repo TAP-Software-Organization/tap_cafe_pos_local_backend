@@ -2,7 +2,7 @@ import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/co
 import dayjs from 'dayjs';
 import timezonePlugin from 'dayjs/plugin/timezone';
 import utcPlugin from 'dayjs/plugin/utc';
-import { OrderStatus, Prisma } from '@prisma/client';
+import { OrderStatus, Prisma, type ServiceCharge } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { hasPermission } from '../../common/guards/permission.guard';
@@ -69,6 +69,7 @@ import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
+import { MoveItemsDto } from './dto/move-items.dto';
 import { RejectItemsDto } from './dto/reject-items.dto';
 import { DEFAULT_ORDER_PAGE_SIZE, OrderQueryDto } from './dto/order-query.dto';
 import { PendingOrderQueryDto } from './dto/pending-order-query.dto';
@@ -597,16 +598,24 @@ export class OrdersService {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
-    // Обслуживание переехало из колонки заказа в строки услуг. Старую
-    // колонку всё равно складываем: заказы, закрытые до переезда, посчитаны
-    // по-ней, и отбросить их значило бы занизить выручку за те дни.
-    const servicesOf = async (where: Prisma.OrderWhereInput) =>
-      (
-        await this.prisma.orderServiceCharge.aggregate({
-          where: { order: where, direction: 'CHARGE' },
-          _sum: { total: true },
-        })
-      )._sum.total ?? ZERO;
+    // Доля персонала (Расул, 17 дек 2026): официанту идёт не всякая наценка,
+    // а та её часть, которую кафе назначило персоналу. До этого складывались
+    // все наценки подряд — в бильярдной это значило, что официанту
+    // засчитывали всю стоимость партий: время стола тоже услуга. Платить по
+    // такой цифре было нельзя.
+    //
+    // Доля берётся из снимка в строке заказа, а не из справочника: кафе,
+    // поменявшее процент сегодня, не переписывает выплаты за прошлый месяц.
+    const servicesOf = async (where: Prisma.OrderWhereInput) => {
+      const rows = await this.prisma.orderServiceCharge.findMany({
+        where: { order: where, direction: 'CHARGE', staffSharePercent: { gt: 0 } },
+        select: { total: true, staffSharePercent: true },
+      });
+      return rows.reduce(
+        (sum, row) => sum.add(round2(money(row.total).mul(row.staffSharePercent).div(100))),
+        ZERO,
+      );
+    };
 
     const todayWhere = { ...settled, closedAt: { gte: startOfToday } };
     const [allTime, today, allTimeServices, todayServices] = await Promise.all([
@@ -632,6 +641,9 @@ export class OrdersService {
       services: Prisma.Decimal,
     ) => ({
       orders: agg._count,
+      // Старая колонка заказа складывается как есть: до переезда на услуги
+      // процент за обслуживание целиком считался деньгами зала, и доли у
+      // него не было.
       serviceCharge: (agg._sum.taxTotal ?? ZERO).add(services).toFixed(2),
       turnover: (agg._sum.total ?? ZERO).toFixed(2),
     });
@@ -938,6 +950,11 @@ export class OrdersService {
         orderType: dto.orderType,
         tableId: dto.orderType === 'DINE_IN' ? (dto.tableId ?? null) : null,
       });
+      // Стол держали — за это берут отдельно, один раз на бронь. Там, где
+      // плата осталась в колонке заказа, список пуст.
+      if (booking?.services.length) {
+        await this.attachBookingServices(created.id, booking.services);
+      }
       await this.recomputeTotals(created.id);
 
       const withItems = await this.findOwned(created.id, ctx.branchId);
@@ -1557,6 +1574,11 @@ export class OrdersService {
         deletedAt: null,
         // «По закупочной» сама не встаёт никогда: её ставит админ руками.
         atCost: false,
+        // Плата за бронь — тоже автоуслуга, но встаёт она не за то, что гость
+        // сел за стол, а за то, что стол держали. Её ставит bookingServices,
+        // один раз на бронь; попади она сюда, кафе брало бы за бронь с
+        // каждого заказа за столом (17 дек 2026).
+        onBooking: false,
         ...placementWhere(place),
       },
       orderBy: { sortOrder: 'asc' },
@@ -1589,6 +1611,9 @@ export class OrdersService {
           chargeType: service.chargeType,
           amount: service.amount,
           atCost: false,
+          // Снимок доли персонала: поменяв её завтра, кафе не перепишет
+          // вчерашние выплаты официантам (17 дек 2026).
+          staffSharePercent: service.staffSharePercent,
         },
       });
     }
@@ -1614,6 +1639,9 @@ export class OrdersService {
         deletedAt: null,
         // «По закупочной» сама не встаёт никогда: её ставит админ руками.
         atCost: false,
+        // Плата за бронь берётся за придержанный стол, а не за сам заказ:
+        // в корзине гостя, который ничего не бронировал, ей делать нечего.
+        onBooking: false,
         ...placementWhere(place),
       },
       orderBy: { sortOrder: 'asc' },
@@ -1928,6 +1956,7 @@ export class OrdersService {
         nameTrSnapshot: service.nameTr,
         // Строка «По закупочной» всегда снимает деньги, как её ни завели.
         direction: service.atCost ? 'DISCOUNT' : service.direction,
+        staffSharePercent: service.staffSharePercent,
         chargeType: service.chargeType,
         amount: service.amount,
         atCost: service.atCost,
@@ -2029,6 +2058,7 @@ export class OrdersService {
             nameTrSnapshot: service.nameTr,
             // Строка «По закупочной» всегда снимает деньги, как её ни завели.
             direction: service.atCost ? 'DISCOUNT' : service.direction,
+            staffSharePercent: service.staffSharePercent,
             chargeType: service.chargeType,
             amount: service.amount,
             atCost: service.atCost,
@@ -4048,6 +4078,89 @@ export class OrdersService {
     return updated;
   }
 
+  /// Перенести непринятые блюда в другой счёт того же стола.
+  ///
+  /// Расул, 17 дек 2026: «когда на один столик открыто несколько заказов, и с
+  /// меню приходит новый заказ, официант мог выбирать, в какой именно заказ
+  /// добавить блюдо».
+  ///
+  /// Планшет кладёт заказ гостя на основной счёт стола ([createPublicOrder]):
+  /// гость, ткнувший в меню, про счета ничего не говорил, а выбирать за него
+  /// некому. У стола, который попросил считать врозь, счетов несколько, и
+  /// угадывать нельзя — поэтому выбор остаётся официанту, у стола.
+  ///
+  /// Переносятся только строки, которые никто ещё не принял: принятое уже на
+  /// кухне и в счёте, и двигать его — это разделение счёта ([splitOrder]), а
+  /// не приём заказа. Приёма здесь тоже нет: блюда ложатся в выбранный счёт
+  /// такими же ожидающими, и официант отправляет их на кухню той же кнопкой,
+  /// что и всегда. Так остаётся дорога назад — гость передумал, и строка
+  /// снимается, где бы она ни лежала.
+  async movePendingItems(ctx: RequestContext, orderId: string, dto: MoveItemsDto) {
+    if (dto.targetOrderId === orderId) {
+      httpFail(400, 'That is the same order');
+    }
+    const order = await this.findOwned(orderId, ctx.branchId);
+    this.requireStatus(order, APPENDABLE_STATUSES, 'Order is closed — nothing left to move');
+    await this.assertWaiterAssignedToOrderTable(ctx, order.tableId);
+
+    const target = await this.findOwned(dto.targetOrderId, ctx.branchId);
+    this.requireStatus(target, APPENDABLE_STATUSES, 'That bill is closed');
+    // Только в пределах стола. Счёт соседнего стола — это переезд заказа
+    // ([moveToTable]), и он спрашивает про бронь, занятость и время; здесь
+    // же речь о том, как компания за одним столом делит свой счёт.
+    if (!order.tableId || order.tableId !== target.tableId) {
+      httpFail(400, 'Both bills must belong to the same table');
+    }
+
+    const waiting = order.items.filter(
+      (item) => item.lockedAt === null && item.cancelledAt === null,
+    );
+    if (waiting.length === 0) {
+      httpFail(400, 'This order has no items waiting to be accepted');
+    }
+    // Названный, но не ожидающий id — это отказ, а не тихий пропуск: иначе
+    // официант уйдёт от стола уверенным, что блюдо он перенёс.
+    const chosen = dto.itemIds
+      ? dto.itemIds.map((id) => {
+          const item = waiting.find((row) => row.id === id);
+          if (!item) httpFail(400, 'That dish is not waiting to be accepted on this order');
+          return item!;
+        })
+      : waiting;
+
+    await this.prisma.$transaction(async (tx) => {
+      // Ещё не принятые — на случай, если второй официант принял их, пока
+      // первый выбирал счёт. Тогда переносить нечего, и так и скажем.
+      const moved = await tx.orderItem.updateMany({
+        where: {
+          id: { in: chosen.map((item) => item.id) },
+          orderId: order.id,
+          lockedAt: null,
+          cancelledAt: null,
+        },
+        data: { orderId: target.id },
+      });
+      if (moved.count === 0) {
+        httpFail(409, 'These items have already been accepted');
+      }
+      await this.recomputeTotalsIn(tx, order.id);
+      await this.recomputeTotalsIn(tx, target.id);
+    });
+
+    const [from, to] = await Promise.all([
+      this.findOwned(order.id, ctx.branchId),
+      this.findOwned(target.id, ctx.branchId),
+    ]);
+    await this.journal.recordAfter(ctx, {
+      action: 'order.pending_moved',
+      order: { id: from.id, orderNumber: from.orderNumber },
+      details: { to: to.orderNumber, items: briefItems(chosen) },
+    });
+    await this.notifyOrderChanged(from, 'ORDER_UPDATED', from);
+    await this.notifyOrderChanged(to, 'ORDER_UPDATED', to);
+    return to;
+  }
+
   /// Отклонить то, что гость заказал, а официант не принял.
   ///
   /// Зеркало [acceptPendingItems], и стоит рядом с ней на экране: подойдя к
@@ -4366,14 +4479,31 @@ export class OrdersService {
   private async bookingCharge(
     branchId: string,
     tableId: string | null | undefined,
-  ): Promise<{ reservationId: string; bookingFee: Prisma.Decimal } | null> {
+  ): Promise<{
+    reservationId: string;
+    bookingFee: Prisma.Decimal;
+    services: ServiceCharge[];
+  } | null> {
     if (!tableId) return null;
-    const branch = await this.prisma.branch.findUnique({
-      where: { id: branchId },
-      select: { bookingFee: true },
-    });
-    const fee = money(branch?.bookingFee ?? 0);
-    if (fee.lte(0)) return null;
+    const [branch, services] = await Promise.all([
+      this.prisma.branch.findUnique({
+        where: { id: branchId },
+        select: { bookingFee: true },
+      }),
+      // Плата за бронь услугой (17 дек 2026): филиал заводит её в том же
+      // справочнике, что и обслуживание, и тогда цена может отличаться по
+      // залам, а часть её — уходить персоналу.
+      this.prisma.serviceCharge.findMany({
+        where: { branchId, onBooking: true, isActive: true, deletedAt: null },
+        orderBy: { sortOrder: 'asc' },
+      }),
+    ]);
+
+    // Услугой или старой колонкой, но никогда обоими сразу: иначе гость
+    // платит за один и тот же придержанный стол дважды. Колонка остаётся
+    // ради боксов, которые ещё не обновились, и ради прежних заказов.
+    const fee = services.length > 0 ? ZERO : money(branch?.bookingFee ?? 0);
+    if (fee.lte(0) && services.length === 0) return null;
 
     const booking = await this.tables.bookingCovering(tableId);
     if (!booking) return null;
@@ -4387,7 +4517,38 @@ export class OrdersService {
     });
     if (alreadyCharged) return null;
 
-    return { reservationId: booking.id, bookingFee: fee };
+    return { reservationId: booking.id, bookingFee: fee, services };
+  }
+
+  /// Поставить на заказ услуги «за бронь» — те, что берут за придержанный
+  /// стол (17 дек 2026).
+  ///
+  /// Отдельно от автоуслуг: те встают за то, что гость сидит за этим столом,
+  /// и приходят на каждый заказ, а эта — один раз на бронь. Решение, брать
+  /// ли её вообще, принимает `bookingCharge`; сюда приходит уже только то,
+  /// что надо поставить.
+  private async attachBookingServices(
+    orderId: string,
+    services: ServiceCharge[],
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<void> {
+    for (const service of services) {
+      await db.orderServiceCharge.create({
+        data: {
+          orderId,
+          serviceChargeId: service.id,
+          nameSnapshot: service.name,
+          nameRuSnapshot: service.nameRu,
+          nameTmSnapshot: service.nameTm,
+          nameTrSnapshot: service.nameTr,
+          direction: service.direction,
+          chargeType: service.chargeType,
+          amount: service.amount,
+          atCost: false,
+          staffSharePercent: service.staffSharePercent,
+        },
+      });
+    }
   }
 
   /// Change what this order is charged for its table, or take the charge off.

@@ -237,4 +237,98 @@ describe('the table booking fee', () => {
 
     expect(Number(bill.body.billAmount)).toBe(30);
   });
+
+  /// Плата за бронь услугой (Расул, 17 дек 2026: «плату за бронь тоже
+  /// переведем в услуги»). Главное правило: услугой или старой колонкой, но
+  /// никогда обоими сразу — иначе гость платит за один стол дважды.
+  describe('как услуга справочника', () => {
+    const bookingService = (amount: number, staffSharePercent = 0) =>
+      request(server())
+        .post('/settings/service-charges')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          name: 'Бронь стола',
+          chargeType: 'FIXED',
+          amount,
+          isAuto: true,
+          onBooking: true,
+          staffSharePercent,
+        })
+        .expect(201);
+
+    const charges = (orderId: string) =>
+      fixture.prisma.orderServiceCharge.findMany({ where: { orderId } });
+
+    it('берёт цену услуги, а старую колонку не трогает', async () => {
+      await setFee(20);
+      await bookingService(35);
+      const booking = await bookNow();
+
+      const orderId = await openOrder();
+
+      const order = await reload(orderId);
+      // Колонка молчит: за бронь взяла услуга.
+      expect(Number(order.bookingFee)).toBe(0);
+      expect(order.reservationId).toBe(booking.id);
+      const rows = await charges(orderId);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ nameSnapshot: 'Бронь стола', direction: 'CHARGE' });
+      expect(Number(rows[0].total)).toBe(35);
+      // Еда на десять плюс тридцать пять за стол.
+      expect(Number(order.total)).toBe(45);
+    });
+
+    it('за столом без брони услуга не встаёт', async () => {
+      await bookingService(35);
+
+      const orderId = await openOrder();
+
+      expect(await charges(orderId)).toHaveLength(0);
+      expect(Number((await reload(orderId)).total)).toBe(10);
+    });
+
+    /// Второй заход той же компании под той же бронью — не вторая бронь.
+    /// Заказ за тем же столом, пока первый открыт, — это дозаказ в него же,
+    /// поэтому первый сначала рассчитывают.
+    it('на одну бронь берётся один раз', async () => {
+      await bookingService(35);
+      await bookNow();
+
+      const first = await openOrder();
+      expect(await charges(first)).toHaveLength(1);
+
+      await fixture.prisma.order.update({
+        where: { id: first },
+        data: { orderStatus: 'CLOSED', closedAt: new Date() },
+      });
+
+      const second = await openOrder();
+      expect(second).not.toBe(first);
+      expect(await charges(second)).toHaveLength(0);
+      expect(Number((await reload(second)).total)).toBe(10);
+      expect((await reload(second)).reservationId).toBeNull();
+    });
+
+    it('доля персонала ложится в строку снимком', async () => {
+      await bookingService(35, 40);
+      await bookNow();
+
+      const rows = await charges(await openOrder());
+      expect(Number(rows[0].staffSharePercent)).toBe(40);
+
+      // Поменяли долю назавтра — вчерашняя строка та же.
+      const service = await fixture.prisma.serviceCharge.findFirstOrThrow({
+        where: { onBooking: true },
+      });
+      await request(server())
+        .patch(`/settings/service-charges/${service.id}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ staffSharePercent: 10 })
+        .expect(200);
+      const again = await fixture.prisma.orderServiceCharge.findFirstOrThrow({
+        where: { id: rows[0].id },
+      });
+      expect(Number(again.staffSharePercent)).toBe(40);
+    });
+  });
 });

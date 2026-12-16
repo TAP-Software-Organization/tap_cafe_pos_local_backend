@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { $Enums, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
+import { httpFail } from '../../common/utils/http-fail';
 import {
   CreateProductDto,
   CreateStockCategoryDto,
@@ -390,6 +391,56 @@ export class StockCatalogService {
    * of what a cafe actually held; a deleted product would take its own
    * history with it.
    */
+  /**
+   * Убрать позицию из справочника совсем (Расул, 17 дек 2026: «чтобы этого
+   * ингредиента вообще не было видно»).
+   *
+   * [retireProduct] её только выключает: всё, что о ней написано — приходы,
+   * списания, техкарты, — продолжает на неё ссылаться, и выбросить её значило
+   * бы унести с собой чужую историю. Но позиция, заведённая по ошибке и
+   * никогда не тронутая, истории не имеет: такую можно и удалить, иначе
+   * «Хлеб (2)» остаётся в списке навсегда.
+   *
+   * Поэтому сначала вопрос «где она числится», и удаление только при ответе
+   * «нигде»: ни в одной техкарте, ни в одном движении, ни в накладной, ни в
+   * инвентаризации, ни в акте выработки. Иначе — 409 и прямая речь, где
+   * именно она стоит, чтобы кафе понимало, что снимать.
+   *
+   * Единицы закупки уезжают с ней: это её собственные строки (Cascade в
+   * схеме), а не чья-то запись о ней.
+   */
+  async deleteProduct(branchId: string, id: string) {
+    const product = await this.ownedProduct(branchId, id);
+
+    const [recipeLines, movements, invoiceLines, countLines, acts] = await Promise.all([
+      this.prisma.stockRecipeLine.count({ where: { productId: id } }),
+      this.prisma.stockMovement.count({ where: { productId: id } }),
+      this.prisma.supplyInvoiceLine.count({ where: { productId: id } }),
+      this.prisma.stockCountLine.count({ where: { productId: id } }),
+      this.prisma.productionAct.count({ where: { productId: id } }),
+    ]);
+
+    // Говорим, где именно она стоит: «используется» без адреса заставляет
+    // кафе искать вслепую по всему меню и журналу.
+    const used: string[] = [];
+    if (recipeLines > 0) used.push(`в техкартах (${recipeLines})`);
+    if (movements > 0) used.push(`в движениях склада (${movements})`);
+    if (invoiceLines > 0) used.push(`в накладных (${invoiceLines})`);
+    if (countLines > 0) used.push(`в инвентаризациях (${countLines})`);
+    if (acts > 0) used.push(`в актах выработки (${acts})`);
+    if (used.length > 0) {
+      httpFail(
+        409,
+        `"${product.nameEn}" ${used.join(', ')} — удалить нельзя. ` +
+          'Снимите её оттуда или выключите позицию вместо удаления.',
+      );
+    }
+
+    await this.prisma.stockProduct.delete({ where: { id } });
+    this.availability.invalidate(branchId);
+    return { deleted: true, id };
+  }
+
   async retireProduct(branchId: string, id: string) {
     await this.ownedProduct(branchId, id);
     const product = await this.prisma.stockProduct.update({
@@ -538,6 +589,82 @@ export class StockCatalogService {
   }
 
   // ----- recipes -----
+
+  /**
+   * Во что обходится каждое блюдо и какую долю его цены это съедает.
+   *
+   * Расул, 17 дек 2026: «на кассе, на экране управления, когда видишь список
+   * блюд, там было видно фудкост этого блюда» — та же цифра, что кабинет
+   * показывает рядом с блюдом в «Меню» с 16 декабря. Считается она так же:
+   * средняя цена закупки на брутто техкарты, доля от цены блюда.
+   *
+   * Блюдо без техкарты молчит (null, а не ноль: ноль читался бы как «блюдо из
+   * воздуха»); о самой пропаже список говорит отдельной красной меткой.
+   *
+   * Размер продаётся по своей цене и, если кафе написало ему свою карту,
+   * готовится по ней — поэтому фудкост у него тоже свой.
+   */
+  async dishCosts(branchId: string) {
+    const dishes = await this.prisma.dish.findMany({
+      where: { branchId, isActive: true, deletedAt: null },
+      select: {
+        id: true,
+        price: true,
+        variants: {
+          orderBy: { sortOrder: 'asc' },
+          select: { id: true, priceDelta: true },
+        },
+      },
+    });
+    const lines = await this.prisma.stockRecipeLine.findMany({
+      where: { branchId, ownerKind: { in: ['DISH', 'DISH_SIZE'] } },
+      select: { ownerId: true, productId: true, grossQty: true, orderTypes: true },
+    });
+    const costs = await this.averageCosts(branchId);
+
+    const linesOf = new Map<string, { orderTypes: string[]; cost: Prisma.Decimal }[]>();
+    for (const line of lines) {
+      const own = linesOf.get(line.ownerId) ?? [];
+      own.push({
+        orderTypes: line.orderTypes,
+        cost: (costs.get(line.productId) ?? ZERO).mul(line.grossQty),
+      });
+      linesOf.set(line.ownerId, own);
+    }
+    const byOwner = new Map<string, Prisma.Decimal>();
+    for (const [ownerId, own] of linesOf) {
+      // Самый дорогой вид заказа, как и в карточке техкарты: упаковка навынос
+      // делает то же блюдо дороже, и обещать кассиру меньшую цифру нельзя.
+      byOwner.set(ownerId, dearestCost(costByOrderType(own)));
+    }
+
+    const percent = (cost: Prisma.Decimal | null, price: Prisma.Decimal) =>
+      cost && !price.isZero() ? cost.div(price).mul(100).toDecimalPlaces(1) : null;
+
+    return dishes.map((dish) => {
+      const cost = byOwner.get(dish.id) ?? null;
+      const price = new Prisma.Decimal(dish.price);
+      return {
+        id: dish.id,
+        hasTechCard: byOwner.has(dish.id),
+        cost: cost?.toDecimalPlaces(2) ?? null,
+        foodCostPercent: percent(cost, price),
+        variants: dish.variants.map((variant) => {
+          // Размер без своей карты готовится по карте блюда — ровно то, что
+          // списывается при его продаже.
+          const own = byOwner.get(variant.id) ?? null;
+          const sizeCost = own ?? cost;
+          const sizePrice = price.add(variant.priceDelta);
+          return {
+            id: variant.id,
+            hasOwnRecipe: own !== null,
+            cost: sizeCost?.toDecimalPlaces(2) ?? null,
+            foodCostPercent: percent(sizeCost, sizePrice),
+          };
+        }),
+      };
+    });
+  }
 
   async getRecipe(branchId: string, ownerKind: string, ownerId: string) {
     const lines = await this.prisma.stockRecipeLine.findMany({

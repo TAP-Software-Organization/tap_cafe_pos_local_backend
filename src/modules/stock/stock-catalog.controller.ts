@@ -108,6 +108,20 @@ export class StockCatalogController {
     return this.catalog.retireProduct(ctx.branchId, id);
   }
 
+  /// Убрать позицию совсем — когда она нигде не числится (Расул, 17 дек 2026).
+  @Delete('products/:id/forever')
+  @RequirePermission('stock.manage')
+  @ApiOperation({
+    summary: 'Delete it for good — only while nothing anywhere names it',
+    description:
+      'Retiring keeps the row because the ledger, the recipes and the invoices point at it. An ' +
+      'item typed in by mistake and never touched has none of that, and would otherwise sit in ' +
+      'the list for ever. Refuses with 409 and says where it still stands.',
+  })
+  deleteProduct(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
+    return this.catalog.deleteProduct(ctx.branchId, id);
+  }
+
   @Post('products/:id/units')
   @RequirePermission('stock.manage')
   @ApiOperation({ summary: 'How it is bought: a case, a sack, and what that is in base units' })
@@ -172,6 +186,16 @@ export class StockCatalogController {
     @Body() dto: CreateStoragePlaceDto,
   ) {
     return this.catalog.updatePlace(ctx.branchId, id, dto);
+  }
+
+  /// Фудкост каждого блюда — для списка блюд на кассе (Расул, 17 дек 2026).
+  ///
+  /// Право то же, что у остального склада: себестоимость — складская цифра, и
+  /// администратору меню её не показывают (11 дек 2026).
+  @Get('dish-costs')
+  @RequirePermission('stock.view', 'stock.manage')
+  dishCosts(@CurrentContext() ctx: RequestContext) {
+    return this.catalog.dishCosts(ctx.branchId);
   }
 
   // ----- recipes -----

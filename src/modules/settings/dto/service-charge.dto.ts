@@ -104,6 +104,25 @@ export class CreateServiceChargeDto {
   @IsBoolean()
   atCost?: boolean;
 
+  /// Сколько процентов услуги идёт персоналу (17 дек 2026). По этой доле
+  /// считается заработок официанта: из пятнадцати процентов за обслуживание
+  /// кафе отдаёт залу, скажем, половину. Ноль — услуга к деньгам персонала
+  /// отношения не имеет: время столов, VIP-кабинка, плата за бронь.
+  @ApiPropertyOptional({ default: 0, minimum: 0, maximum: 100 })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  staffSharePercent?: number;
+
+  /// Услуга берётся за придержанный стол: встаёт на заказ, открытый у брони,
+  /// один раз на бронь. Так плата за бронь переехала из отдельного числа на
+  /// филиале в общий справочник.
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  onBooking?: boolean;
+
   @ApiPropertyOptional({ default: true })
   @IsOptional()
   @IsBoolean()
@@ -195,6 +214,20 @@ export class UpdateServiceChargeDto {
   @IsOptional()
   @IsBoolean()
   atCost?: boolean;
+
+  /// Доля персонала, проценты. Ноль — услуга не про деньги зала.
+  @ApiPropertyOptional({ minimum: 0, maximum: 100 })
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  staffSharePercent?: number;
+
+  /// Берётся за придержанный стол, один раз на бронь.
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  onBooking?: boolean;
 
   @ApiPropertyOptional()
   @IsOptional()
