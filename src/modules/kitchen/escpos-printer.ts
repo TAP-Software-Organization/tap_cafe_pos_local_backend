@@ -2106,6 +2106,12 @@ export function buildShiftReport(params: ShiftReportParams): string {
   if (Number(params.refunds.cash) !== 0) {
     lines.push(reportRow(L, w("shiftRefunds"), `-${sum2(params.refunds.cash)}`));
   }
+  // Погашенный наличными долг кладут в тот же ящик, и в «должно быть» он
+  // входит: без своей строки шаги не складываются в итог, и кассир считает
+  // бумагу неверной (16 дек 2026).
+  if (Number(params.debtsRepaid.cash) !== 0) {
+    lines.push(reportRow(L, w("shiftDebtsRepaid"), sum2(params.debtsRepaid.cash)));
+  }
   if (Number(d.cashIn) !== 0) lines.push(reportRow(L, w("shiftCashIn"), sum2(d.cashIn)));
   if (Number(d.expenses) !== 0) lines.push(reportRow(L, w("shiftExpenses"), `-${sum2(d.expenses)}`));
   if (Number(d.advances) !== 0) lines.push(reportRow(L, w("shiftAdvances"), `-${sum2(d.advances)}`));

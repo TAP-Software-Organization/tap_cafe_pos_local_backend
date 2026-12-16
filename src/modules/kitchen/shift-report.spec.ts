@@ -121,6 +121,37 @@ describe('отчёт о смене', () => {
     expect(visibleLines(t).some((l) => l.startsWith('Время столов'))).toBe(false);
   });
 
+  /// Шаги ящика должны складываться в напечатанное «должно быть» — ради
+  /// этого бумагу и читают с карандашом.
+  it('шаги ящика складываются в «должно быть», долги погашенные в кассу тоже', () => {
+    const t = report({
+      payments: { cash: '2170.00', card: '650.00', other: '0.00' },
+      refunds: { cash: '17.00', card: '0.00', other: '0.00' },
+      debtsRepaid: { cash: '80.00', card: '0.00' },
+      drawer: {
+        opening: '200.00', cashIn: '50.00', expenses: '85.00', advances: '100.00',
+        cashOut: '1500.00', transfersIn: '0.00', transfersOut: '0.00',
+        expectedCash: '798.00', countedCash: '798.00', cashDifference: '0.00',
+        expectedCard: '650.00', countedCard: '650.00', cardDifference: '0.00',
+      },
+    });
+    // 200 + 2170 − 17 + 80 + 50 − 85 − 100 − 1500 = 798.
+    expect(lineWith(t, 'Погашено долгов')).toContain('80.00');
+    expect(lineWith(t, 'Должно быть')).toContain('798.00');
+
+    // Складываем сами шаги ящика — так же, как это делает карандашом
+    // старший смены.
+    const lines = visibleLines(t);
+    const from = lines.indexOf('ДЕНЕЖНЫЙ ЯЩИК');
+    const to = lines.findIndex((l, i) => i > from && l.startsWith('Должно быть'));
+    const sum = lines
+      .slice(from + 1, to)
+      .map((l) => Number(l.trim().split(/\s+/).pop()))
+      .filter((n) => Number.isFinite(n))
+      .reduce((a, b) => a + b, 0);
+    expect(Math.round(sum * 100) / 100).toBe(798);
+  });
+
   it('ящик расписан по шагам и сходится с «должно быть»', () => {
     const t = report();
     expect(lineWith(t, 'На начало')).toContain('100.00');
