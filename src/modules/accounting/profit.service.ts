@@ -5,6 +5,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { startOfDayIn } from '../reports/zoned-day';
 import { tillPayments } from '../reports/sales-reports.service';
 import { unexplainedByDay, unexplainedOfShifts } from '../reports/shift-cash.service';
+import { ARRIVED_SQL } from '../stock/priced-arrivals';
 
 /** The box serves one branch: the cloud's many-branch CTE is its one-branch twin. */
 const tillPaymentsIn = (ids: string[], start: Date, end: Date) => tillPayments(ids[0], start, end);
@@ -181,7 +182,7 @@ export class ProfitService {
               SELECT a.product_id, SUM(a.value_delta) / NULLIF(SUM(a.qty_delta), 0) AS cost
               FROM stock_movements a
               JOIN stock_products p ON p.id = a.product_id
-              WHERE a.branch_id = ANY(${ids}::uuid[]) AND a.qty_delta > 0
+              WHERE a.branch_id = ANY(${ids}::uuid[]) AND ${ARRIVED_SQL}
                 AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
                 AND a.product_id IN (SELECT DISTINCT product_id FROM moved)
               GROUP BY a.product_id
@@ -208,8 +209,10 @@ export class ProfitService {
               AND m.reason = 'SALE' AND m.value_delta = 0
               AND NOT EXISTS (
                 SELECT 1 FROM stock_movements a JOIN stock_products p ON p.id = a.product_id
-                WHERE a.branch_id = m.branch_id AND a.product_id = m.product_id AND a.qty_delta > 0 AND a.value_delta > 0
+                WHERE a.branch_id = m.branch_id AND a.product_id = m.product_id AND ${ARRIVED_SQL}
                   AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
+                -- Summed, so an arrival and its cancellation say nothing.
+                HAVING SUM(a.value_delta) > 0
               )`,
       this.prisma.$queryRaw<{ categoryId: string; month: string; paidOn: string; accrual: boolean; amount: string }[]>`
         SELECT e.category_id::text AS "categoryId", to_char(e.period_month, 'YYYY-MM-DD') AS month,
@@ -394,7 +397,7 @@ export class ProfitService {
           SELECT a.product_id, SUM(a.value_delta) / NULLIF(SUM(a.qty_delta), 0) AS cost
           FROM stock_movements a
           JOIN stock_products p ON p.id = a.product_id
-          WHERE a.branch_id = ANY(${ids}::uuid[]) AND a.qty_delta > 0
+          WHERE a.branch_id = ANY(${ids}::uuid[]) AND ${ARRIVED_SQL}
             AND (p.cost_from IS NULL OR a.occurred_at > p.cost_from)
             AND a.product_id IN (SELECT DISTINCT product_id FROM moved)
           GROUP BY a.product_id

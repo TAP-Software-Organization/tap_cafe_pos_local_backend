@@ -220,6 +220,18 @@ apply failure on the side that is stricter, later, or older.
   `APPEND_ONLY` in `apps/gateway/src/modules/sync/push-scope.ts`: an UPDATE or DELETE on
   `stock_movements` is refused and logged, and the stream moves on (R4). A rule only a document
   knows is a rule that gets broken on a bad night. (Card #113, 22 Oct 2026.)
+- **How an arrival or a write-off is cancelled** (16 Dec 2026, cabinet «Отменить»). The document
+  stays; the cloud writes its own movements again under the same `source_kind` / `source_id`:
+  - `source_seq = 1` — the opposite sign, the same `reason`, dated `occurred_at` **of the
+    document**; `created_by`, `created_at` and `note` say who, when and why. A document whose rows
+    have a `source_seq = 1` twin is cancelled; the unique key refuses a second cancellation.
+  - `source_seq = 2`, `COUNT_ADJ` — only where a stocktake counted the product after the document:
+    it moves that stocktake's correction, so the counted balance stays counted.
+  - Average cost, on both sides alike (`priced-arrivals.ts`): `PURCHASE` rows of `PURCHASE_LINE`
+    with their cancellations, plus positive rows of every other source except `WASTE`. Change it
+    in both repos or the till and the cabinet show different prices.
+  - No new column or enum value, so a box of any version lands the rows. A box before 1.1.45 shows
+    the right balance and may show the old average cost until it is updated.
 - **Its key comes from the event, not from a generator.** A movement's id is derived from what
   caused it — the kind of source, the source row, its revision, the product — so a redelivered
   batch, a re-pushed outbox or a recomputed deduction upsert onto the same row instead of

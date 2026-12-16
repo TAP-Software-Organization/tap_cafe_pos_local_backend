@@ -138,6 +138,11 @@ export class StockService {
          WHERE m.branch_id = ${branchId}::uuid
            AND m.reason = 'PURCHASE' AND m.qty_delta > 0 AND m.value_delta > 0
            AND (p.cost_from IS NULL OR m.occurred_at > p.cost_from)
+           -- A cancelled arrival is not the last price (source_seq 1 takes it back).
+           AND NOT EXISTS (
+             SELECT 1 FROM stock_movements x
+              WHERE x.source_kind = 'PURCHASE_LINE' AND x.source_id = m.source_id AND x.source_seq = 1
+           )
          ORDER BY m.product_id, m.occurred_at DESC, m.created_at DESC`,
     ]);
     const onHand = new Map(sums.map((s) => [s.productId, s._sum.qtyDelta ?? new Prisma.Decimal(0)]));
@@ -200,7 +205,33 @@ export class StockService {
         _count: { select: { lines: true } },
       },
     });
-    return rows.map(({ _count, ...invoice }) => ({ ...invoice, lines: _count.lines }));
+    const cancelled = await this.cancelledInvoices(rows.map((r) => r.id));
+    return rows.map(({ _count, ...invoice }) => ({
+      ...invoice,
+      lines: _count.lines,
+      cancelled: cancelled.get(invoice.id) ?? null,
+    }));
+  }
+
+  /**
+   * Какие из этих накладных отменили в кабинете, кто, когда и почему
+   * (16 дек 2026). Накладную не удаляют: облако дописывает к каждой её строке
+   * обратное движение — та же строка, следующая ревизия, — и оно приезжает
+   * сюда обычной синхронизацией.
+   */
+  private async cancelledInvoices(ids: string[]) {
+    if (!ids.length) return new Map<string, { at: Date; note: string | null; by: string | null }>();
+    const rows = await this.prisma.$queryRaw<
+      { invoiceId: string; at: Date; note: string | null; by: string | null }[]
+    >`
+      SELECT DISTINCT ON (l.invoice_id) l.invoice_id::text AS "invoiceId", m.created_at AS at, m.note,
+             COALESCE(u.username, u.phone) AS by
+        FROM supply_invoice_lines l
+        JOIN stock_movements m ON m.source_kind = 'PURCHASE_LINE' AND m.source_id = l.id AND m.source_seq = 1
+        LEFT JOIN users u ON u.id = m.created_by
+       WHERE l.invoice_id = ANY(${ids}::uuid[])
+       ORDER BY l.invoice_id, m.created_at`;
+    return new Map(rows.map(({ invoiceId, ...c }) => [invoiceId, c]));
   }
 
   /** Одна накладная со строками: что привезли, сколько и почём. */
@@ -222,7 +253,7 @@ export class StockService {
     });
     if (!invoice) throw new NotFoundException('Invoice not found');
     await this.access.assertMay(ctx.userId, ctx.branchId, invoice.storagePlaceId);
-    return invoice;
+    return { ...invoice, cancelled: (await this.cancelledInvoices([id])).get(id) ?? null };
   }
 
   async receive(ctx: RequestContext, dto: ReceiveGoodsDto) {
@@ -469,11 +500,13 @@ export class StockService {
     if (!where) return null;
     const [inward, outward, wasted] = await Promise.all([
       this.prisma.stockMovement.aggregate({
-        where: { ...where, qtyDelta: { gt: 0 } },
+        // A cancelled arrival comes off what came in and a cancelled write-off
+        // off what went out, so the period reads as if neither had been typed.
+        where: { AND: [where, { OR: [{ reason: 'PURCHASE' }, { reason: { not: 'WASTE' }, qtyDelta: { gt: 0 } }] }] },
         _sum: { qtyDelta: true, valueDelta: true },
       }),
       this.prisma.stockMovement.aggregate({
-        where: { ...where, qtyDelta: { lt: 0 } },
+        where: { AND: [where, { OR: [{ reason: 'WASTE' }, { reason: { not: 'PURCHASE' }, qtyDelta: { lt: 0 } }] }] },
         _sum: { qtyDelta: true, valueDelta: true },
       }),
       this.prisma.stockMovement.aggregate({
