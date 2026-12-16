@@ -33,6 +33,7 @@ import { UpdateItemDto } from './dto/update-item.dto';
 import { RequestItemCancelDto, SettleItemCancelDto } from './dto/cancel-item.dto';
 import { SetItemServedDto } from './dto/set-item-served.dto';
 import { CancelOrderDto } from './dto/cancel-order.dto';
+import { MoveItemsDto } from './dto/move-items.dto';
 import { RejectItemsDto } from './dto/reject-items.dto';
 import { OrderQueryDto } from './dto/order-query.dto';
 import { httpFail } from '../../common/utils/http-fail';
@@ -432,6 +433,24 @@ export class OrdersController {
     @Body() dto: RejectItemsDto,
   ) {
     return this.ordersService.rejectPendingItems(ctx, id, dto);
+  }
+
+  @Post(':id/move-items')
+  @RequirePermission('orders.create')
+  @ApiOperation({
+    summary: 'Move the items a guest ordered into another bill of the same table',
+    description:
+      'A table that asked to pay separately has more than one bill, and the tablet puts the ' +
+      "guest's order on the main one — the guest said nothing about bills. The waiter picks the " +
+      'bill at the table. Only items nobody has accepted move, and they stay waiting: the ' +
+      'kitchen hears about them when the waiter sends them, as always.',
+  })
+  movePendingItems(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Body() dto: MoveItemsDto,
+  ) {
+    return this.ordersService.movePendingItems(ctx, id, dto);
   }
 
   @Post(':id/bill')
