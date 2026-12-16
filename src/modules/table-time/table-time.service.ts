@@ -430,6 +430,14 @@ export class TableTimeService {
       }
       bill = await this.orders.openTableBill(ctx, place.tableId, dto.newBill === true);
     }
+    // Игру могли запустить позже, чем она началась: кассир дошёл до кассы
+    // через двадцать минут после того, как компания разбила пирамиду. Тогда
+    // отсчёт начинается задним числом, и первые минуты считаются по тарифу
+    // тех часов, а не этого: разбивку делает splitSpans по окнам тарифов.
+    const startedAt = dto.startedMinutesAgo
+      ? new Date(now.getTime() - dto.startedMinutesAgo * 60_000)
+      : now;
+
     const session = await this.prisma.tableSession.create({
       data: {
         branchId: ctx.branchId,
@@ -437,8 +445,8 @@ export class TableTimeService {
         orderId: bill.id,
         reservationId: dto.reservationId ?? null,
         status: 'RUNNING',
-        startedAt: now,
-        resumedAt: now,
+        startedAt,
+        resumedAt: startedAt,
         prepaidMinutes: dto.prepaidMinutes ?? null,
         guestsCount: dto.guestsCount ?? null,
         openedBy: ctx.userId ?? null,
@@ -455,6 +463,9 @@ export class TableTimeService {
         tariff: rule!.name,
         pricePerHour: money(rule!.pricePerHour).toFixed(2),
         prepaidMinutes: dto.prepaidMinutes ?? null,
+        // Минуты задним числом видны в журнале: по деньгам это то же, что
+        // ручная надбавка к счёту, и спросить за них можно только так.
+        startedMinutesAgo: dto.startedMinutesAgo ?? null,
       },
     });
     return this.view(session, { tariffs, tz, place });

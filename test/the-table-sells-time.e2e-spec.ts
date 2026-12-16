@@ -461,4 +461,65 @@ describe('стол продаётся часами', () => {
     expect(row.spans[0].pricePerHour).toBe('90.00');
     expect(row.spans[0].minutes).toBe(30);
   });
+
+  /// Забыли запустить игру.
+  ///
+  /// Обычное кафе: компания разбила пирамиду, а кассир дошёл до кассы через
+  /// сорок минут. До этого поля у него было два выхода — подарить время или
+  /// дописать его руками в счёт отдельной строкой, мимо отчёта по столам.
+  it('игру начинают задним числом: сорок минут уже натикало', async () => {
+    // Шаг четверть часа: сорок минут игры — счёт за сорок пять, как в любой
+    // другой игре этого кафе. Шаг в одну минуту сделал бы тест капризным:
+    // пока он идёт, натикает ещё пара секунд, и округление даст сорок одну.
+    await priceHour({ pricePerHour: 60, minMinutes: 0, roundingMinutes: 15 });
+    const session = await start(world.assignedTableId, { startedMinutesAgo: 40 });
+
+    // Счётчик уже показывает сорок минут, хотя старт нажали только что.
+    expect(session.minutes).toBeGreaterThanOrEqual(40);
+    expect(session.minutes).toBeLessThanOrEqual(41);
+
+    const closed = await stop(session.id);
+    expect(closed.minutesBilled).toBe(45);
+    expect(closed.billedAmount).toBe('45.00');
+
+    // И деньги идут туда же, куда обычное время: в счёт стола, строкой услуги.
+    const order = await bill(session.orderId);
+    expect(order.serviceCharges).toHaveLength(1);
+    expect(order.serviceCharges[0].nameSnapshot).toContain('45 мин');
+    expect(Number(order.total)).toBe(45);
+  });
+
+  /// Минуты задним числом — это те же деньги, что ручная надбавка к счёту:
+  /// без следа в журнале спросить за них будет не с кого.
+  it('минуты задним числом видны в журнале', async () => {
+    await priceHour({ minMinutes: 0, roundingMinutes: 1 });
+    await start(world.assignedTableId, { startedMinutesAgo: 25 });
+
+    const [event] = await fixture.prisma.orderEvent.findMany({
+      where: { action: 'table_time.started' },
+    });
+    expect(JSON.stringify(event.details)).toContain('"startedMinutesAgo":25');
+  });
+
+  /// Лишний ноль подарил бы столу сутки игры — и счёт, который кассир
+  /// заметил бы уже при оплате.
+  it('опечатку в минутах отбивают: тринадцать часов назад — отказ', async () => {
+    await priceHour();
+    await as(token)(request(server()).post('/table-time/sessions'))
+      .send({ tableId: world.assignedTableId, startedMinutesAgo: 13 * 60 })
+      .expect(400);
+
+    // Стол остался свободным: отказ ничего не открыл.
+    const sessions = await fixture.prisma.tableSession.count({
+      where: { tableId: world.assignedTableId },
+    });
+    expect(sessions).toBe(0);
+  });
+
+  /// Обычный старт не изменился: поля нет — время идёт с этой минуты.
+  it('без поля игра начинается сейчас', async () => {
+    await priceHour({ minMinutes: 0, roundingMinutes: 1 });
+    const session = await start(world.assignedTableId);
+    expect(session.minutes).toBe(0);
+  });
 });
