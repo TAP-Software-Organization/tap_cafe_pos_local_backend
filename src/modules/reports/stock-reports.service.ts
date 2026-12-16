@@ -118,6 +118,7 @@ export class StockReportsService {
           note: true,
           sourceKind: true,
           sourceId: true,
+          sourceSeq: true,
           product: { select: { id: true, nameEn: true, nameRu: true, nameTm: true, baseUnit: true } },
           storagePlace: { select: { id: true, nameEn: true, nameRu: true, nameTm: true } },
           createdByUser: { select: { id: true, username: true, phone: true } },
@@ -126,7 +127,15 @@ export class StockReportsService {
       this.prisma.stockMovement.count({ where }),
     ]);
 
-    return { total, rows };
+    return {
+      total,
+      rows: rows.map(({ sourceSeq, ...r }) => ({
+        ...r,
+        // An arrival or a write-off taken back: the same reason with the
+        // opposite sign, which needs a word of its own on the screen.
+        cancels: (r.sourceKind === 'PURCHASE_LINE' || r.sourceKind === 'WASTE') && sourceSeq > 0,
+      })),
+    };
   }
 
   /**
@@ -188,9 +197,11 @@ export class StockReportsService {
           return acc;
         }, new Map<string, { reason: string | null; quantity: Prisma.Decimal; value: Prisma.Decimal }>())
         .values()]
+        // A write-off that was taken back adds up to nothing.
+        .filter((r) => !r.quantity.isZero())
         .map((r) => ({ ...r, value: r.value.toDecimalPlaces(2) })),
       byProduct: byProduct
-        .filter((r) => product.has(r.productId))
+        .filter((r) => product.has(r.productId) && !(r._sum.qtyDelta ?? ZERO).isZero())
         .map((r) => {
           const qty = (r._sum.qtyDelta ?? ZERO).negated();
           return {
