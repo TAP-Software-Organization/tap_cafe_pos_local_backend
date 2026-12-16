@@ -364,14 +364,43 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('lists each dish double in both directions, quantity first, with no table frame', () => {
+  it('печатает блюда высокими буквами, количеством вперёд, без рамки таблицы', () => {
     const lines = visibleLines(ticket);
     expect(lines).toContain('2 Lemonade');
     expect(lines).toContain('1 Espresso');
     expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
-    // Double height and width, not bold (Lounge Bar, 6 Dec 2026).
-    expect(ticket).toContain('\n2 Lemonade\n');
+    // Вдвое выше и той же ширины (Расул, 16 дек 2026: на кухонных станциях
+    // названия слишком мелкие). `GS ! 1` — высота, не ширина.
+    expect(ticket).toContain('\x1d!\x012 Lemonade\x1d!\x00');
+    // И по-прежнему не жирные (Lounge Bar, 6 дек 2026).
     expect(ticket).not.toContain('\x1bE12 Lemonade');
+  });
+
+  /// Крупный шрифт в декабре уже пробовали и отказались: он удваивал и
+  /// ширину, и длинные названия уезжали на вторую строку. Высота ширину не
+  /// трогает, и тест держит это свойство.
+  it('длинное название остаётся на одной строке: ширина не изменилась', () => {
+    const long = buildTicket({
+      stationName: 'Кухня',
+      orderNumber: 12,
+      lang: 'ru',
+      items: [
+        {
+          name: 'Плов по-узбекски с бараниной',
+          quantity: 1,
+          details: [],
+          note: null,
+        },
+      ],
+    });
+    expect(visibleLines(long)).toContain('1 Плов по-узбекски с бараниной');
+  });
+
+  /// Состав и пожелание остаются мелкими: повар ищет глазами блюдо, а
+  /// подробности читает, уже найдя его.
+  it('состав и пожелание гостя мелкие, как были', () => {
+    expect(ticket).toContain('\n  no ice\n');
+    expect(ticket).toContain('\x1bE1  ! for the child\x1bE0');
   });
 
   it('beeps the kitchen printer once the ticket is out (Lounge Bar, 6 Dec 2026)', () => {

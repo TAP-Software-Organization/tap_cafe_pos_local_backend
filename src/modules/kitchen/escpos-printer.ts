@@ -1366,16 +1366,26 @@ function kitchenHead(
   return lines;
 }
 
-/// One dish the way the kitchen ticket prints it: "2 Plov" in the normal
-/// font, what it was made with and its context indented under it, the
-/// guest's wish bold, and an empty line after so the next dish stands apart.
+/// One dish the way the kitchen ticket prints it: "2 Plov" in tall letters,
+/// what it was made with and its context indented under it, the guest's wish
+/// bold, and an empty line after so the next dish stands apart.
+///
+/// Двойная высота, а не двойной размер (Расул, 16 дек 2026: на кухонных
+/// станциях названия слишком мелкие). `GS ! 1` тянет буквы вверх и оставляет
+/// в строке те же 48 колонок, поэтому длинные названия переносятся там же,
+/// где переносились: это та самая причина, по которой в декабре от крупного
+/// шрифта отказались — он удваивал и ширину, и «Плов по-узбекски с бараниной»
+/// уезжал на вторую строку.
+///
+/// Состав и опции остаются мелкими: повар ищет глазами блюдо, а подробности
+/// читает, уже найдя его.
 function kitchenDish(L: Layout, item: KitchenLine): string[] {
   const lines: string[] = [];
   for (const chunk of wrap(
     `${item.quantity} ${sanitize(item.name)}`,
     L.width,
   )) {
-    lines.push(chunk);
+    lines.push(SIZE_TALL + chunk + SIZE_NORMAL);
   }
   const under = (text: string, bold = false) => {
     for (const chunk of wrap(sanitize(text), L.width - 2)) {
