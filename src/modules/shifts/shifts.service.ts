@@ -7,6 +7,7 @@ import { RequestContext } from '../../common/types/request-context';
 import { OpenShiftDto } from './dto/open-shift.dto';
 import { CloseShiftDto } from './dto/close-shift.dto';
 import { ShiftDrawerService } from './shift-drawer.service';
+import { ShiftReportService } from './shift-report.service';
 
 @Injectable()
 export class ShiftsService {
@@ -14,6 +15,7 @@ export class ShiftsService {
     private readonly prisma: PrismaService,
     private readonly journal: OrderJournalService,
     private readonly drawers: ShiftDrawerService,
+    private readonly reports: ShiftReportService,
   ) {}
 
   async getCurrentShift(ctx: RequestContext) {
@@ -140,6 +142,13 @@ export class ShiftsService {
       });
       return { ...closed, drawer, expectedCash: drawer.expectedCash, cashDifference, expectedCard: drawer.expectedCard, cardDifference };
     });
+
+    // Отчёт о смене на бумагу (Расул, 16 дек 2026). После транзакции и без
+    // await: смену закрывает не принтер. Нет ленты, выключен, не настроен —
+    // смена всё равно закрыта, а не повисла открытой с чужой выручкой на
+    // кассире. Ошибки печати уходят в журнал бокса.
+    void this.reports.print(closed.id);
+
     return closed;
   }
 }

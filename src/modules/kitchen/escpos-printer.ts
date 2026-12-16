@@ -156,6 +156,43 @@ const WORDS = {
   takeaway: { en: "TAKEAWAY", ru: "С СОБОЙ", tm: "ÖZI BILEN" },
   staff: { en: "STAFF", ru: "ПЕРСОНАЛ", tm: "IŞGÄRLER" },
   tableLabel: { en: "Table", ru: "Стол", tm: "Stol" },
+  shiftReport: { en: "SHIFT REPORT", ru: "ОТЧЁТ О СМЕНЕ", tm: "ÇALŞYK HASABATY" },
+  shiftTax: { en: "Tax", ru: "Налог", tm: "Salgyt" },
+  shiftCashTaken: { en: "Paid in cash", ru: "Оплаты наличными", tm: "Nagt tölegler" },
+  shiftOnCredit: { en: "On credit", ru: "В долг", tm: "Bergä" },
+  shiftOpened: { en: "Opened", ru: "Открыта", tm: "Açyldy" },
+  shiftClosed: { en: "Closed", ru: "Закрыта", tm: "Ýapyldy" },
+  shiftCashier: { en: "Cashier", ru: "Кассир", tm: "Kassir" },
+  shiftSales: { en: "SALES", ru: "ПРОДАЖИ", tm: "SATUWLAR" },
+  shiftBills: { en: "Bills", ru: "Чеков", tm: "Çekler" },
+  shiftAverage: { en: "Average bill", ru: "Средний чек", tm: "Ortaça çek" },
+  shiftDishes: { en: "Food and drink", ru: "Блюда и напитки", tm: "Tagamlar we içgiler" },
+  shiftTableTime: { en: "Table time", ru: "Время столов", tm: "Stol wagty" },
+  shiftRevenue: { en: "REVENUE", ru: "ВЫРУЧКА", tm: "GIRDEJI" },
+  shiftPayments: { en: "PAYMENTS", ru: "ОПЛАТЫ", tm: "TÖLEGLER" },
+  shiftCash: { en: "Cash", ru: "Наличные", tm: "Nagt" },
+  shiftCard: { en: "Card", ru: "Карта", tm: "Kart" },
+  shiftOther: { en: "Other", ru: "Прочее", tm: "Beýlekiler" },
+  shiftRefunds: { en: "Refunds", ru: "Возвраты", tm: "Yzyna gaýtarmalar" },
+  shiftDebtsRepaid: { en: "Debts repaid", ru: "Погашено долгов", tm: "Üzülen bergiler" },
+  shiftDrawer: { en: "CASH DRAWER", ru: "ДЕНЕЖНЫЙ ЯЩИК", tm: "PUL GUTUSY" },
+  shiftOpening: { en: "At the start", ru: "На начало", tm: "Başynda" },
+  shiftCashIn: { en: "Cash in", ru: "Внесения", tm: "Salnan" },
+  shiftExpenses: { en: "Expenses", ru: "Расходы", tm: "Çykdajylar" },
+  shiftAdvances: { en: "Salary advances", ru: "Авансы", tm: "Aýlyk öňünden" },
+  shiftCashOut: { en: "Cash out", ru: "Изъятия", tm: "Alnan" },
+  shiftTransfersIn: { en: "Transfers in", ru: "Принято переводом", tm: "Geçirim boýunça alnan" },
+  shiftTransfersOut: { en: "Transfers out", ru: "Отдано переводом", tm: "Geçirim boýunça berlen" },
+  shiftExpected: { en: "Should be", ru: "Должно быть", tm: "Bolmaly" },
+  shiftCounted: { en: "Counted", ru: "Пересчитано", tm: "Sanaldy" },
+  shiftShort: { en: "Short", ru: "Недостача", tm: "Ýetmezçilik" },
+  shiftOver: { en: "Over", ru: "Излишек", tm: "Artykmaçlyk" },
+  shiftMatches: { en: "Matches", ru: "Сходится", tm: "Gabat gelýär" },
+  shiftTerminal: { en: "TERMINAL", ru: "ТЕРМИНАЛ", tm: "TERMINAL" },
+  shiftNotCounted: { en: "not counted", ru: "не считали", tm: "sanalmady" },
+  shiftCancelled: { en: "Cancelled orders", ru: "Отменено заказов", tm: "Ýatyrylan sargytlar" },
+  shiftNote: { en: "Note", ru: "Заметка", tm: "Bellik" },
+  shiftSignature: { en: "Signature", ru: "Подпись", tm: "Gol" },
   timeLabel: { en: "Time", ru: "Время", tm: "Wagt" },
   phone: { en: "Phone", ru: "Телефон", tm: "Telefon" },
   waiter: { en: "Waiter", ru: "Официант", tm: "Ofisiant" },
@@ -1904,6 +1941,224 @@ export function buildMoveTicket(params: {
 /// It is how a cafe finds out the setting is wrong. A 58 mm printer set to 80
 /// prints the ruler and the frames broken over two lines; an 80 mm printer
 /// set to 58 prints them ending two thirds of the way across.
+/// Строка отчёта смены: название слева, сумма справа, встык по ширине ленты.
+///
+/// Без рамок: отчёт читают не глазами гостя, а карандашом старшего смены,
+/// и колонка цифр у правого края складывается быстрее, чем таблица.
+function reportRow(L: Layout, label: string, amount: string, bold = false): string {
+  const room = Math.max(0, L.width - amount.length - 1);
+  const text = sanitize(label);
+  const left = text.length > room ? text.slice(0, room) : text;
+  const line = left.padEnd(room) + " " + amount;
+  return bold ? BOLD_ON + line + BOLD_OFF : line;
+}
+
+/// Заголовок раздела: пустая строка, название жирным, черта.
+function reportHead(L: Layout, title: string): string[] {
+  return ["", BOLD_ON + title + BOLD_OFF, rule("-", L)];
+}
+
+/// Деньги на бумаге: всегда с двумя знаками и со знаком минус там, где он
+/// есть, — «−20.00» в ящике значит, что деньги из него вынули.
+const sum2 = (value: string | number): string => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : String(value);
+};
+
+export interface ShiftReportParams {
+  branchName: string;
+  lang: TicketLang;
+  paperWidth?: number | null;
+  openedAt: Date;
+  closedAt: Date;
+  /// Кто открыл смену и кто закрыл: часто один человек, тогда строка одна.
+  openedBy?: string | null;
+  closedBy?: string | null;
+  bills: number;
+  cancelledCount: number;
+  cancelledTotal: string;
+  /// Блюда и напитки по меню, до скидок и обслуживания.
+  dishes: string;
+  /// Время столов — отдельной строкой: в бильярдной это половина выручки,
+  /// и валить её в еду значит не знать, чем кафе заработало.
+  tableTime: string;
+  serviceCharges: string;
+  discounts: string;
+  /// Доставка, бронь и налог: печатаются только там, где их берут, но в
+  /// сумме строк участвуют всегда — иначе бумага не сходится с выручкой.
+  delivery: string;
+  booking: string;
+  tax: string;
+  revenue: string;
+  payments: { cash: string; card: string; other: string };
+  /// Счета, закрытые в долг в эту смену: выручка есть, денег нет. Без этой
+  /// строки оплаты не сходятся с выручкой, и кассир ищет несуществующую
+  /// ошибку.
+  onCredit: string;
+  refunds: { cash: string; card: string; other: string };
+  debtsRepaid: { cash: string; card: string };
+  drawer: {
+    opening: string;
+    cashIn: string;
+    expenses: string;
+    advances: string;
+    cashOut: string;
+    transfersIn: string;
+    transfersOut: string;
+    expectedCash: string;
+    countedCash: string;
+    cashDifference: string;
+    expectedCard: string;
+    /// null — кассир не вводил итог терминала: разницы нет, а не ноль.
+    countedCard: string | null;
+    cardDifference: string | null;
+  };
+  note?: string | null;
+}
+
+/**
+ * Отчёт о смене — бумага, которая выходит, когда смену закрыли.
+ *
+ * Расул, 16 дек 2026: «чтобы при закрытии смены тоже печатался чек. Сколько
+ * было скидок, сколько взялось за сервис, сколько должно быть, сколько есть,
+ * сколько отдали или внесли».
+ *
+ * Читают его стоя у кассы, поэтому порядок — от того, что продали, к тому,
+ * что осталось в ящике: продажи, оплаты, ящик по шагам, терминал. Расхождение
+ * названо словом — «недостача» или «излишек», — а не знаком: минус на ленте
+ * легко прочесть как дефис.
+ *
+ * Внизу место для подписи: лист остаётся у старшего смены, и подпись делает
+ * его документом, а не бумажкой.
+ */
+export function buildShiftReport(params: ShiftReportParams): string {
+  const L = layoutFor(params.paperWidth);
+  const lang = params.lang;
+  const w = (key: Parameters<typeof word>[0]) => word(key, lang);
+
+  const lines: string[] = [
+    START + ALIGN_CENTER + SIZE_TALL + BOLD_ON + w("shiftReport") + BOLD_OFF + SIZE_NORMAL,
+    ...wrap(sanitize(params.branchName), L.width),
+    ALIGN_LEFT + rule("=", L),
+    reportRow(L, w("shiftOpened"), `${clock(params.openedAt)} ${day(params.openedAt)}`),
+    reportRow(L, w("shiftClosed"), `${clock(params.closedAt)} ${day(params.closedAt)}`),
+  ];
+
+  // Один человек открыл и закрыл — одна строка: так чаще всего и бывает.
+  const opened = params.openedBy?.trim() || null;
+  const closed = params.closedBy?.trim() || null;
+  if (opened && closed && opened === closed) {
+    lines.push(reportRow(L, w("shiftCashier"), opened));
+  } else {
+    if (opened) lines.push(reportRow(L, `${w("shiftCashier")} (${w("shiftOpened")})`, opened));
+    if (closed) lines.push(reportRow(L, `${w("shiftCashier")} (${w("shiftClosed")})`, closed));
+  }
+
+  lines.push(
+    ...reportHead(L, w("shiftSales")),
+    reportRow(L, w("shiftBills"), String(params.bills)),
+    reportRow(L, w("shiftAverage"), sum2(params.bills > 0 ? Number(params.revenue) / params.bills : 0)),
+    reportRow(L, w("shiftDishes"), sum2(params.dishes)),
+  );
+  // Время столов печатается только там, где его продают: в обычном кафе
+  // пустая строка «Время столов 0.00» — повод гадать, что это.
+  if (Number(params.tableTime) !== 0) {
+    lines.push(reportRow(L, w("shiftTableTime"), sum2(params.tableTime)));
+  }
+  if (Number(params.serviceCharges) !== 0) {
+    lines.push(reportRow(L, w("service"), sum2(params.serviceCharges)));
+  }
+  if (Number(params.delivery) !== 0) {
+    lines.push(reportRow(L, w("delivery"), sum2(params.delivery)));
+  }
+  if (Number(params.booking) !== 0) {
+    lines.push(reportRow(L, w("booking"), sum2(params.booking)));
+  }
+  if (Number(params.tax) !== 0) {
+    lines.push(reportRow(L, w("shiftTax"), sum2(params.tax)));
+  }
+  lines.push(
+    reportRow(L, w("discount"), `-${sum2(params.discounts)}`),
+    rule("-", L),
+    reportRow(L, w("shiftRevenue"), sum2(params.revenue), true),
+    ...reportHead(L, w("shiftPayments")),
+    reportRow(L, w("shiftCash"), sum2(params.payments.cash)),
+    reportRow(L, w("shiftCard"), sum2(params.payments.card)),
+  );
+  if (Number(params.payments.other) !== 0) {
+    lines.push(reportRow(L, w("shiftOther"), sum2(params.payments.other)));
+  }
+  if (Number(params.onCredit) !== 0) {
+    lines.push(reportRow(L, w("shiftOnCredit"), sum2(params.onCredit)));
+  }
+  const refunded =
+    Number(params.refunds.cash) + Number(params.refunds.card) + Number(params.refunds.other);
+  if (refunded !== 0) lines.push(reportRow(L, w("shiftRefunds"), `-${sum2(refunded)}`));
+  const repaid = Number(params.debtsRepaid.cash) + Number(params.debtsRepaid.card);
+  if (repaid !== 0) lines.push(reportRow(L, w("shiftDebtsRepaid"), sum2(repaid)));
+
+  const d = params.drawer;
+  lines.push(
+    ...reportHead(L, w("shiftDrawer")),
+    reportRow(L, w("shiftOpening"), sum2(d.opening)),
+    reportRow(L, w("shiftCashTaken"), sum2(params.payments.cash)),
+  );
+  if (Number(params.refunds.cash) !== 0) {
+    lines.push(reportRow(L, w("shiftRefunds"), `-${sum2(params.refunds.cash)}`));
+  }
+  if (Number(d.cashIn) !== 0) lines.push(reportRow(L, w("shiftCashIn"), sum2(d.cashIn)));
+  if (Number(d.expenses) !== 0) lines.push(reportRow(L, w("shiftExpenses"), `-${sum2(d.expenses)}`));
+  if (Number(d.advances) !== 0) lines.push(reportRow(L, w("shiftAdvances"), `-${sum2(d.advances)}`));
+  if (Number(d.cashOut) !== 0) lines.push(reportRow(L, w("shiftCashOut"), `-${sum2(d.cashOut)}`));
+  if (Number(d.transfersIn) !== 0) lines.push(reportRow(L, w("shiftTransfersIn"), sum2(d.transfersIn)));
+  if (Number(d.transfersOut) !== 0) {
+    lines.push(reportRow(L, w("shiftTransfersOut"), `-${sum2(d.transfersOut)}`));
+  }
+  lines.push(
+    rule("-", L),
+    reportRow(L, w("shiftExpected"), sum2(d.expectedCash), true),
+    reportRow(L, w("shiftCounted"), sum2(d.countedCash), true),
+    ...differenceLines(L, lang, d.cashDifference),
+    ...reportHead(L, w("shiftTerminal")),
+    reportRow(L, w("shiftExpected"), sum2(d.expectedCard)),
+    reportRow(L, w("shiftCounted"), d.countedCard == null ? w("shiftNotCounted") : sum2(d.countedCard)),
+    ...(d.countedCard == null ? [] : differenceLines(L, lang, d.cardDifference)),
+  );
+
+  if (params.cancelledCount > 0) {
+    lines.push(
+      "",
+      reportRow(
+        L,
+        w("shiftCancelled"),
+        `${params.cancelledCount} / ${sum2(params.cancelledTotal)}`,
+      ),
+    );
+  }
+
+  const note = params.note?.trim();
+  if (note) {
+    lines.push("", BOLD_ON + w("shiftNote") + BOLD_OFF);
+    for (const chunk of wrap(sanitize(note), L.width)) lines.push(chunk);
+  }
+
+  lines.push("", rule("-", L), `${w("shiftSignature")}:`, "", KITCHEN_END);
+  return lines.join("\n");
+}
+
+/// Расхождение словом: «недостача» или «излишек», и жирным — ради этой
+/// строки отчёт и печатают. Сошлось — так и написано, чтобы ноль не
+/// пришлось искать глазами среди цифр.
+function differenceLines(L: Layout, lang: TicketLang, value: string | null): string[] {
+  if (value == null) return [];
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) {
+    return [reportRow(L, word("shiftMatches", lang), sum2(0), true)];
+  }
+  const label = n < 0 ? word("shiftShort", lang) : word("shiftOver", lang);
+  return [reportRow(L, label, sum2(Math.abs(n)), true)];
+}
+
 export function buildTestPage(params: {
   printerName: string;
   lang: TicketLang;
