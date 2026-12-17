@@ -49,6 +49,22 @@ function New-Junction($link, $target) { Remove-Junction $link; cmd.exe /c "mklin
 # and every release folder holds a junction to data\images (the cafe's photos).
 function Remove-Tree($p) { if (Test-Path $p) { cmd.exe /c "rmdir /s /q `"$p`"" | Out-Null } }
 
+function Get-TaskState { (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State }
+
+# Stop-ScheduledTask returns before the planner has actually finished the run, and the
+# task is registered -MultipleInstances IgnoreNew: a Start-ScheduledTask sent while the
+# previous instance is still winding down is DROPPED WITHOUT AN ERROR. That is what
+# happened in Altyn on 17 Dec 2026 — neither the new version nor the rolled-back one
+# ever started, the log stayed empty for the whole day, and the script blamed the
+# release. So: wait for 'Ready' before starting, and prove the runner came up.
+function Wait-TaskState($state, $seconds) {
+  for ($i = 0; $i -lt $seconds; $i++) {
+    if ((Get-TaskState) -eq $state) { return $true }
+    Start-Sleep 1
+  }
+  return (Get-TaskState) -eq $state
+}
+
 function Stop-Box {
   New-Item -ItemType File -Force -Path $Lock | Out-Null      # runner waits while this exists
   Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -56,12 +72,26 @@ function Stop-Box {
   foreach ($p in $pids) { if ($p -gt 4) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } }
   for ($i = 0; $i -lt 30 -and (Test-PortOpen 3000); $i++) { Start-Sleep 1 }
   if (Test-PortOpen 3000) { throw 'port 3000 is still busy - something else runs the box' }
+  # The planner may still be stopping the runner; a start now would be ignored.
+  if (-not (Wait-TaskState 'Ready' 30)) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Wait-TaskState 'Ready' 15 | Out-Null
+  }
 }
 
 function Start-Box {
   Remove-Item $Lock -ErrorAction SilentlyContinue
   if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) { throw "task '$TaskName' missing - run install.ps1 first" }
-  Start-ScheduledTask -TaskName $TaskName
+  # Three tries: a start is only real once the task reports Running. Silence here used
+  # to look exactly like a version that would not boot.
+  for ($try = 1; $try -le 3; $try++) {
+    if ((Get-TaskState) -ne 'Running') { Start-ScheduledTask -TaskName $TaskName }
+    if (Wait-TaskState 'Running' 20) { return }
+    Say "the task did not start (try $try of 3) - stopping it and trying again" 'Yellow'
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Wait-TaskState 'Ready' 15 | Out-Null
+  }
+  throw "task '$TaskName' will not start (state: $(Get-TaskState)) - run install.ps1 to re-register it"
 }
 
 function Wait-Healthy {
