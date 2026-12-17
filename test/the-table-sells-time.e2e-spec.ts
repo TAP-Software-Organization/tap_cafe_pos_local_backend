@@ -272,6 +272,29 @@ describe('стол продаётся часами', () => {
       expect(Number(discount.total)).toBeCloseTo((food + 60) / 2, 2);
       expect(Number(order.total)).toBeCloseTo((food + 60) / 2, 2);
     });
+
+    it('бумага считает так же, как заказ: скидка снимает и со времени', async () => {
+      // Экран кассы показывал скидку с еды и игры, а печать считала её с
+      // одной еды: гость получал бумагу дороже, чем заказ в кассе
+      // (Расул, 18 дек 2026).
+      await priceHour({ pricePerHour: 60, minMinutes: 60, roundingMinutes: 60 });
+      const service = await percentService({ amount: 50 });
+      const session = await start(world.assignedTableId);
+      await as(token)(request(server()).post(`/orders/${session.orderId}/items`))
+        .send({ itemType: 'DISH', dishId: world.dishId, quantity: 1 })
+        .expect(201);
+      await stop(session.id);
+      await putService(session.orderId, (service.body as { id: string }).id);
+
+      const order = await bill(session.orderId);
+      await as(token)(request(server()).post(`/orders/${session.orderId}/bill`)).expect(201);
+
+      const printed = await fixture.prisma.order.findUniqueOrThrow({
+        where: { id: session.orderId },
+      });
+      expect(Number(printed.billAmount)).toBeCloseTo(Number(order.total), 2);
+      expect(Number(printed.billAmount)).toBeCloseTo((Number(order.subtotal) + 60) / 2, 2);
+    });
   });
 
   it('строку за время не снимает переключатель услуг', async () => {

@@ -3378,9 +3378,6 @@ export class OrdersService {
         });
 
     const taxPercent = order.taxPercent ?? 0;
-    const serviceCharge = round2(
-      subtotal.sub(discountTotal).mul(taxPercent).div(100),
-    );
     const deliveryFee =
       whole && order.orderType === 'DELIVERY' ? money(order.deliveryFee) : ZERO;
     // Charged once, on the bill that settles the order. Splitting it between
@@ -3400,6 +3397,20 @@ export class OrdersService {
     // выдавали бумагу на стоимость еды, а в кассе заказ числился на 200
     // больше.
     const taxable = subtotal.sub(discountTotal);
+    // Время стола попадает в базу процента на бумаге за весь заказ — на ней
+    // же оно и оплачивается. Печатая один круг еды, кассир игру не делит.
+    // Та же база, что у пересчёта заказа (`priceOrder`): без неё «минус 20%»
+    // снимал со времени на экране кассы и не снимал на бумаге, и чек
+    // расходился с заказом (Расул, 18 дек 2026).
+    const timeNet = whole
+      ? order.serviceCharges.reduce((acc, sc) => {
+          if (!sc.tableSessionId) return acc;
+          const amount = money(sc.amount);
+          return sc.direction === 'DISCOUNT' ? acc.sub(amount) : acc.add(amount);
+        }, ZERO)
+      : ZERO;
+    const percentBase = round2(taxable.add(timeNet.lt(0) ? ZERO : timeNet));
+    const serviceCharge = round2(percentBase.mul(taxPercent).div(100));
     // «По закупочной» считает сам пересчёт заказа (себестоимость техкарт),
     // и записанный итог строк — единственная верная цифра. Целый счёт берёт
     // её как есть, часть счёта — долю по еде.
@@ -3414,7 +3425,7 @@ export class OrdersService {
               ? round2(money(sc.total).mul(subtotal).div(orderSubtotal))
               : ZERO
           : sc.chargeType === 'PERCENT'
-            ? round2(taxable.mul(money(sc.amount)).div(100))
+            ? round2(percentBase.mul(money(sc.amount)).div(100))
             : whole
               ? money(sc.amount)
               : ZERO,
