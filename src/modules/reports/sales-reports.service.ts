@@ -185,7 +185,7 @@ export class SalesReportsService {
     const { tz, start, prevStart } = p;
     const inP = orderIn(p);
     const inO = orderIn(p, 'o');
-    const [cur, prev, byDay, byHour, byWeekday, channels, payments, plannedPay, cancelled, tabs, byShift] = await Promise.all([
+    const [cur, prev, byDay, byHour, byWeekday, channels, payments, plannedPay, cancelled, tabs, byShift, stations, services, tableTime] = await Promise.all([
       this.totals(branchId, inP),
       // «По сменам» has no «previous period» to compare with.
       p.shifts ? Promise.resolve(null) : this.totals(branchId, timeIn(p, prevStart, start)),
@@ -272,6 +272,57 @@ export class SalesReportsService {
             WHERE s.id = ANY(${p.shifts.map((x) => x.id)}::uuid[])
             GROUP BY s.id`
         : Promise.resolve(null),
+      // Откуда выручка: какая станция сколько продала (Расул, 17 дек 2026 —
+      // «сколько получено денег с бара, сколько с кухни»). Станция берётся
+      // из снимка строки: блюдо могли с тех пор перевести на другую. Где
+      // снимка нет — заказ старше него, — выручку считает станция блюда,
+      // иначе вся прежняя выручка легла бы в «без станции».
+      this.prisma.$queryRaw<{ stationId: string | null; name: string | null; lines: number; orders: number; gross: number; discount: number }[]>`
+        SELECT COALESCE(oi.kitchen_station_id, d.kitchen_station_id)::text AS "stationId",
+               MAX(ks.name) AS name,
+               COUNT(*)::int AS lines,
+               COUNT(DISTINCT oi.order_id)::int AS orders,
+               COALESCE(SUM(oi.total_price), 0)::float AS gross,
+               COALESCE(SUM(oi.discount_amount), 0)::float AS discount
+        FROM order_items oi
+        JOIN orders o ON o.id = oi.order_id
+        LEFT JOIN dishes d ON d.id = oi.dish_id
+        LEFT JOIN kitchen_stations ks ON ks.id = COALESCE(oi.kitchen_station_id, d.kitchen_station_id)
+        WHERE o.branch_id = ${branchId}::uuid AND o.order_status <> 'CANCELLED'
+          AND ${orderIn(p, 'o')}
+          AND ${LINE_LIVE}
+        GROUP BY 1 ORDER BY 5 DESC`,
+      // Проценты и скидки — по каждой услуге отдельно, чтобы было видно, с
+      // чего именно пришли деньги. Время столов сюда не попадает: каждый
+      // сеанс пишется своей услугой («Время · Бильярд 4 · 6 ч 20 мин»), и
+      // такой список был бы длиной в вечер. Время считается ниже, одной
+      // строкой.
+      this.prisma.$queryRaw<{ key: string; name: string; direction: string; orders: number; lines: number; amount: number }[]>`
+        SELECT COALESCE(sc.service_charge_id::text, sc.name_snapshot) AS key,
+               MAX(sc.name_snapshot) AS name,
+               MAX(sc.direction::text) AS direction,
+               COUNT(DISTINCT sc.order_id)::int AS orders,
+               COUNT(*)::int AS lines,
+               COALESCE(SUM(sc.total), 0)::float AS amount
+        FROM order_service_charges sc
+        JOIN orders o ON o.id = sc.order_id
+        WHERE o.branch_id = ${branchId}::uuid AND o.order_status <> 'CANCELLED'
+          AND ${orderIn(p, 'o')}
+          AND sc.table_session_id IS NULL
+        GROUP BY 1 ORDER BY 6 DESC`,
+      // Время столов: одной суммой за весь период. Вычет «Гость рассчитался»
+      // — это часть времени, которую гость оплатил своим счётом, а не
+      // скидка, поэтому он уменьшает время, а не висит среди скидок.
+      this.prisma.$queryRaw<{ orders: number; lines: number; charged: number; deducted: number }[]>`
+        SELECT COUNT(DISTINCT sc.order_id)::int AS orders,
+               COUNT(*) FILTER (WHERE sc.direction = 'CHARGE')::int AS lines,
+               COALESCE(SUM(sc.total) FILTER (WHERE sc.direction = 'CHARGE'), 0)::float AS charged,
+               COALESCE(SUM(sc.total) FILTER (WHERE sc.direction = 'DISCOUNT'), 0)::float AS deducted
+        FROM order_service_charges sc
+        JOIN orders o ON o.id = sc.order_id
+        WHERE o.branch_id = ${branchId}::uuid AND o.order_status <> 'CANCELLED'
+          AND ${orderIn(p, 'o')}
+          AND sc.table_session_id IS NOT NULL`,
     ]);
     const paid = payments.reduce((s, r) => s + r.amount, 0);
     const refunds = payments.reduce((s, r) => s + r.refunds, 0);
@@ -302,6 +353,33 @@ export class SalesReportsService {
       channels,
       payments,
       plannedPayments: plannedPay,
+      // «Откуда выручка»: станции, время столов, проценты и скидки — одни и
+      // те же деньги, разложенные по источникам. Строка без станции (старый
+      // заказ, блюдо удалили) попадает в «без станции».
+      sources: {
+        stations: stations.map((r) => ({
+          stationId: r.stationId,
+          name: r.name,
+          lines: r.lines,
+          orders: r.orders,
+          gross: num(r.gross),
+          discount: num(r.discount),
+          revenue: num(r.gross) - num(r.discount),
+        })),
+        tableTime: {
+          orders: tableTime[0]?.orders ?? 0,
+          sessions: tableTime[0]?.lines ?? 0,
+          charged: num(tableTime[0]?.charged),
+          deducted: num(tableTime[0]?.deducted),
+          amount: num(tableTime[0]?.charged) - num(tableTime[0]?.deducted),
+        },
+        charges: services
+          .filter((r) => r.direction === 'CHARGE')
+          .map((r) => ({ key: r.key, name: r.name, orders: r.orders, lines: r.lines, amount: num(r.amount) })),
+        discounts: services
+          .filter((r) => r.direction === 'DISCOUNT')
+          .map((r) => ({ key: r.key, name: r.name, orders: r.orders, lines: r.lines, amount: num(r.amount) })),
+      },
     };
   }
 

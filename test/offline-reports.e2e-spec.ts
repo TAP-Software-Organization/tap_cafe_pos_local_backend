@@ -95,6 +95,17 @@ describe('offline reports (the cabinet reports on the box)', () => {
     await pay(o2, 'CARD', 999, '2026-11-10T18:39:00Z', { status: 'VOIDED' });
     await pay(o1, 'CASH', 5, '2026-11-10T06:00:00Z', { status: 'REFUNDED', refundOf: p1.id });
 
+    // Проценты, скидка и время стола: «откуда выручка» (Расул, 17 дек 2026 —
+    // «сколько получено с бара, сколько со времени столов, сколько с
+    // процентов, и хорошо бы указать, с каких именно»).
+    const svc = (orderId: string, o: Record<string, unknown>) =>
+      prisma.orderServiceCharge.create({ data: { orderId, nameSnapshot: 'x', ...o } as never });
+    await svc(o1, { nameSnapshot: 'Service', direction: 'CHARGE', chargeType: 'PERCENT', amount: 15, total: 15 });
+    await svc(o1, { nameSnapshot: 'Personal', direction: 'DISCOUNT', chargeType: 'PERCENT', amount: 10, total: 11 });
+    await svc(o2, { nameSnapshot: 'Service', direction: 'CHARGE', chargeType: 'PERCENT', amount: 15, total: 7 });
+    // Время бильярда: такой строке принадлежит сеанс стола.
+    await svc(o2, { nameSnapshot: 'Время · Бильярд 1 · 1 ч', direction: 'CHARGE', chargeType: 'FIXED', amount: 60, total: 60, tableSessionId: randomUUID() });
+
     // A bill of 7 put on a tab on the 10th, 3 of it paid back on the 11th;
     // one tab from before the period stays out of the period's figures.
     const debt = await prisma.debt.create({
@@ -194,6 +205,22 @@ describe('offline reports (the cabinet reports on the box)', () => {
     expect(Object.fromEntries(r.payments.map((p: any) => [p.method, [p.amount, p.refunds]]))).toEqual({ CASH: [100, 5], CARD: [40, 0] });
     expect(r.currency).toBe('TMT');
     expect(Array.isArray(r.plannedPayments)).toBe(true);
+  });
+
+  it('sales: откуда выручка — станции, время столов, проценты и скидки по отдельности', async () => {
+    const { body: r } = await get(`/reports/sales${PERIOD}`).expect(200);
+
+    // Все блюда мира готовит одна станция («Bar» в общей фикстуре), и её
+    // выручка — это еда без возвращённой колы: 80 − 10 + 30 + 40 + 5 + 20.
+    const byStation = Object.fromEntries(r.sources.stations.map((x: any) => [x.name ?? 'без станции', x.revenue]));
+    expect(byStation).toEqual({ Bar: 165 });
+
+    // Время столов — одной суммой, не списком сеансов.
+    expect(r.sources.tableTime).toMatchObject({ sessions: 1, charged: 60, deducted: 0, amount: 60 });
+    // Проценты: видно, с какой именно услуги сколько пришло.
+    expect(r.sources.charges.map((x: any) => [x.name, x.amount, x.orders])).toEqual([['Service', 22, 2]]);
+    // И скидки — так же.
+    expect(r.sources.discounts.map((x: any) => [x.name, x.amount])).toEqual([['Personal', 11]]);
   });
 
   it('dishes: net of line discounts, sent-back lines out, ABC by share of money', async () => {

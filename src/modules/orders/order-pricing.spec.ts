@@ -119,3 +119,73 @@ describe('what an order comes to', () => {
     ).toEqual({ discount: '11.11', tax: '1.56', total: '23.78' });
   });
 });
+
+/// Время стола на счёте: такие же строки услуг, но пришедшие из сеанса игры.
+///
+/// На бильярде время и есть весь счёт, поэтому процент — и скидка, и
+/// наценка — считается от еды плюс время (Расул, 17 дек 2026). До этого
+/// «минус 20%» на столе, где одно время, давали ноль.
+describe('процент, когда на счёте есть время стола', () => {
+  const time = (amount: string, opts: { discount?: boolean; session?: string } = {}) => ({
+    direction: opts.discount ? 'DISCOUNT' : 'CHARGE',
+    chargeType: 'FIXED',
+    amount: D(amount),
+    tableSessionId: opts.session ?? 's1',
+  });
+  const service = (direction: string, amount: string) => ({
+    direction,
+    chargeType: 'PERCENT',
+    amount: D(amount),
+  });
+
+  it('скидывает с времени на столе, где еды нет совсем', () => {
+    // 100 манат игры, «минус 20% персоналу»: 20 манат скидки, а не ноль.
+    expect(
+      price({ subtotal: D(0), applied: [], services: [time('100'), service('DISCOUNT', '20')] }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '80.00' });
+  });
+
+  it('складывает еду и время в одну базу', () => {
+    // 50 еды и 100 игры: пятая часть от 150.
+    expect(
+      price({ subtotal: D(50), applied: [], services: [time('100'), service('DISCOUNT', '20')] }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '120.00' });
+  });
+
+  it('считает от времени и наценку тоже', () => {
+    // Обслуживание 10% на столе с одной игрой.
+    expect(
+      price({ subtotal: D(0), applied: [], services: [time('100'), service('CHARGE', '10')] }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '110.00' });
+  });
+
+  it('берёт время за вычетом доли того, кто рассчитался отдельно', () => {
+    // Игра на 100, один игрок уже заплатил 40 своим счётом — сеанс снял их
+    // минусовой строкой. Скидка идёт с оставшихся 60.
+    expect(
+      price({
+        subtotal: D(0),
+        applied: [],
+        services: [time('100'), time('40', { discount: true }), service('DISCOUNT', '50')],
+      }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '30.00' });
+  });
+
+  it('не считает процент с еды дважды, когда времени нет', () => {
+    expect(
+      price({ subtotal: D(100), applied: [], services: [service('DISCOUNT', '20')] }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '80.00' });
+  });
+
+  it('держит счёт на нуле, когда скидка больше, чем игра', () => {
+    expect(
+      price({ subtotal: D(0), applied: [], services: [time('100'), service('DISCOUNT', '150')] }),
+    ).toEqual({ discount: '0.00', tax: '0.00', total: '0.00' });
+  });
+
+  it('ставит процент за обслуживание на еду и время вместе', () => {
+    expect(
+      price({ subtotal: D(60), applied: [], taxPercent: 10, services: [time('40')] }),
+    ).toEqual({ discount: '0.00', tax: '10.00', total: '110.00' });
+  });
+});

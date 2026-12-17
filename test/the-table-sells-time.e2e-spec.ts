@@ -201,7 +201,7 @@ describe('стол продаётся часами', () => {
     expect(Number(order.total)).toBe(20);
   });
 
-  it('время и еда — на одном счёте, и процент за обслуживание берётся только с еды', async () => {
+  it('время и еда — на одном счёте, и процент берётся с них вместе', async () => {
     await priceHour({ pricePerHour: 60, minMinutes: 60, roundingMinutes: 60 });
 
     // Пятнадцать процентов за обслуживание, как их ставит кафе — заведены
@@ -222,8 +222,56 @@ describe('стол продаётся часами', () => {
     const time = order.serviceCharges.find((c) => c.tableSessionId)!;
     const service = order.serviceCharges.find((c) => !c.tableSessionId)!;
     expect(Number(time.total)).toBe(60);
-    // Процент считается от еды, не от часа игры.
-    expect(Number(service.total)).toBeCloseTo(Number(order.subtotal) * 0.15, 2);
+    // Процент считается от еды и от часа игры вместе: на бильярде время и
+    // есть счёт, и услуга, которая его не видит, считает не то (Расул,
+    // 17 дек 2026).
+    expect(Number(service.total)).toBeCloseTo((Number(order.subtotal) + 60) * 0.15, 2);
+  });
+
+  /// Расул, 17 дек 2026: «у нас есть столы, где включено только время. Когда
+  /// я включаю скидку, она скидку не считает».
+  describe('процент считается и от времени', () => {
+    const percentService = (over: Record<string, unknown> = {}) =>
+      as(token)(request(server()).post('/settings/service-charges'))
+        .send({ name: 'Персонал', chargeType: 'PERCENT', amount: 20, direction: 'DISCOUNT', ...over })
+        .expect(201);
+
+    const putService = (orderId: string, id: string) =>
+      as(token)(request(server()).put(`/orders/${orderId}/service-charges`))
+        .send({ serviceChargeIds: [id] })
+        .expect(200);
+
+    it('скидка снимает с игры на столе, где еды нет совсем', async () => {
+      await priceHour({ pricePerHour: 60, minMinutes: 60, roundingMinutes: 60 });
+      const service = await percentService();
+      const session = await start(world.assignedTableId);
+      await stop(session.id);
+
+      await putService(session.orderId, (service.body as { id: string }).id);
+      const order = await bill(session.orderId);
+
+      // Час по шестьдесят, минус пятая часть.
+      const discount = order.serviceCharges.find((c) => !c.tableSessionId)!;
+      expect(Number(discount.total)).toBe(12);
+      expect(Number(order.total)).toBe(48);
+    });
+
+    it('скидка растёт вместе с игрой и едой', async () => {
+      await priceHour({ pricePerHour: 60, minMinutes: 60, roundingMinutes: 60 });
+      const service = await percentService({ amount: 50 });
+      const session = await start(world.assignedTableId);
+      await as(token)(request(server()).post(`/orders/${session.orderId}/items`))
+        .send({ itemType: 'DISH', dishId: world.dishId, quantity: 1 })
+        .expect(201);
+      await stop(session.id);
+      await putService(session.orderId, (service.body as { id: string }).id);
+
+      const order = await bill(session.orderId);
+      const food = Number(order.subtotal);
+      const discount = order.serviceCharges.find((c) => !c.tableSessionId)!;
+      expect(Number(discount.total)).toBeCloseTo((food + 60) / 2, 2);
+      expect(Number(order.total)).toBeCloseTo((food + 60) / 2, 2);
+    });
   });
 
   it('строку за время не снимает переключатель услуг', async () => {

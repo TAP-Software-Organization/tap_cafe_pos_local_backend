@@ -956,11 +956,16 @@ model KitchenStation {
   /// Бар: напитки отдаёт сам, поэтому строки, которые готовит только он, не
   /// печатаются на столе раздачи.
   isBar        Boolean           @default(false) @map("is_bar")
+  /// Склад, с которого станция списывает проданное. Пусто — склад филиала
+  /// по умолчанию, как было до 17 дек 2026, когда весь филиал списывал
+  /// с одной полки и кофе уходил в минус на кухне.
+  storagePlaceId String?    @map("storage_place_id") @db.Uuid
 
   branch     Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
   dishes     Dish[]
   orderItems OrderItem[]
 
+  @@index([storagePlaceId], map: "kitchen_stations_storage_place_idx")
   @@map("kitchen_stations")
 }
 

@@ -110,27 +110,54 @@ export class StockLedgerService {
     const usage = await this.orderUsage(tx, orderId);
     if (!usage) return [];
 
-    const place = await this.defaultPlace(tx, usage.branchId);
-    if (!place) return [];
+    const fallback = await this.defaultPlace(tx, usage.branchId);
+    if (!fallback) return [];
+    const stationPlaces = await this.stationPlaces(tx, usage.branchId);
 
     const at = usage.closedAt ?? new Date();
     const drafts: MovementDraft[] = [];
-    const spent = await this.spendOnShelf(tx, usage.branchId, place, await this.unsold(tx, usage.items));
-    for (const item of spent) {
-      for (const [productId, qty] of item.used) {
-        drafts.push({
-          productId,
-          storagePlaceId: place,
-          qtyDelta: qty.negated(),
-          reason: 'SALE',
-          sourceKind: 'ORDER_ITEM',
-          sourceId: item.id,
-          sourceSeq: SALE_SEQ,
-          occurredAt: at,
-        });
+    // Каждая строка уходит со склада своей станции: бар списывает с барной
+    // полки, кухня — с кухонной. Станция без склада и строка без станции
+    // берут склад филиала по умолчанию — так было до 17 дек 2026, когда
+    // весь филиал списывал с одной полки и кофе зерновой уходил в минус
+    // на кухне, где его никогда не было (Расул).
+    const byPlace = new Map<string, typeof usage.items>();
+    for (const item of await this.unsold(tx, usage.items)) {
+      const place = (item.stationId ? stationPlaces.get(item.stationId) : null) ?? fallback;
+      const list = byPlace.get(place);
+      if (list) list.push(item);
+      else byPlace.set(place, [item]);
+    }
+
+    for (const [place, lines] of byPlace) {
+      // Заготовки считаются по полке того же склада: сколько соуса стоит
+      // в баре, столько бар и спишет собой.
+      const spent = await this.spendOnShelf(tx, usage.branchId, place, lines);
+      for (const item of spent) {
+        for (const [productId, qty] of item.used) {
+          drafts.push({
+            productId,
+            storagePlaceId: place,
+            qtyDelta: qty.negated(),
+            reason: 'SALE',
+            sourceKind: 'ORDER_ITEM',
+            sourceId: item.id,
+            sourceSeq: SALE_SEQ,
+            occurredAt: at,
+          });
+        }
       }
     }
     return drafts;
+  }
+
+  /** Склад каждой станции филиала, где он у станции задан. */
+  private async stationPlaces(tx: Tx, branchId: string): Promise<Map<string, string>> {
+    const rows = await tx.kitchenStation.findMany({
+      where: { branchId, storagePlaceId: { not: null } },
+      select: { id: true, storagePlaceId: true },
+    });
+    return new Map(rows.map((r) => [r.id, r.storagePlaceId as string]));
   }
 
   /**
@@ -184,6 +211,9 @@ export class StockLedgerService {
             variantId: true,
             quantity: true,
             nameSnapshot: true,
+            // Снимок станции, снятый в момент заказа: по нему решается, с
+            // какой полки уйдут продукты этой строки.
+            kitchenStationId: true,
             extras: { select: { extraId: true } },
             comboSlots: {
               select: {
@@ -216,7 +246,13 @@ export class StockLedgerService {
       ).map((r) => r.ownerId),
     );
 
-    const items: { id: string; name: string; used: Map<string, Prisma.Decimal>; typed: Set<string> }[] = [];
+    const items: {
+      id: string;
+      name: string;
+      stationId: string | null;
+      used: Map<string, Prisma.Decimal>;
+      typed: Set<string>;
+    }[] = [];
     for (const item of order.items) {
       // Everything one line of the order consumes, as (owner, multiplier).
       const owners: { kind: $Enums.StockRecipeOwner; id: string; times: number }[] = [];
@@ -244,6 +280,7 @@ export class StockLedgerService {
       items.push({
         id: item.id,
         name: item.nameSnapshot,
+        stationId: item.kitchenStationId,
         used: await this.consumed(tx, order.branchId, owners, order.orderType, typed),
         typed,
       });

@@ -51,6 +51,12 @@ export interface AppliedService {
   /// Пока она стоит на заказе, остальные услуги и обслуживание — ноль.
   atCost?: boolean | null;
 
+  /// Строка за время стола — та, что пришла из сеанса игры, а не из
+  /// справочника услуг. Процент считается и от неё: на бильярде время и есть
+  /// весь счёт, и «минус 20%» на столе без еды раньше давали ноль (Расул,
+  /// 17 дек 2026).
+  tableSessionId?: string | null;
+
   /// Как её зовут. Расчёту имя не нужно, но тот же список показывают гостю —
   /// в корзине планшета и на кассе, — и «плюс 6.75» без объяснения там не
   /// годится.
@@ -105,15 +111,31 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
   // сверху: ни обслуживания, ни других услуг.
   const taxPercent = atCost ? 0 : input.taxPercent ?? 0;
   const taxable = subtotal.sub(discountTotal);
-  const taxTotal = round2(taxable.mul(taxPercent).div(100));
+
+  // Время стола приходит такими же строками услуг, только фиксированными и
+  // привязанными к сеансу игры. Процент — и скидка, и наценка — считается от
+  // еды после акций плюс время, которое в счёте осталось: долю гостя, уже
+  // рассчитавшегося отдельным счётом, сеанс снял минусовой строкой, и
+  // скидывать с неё второй раз не с чего. Ниже нуля время не уходит: такой
+  // счёт никому ничего не должен.
+  const timeNet = services.reduce((acc, s) => {
+    if (!s.tableSessionId) return acc;
+    const amount = money(s.amount);
+    return s.direction === 'DISCOUNT' ? acc.sub(amount) : acc.add(amount);
+  }, ZERO);
+  const timeBase = timeNet.lt(0) ? ZERO : round2(timeNet);
+  const percentBase = round2(taxable.add(timeBase));
+
+  const taxTotal = round2(percentBase.mul(taxPercent).div(100));
 
   const deliveryFee = input.deliveryFee == null ? ZERO : money(input.deliveryFee);
   const bookingFee = input.bookingFee == null ? ZERO : money(input.bookingFee);
 
-  // Процент услуги берётся от еды после акций — от `taxable`, той же базы,
-  // что и процент за обслуживание. Так «минус 20% персоналу» снимает со
-  // стоимости еды и не трогает ни поездку курьера, ни бронь: за них кафе
-  // заплатило, сколько бы ни стоил обед.
+  // Процент услуги берётся от `percentBase` — еда после акций плюс время
+  // стола, — от той же базы, что и процент за обслуживание. Так «минус 20%
+  // персоналу» снимает и со стоимости еды, и со стоимости игры, но не трогает
+  // ни поездку курьера, ни бронь: за них кафе заплатило, сколько бы ни стоил
+  // обед.
   const cost = input.costTotal == null ? null : round2(money(input.costTotal));
   const serviceTotals = services.map((s, i) => {
     if (atCost) {
@@ -122,7 +144,7 @@ export function priceOrder(input: OrderPricingInput): OrderPricing {
       return off.lt(0) ? ZERO : off;
     }
     return s.chargeType === 'PERCENT'
-      ? round2(taxable.mul(money(s.amount)).div(100))
+      ? round2(percentBase.mul(money(s.amount)).div(100))
       : money(s.amount);
   });
   let serviceCharges = ZERO;
