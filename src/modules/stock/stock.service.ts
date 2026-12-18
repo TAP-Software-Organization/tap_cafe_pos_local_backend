@@ -7,6 +7,7 @@ import { httpFail } from '../../common/utils/http-fail';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
+import { InvoiceQueryDto } from './dto/stock-history.dto';
 import { MovementQueryDto } from './dto/stock-movements.dto';
 import { TransferDto, WriteOffDto } from './dto/stock-ops.dto';
 import { StockAccessService } from './stock-access.service';
@@ -189,15 +190,34 @@ export class StockService {
    * перечитать — чья машина привезла, по какой цене, кто принял (Расул,
    * 16 дек 2026). Узкий кладовщик видит приходы только своих мест.
    */
-  async invoices(ctx: RequestContext) {
+  async invoices(ctx: RequestContext, q: InvoiceQueryDto = {}) {
     const allowed = await this.access.placesFor(ctx.userId, ctx.branchId);
+    const from = q.from ? new Date(q.from) : null;
+    const to = q.to ? new Date(q.to) : null;
+    // Склад из фильтра не расширяет права: человек, которому отдан бар,
+    // спросив склад кухни, не увидит её накладных.
+    const place =
+      q.storagePlaceId && (!allowed || allowed.includes(q.storagePlaceId))
+        ? { storagePlaceId: q.storagePlaceId }
+        : q.storagePlaceId
+          ? // Склад, которого человеку не отдали: пустой список вместо отказа —
+            // фильтр чужого склада показывает пусто, а не сообщение об ошибке.
+            { storagePlaceId: { in: [] as string[] } }
+          : allowed
+            ? { storagePlaceId: { in: allowed } }
+            : {};
     const rows = await this.prisma.supplyInvoice.findMany({
       where: {
         branchId: ctx.branchId,
-        ...(allowed ? { storagePlaceId: { in: allowed } } : {}),
+        ...place,
+        ...(q.supplierId ? { supplierId: q.supplierId } : {}),
+        ...(from || to
+          ? { receivedAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } }
+          : {}),
       },
       orderBy: { receivedAt: 'desc' },
-      take: 50,
+      take: q.take ?? 50,
+      skip: q.skip ?? 0,
       include: {
         supplier: { select: { id: true, name: true } },
         storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } },
@@ -453,6 +473,9 @@ export class StockService {
       ...(q.productId ? { productId: q.productId } : {}),
       ...(q.storagePlaceId ? { storagePlaceId: q.storagePlaceId } : {}),
       ...(q.reason ? { reason: q.reason } : {}),
+      // Причина списания сужает только списания: у прихода её нет вовсе, и
+      // спрашивать «порченое среди приходов» смысла не имеет.
+      ...(q.wasteReason ? { reason: 'WASTE' as const, wasteReason: q.wasteReason } : {}),
       ...(from || to
         ? { occurredAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } }
         : {}),
@@ -486,7 +509,19 @@ export class StockService {
       this.periodTotals(q.productId ? where : null),
     ]);
 
-    return { total, rows, totals };
+    // Экран списаний спрашивает про всё кафе сразу, и килограммы фарша с
+    // литрами масла в одну цифру не складываются — а манаты складываются.
+    // Поэтому у списаний всегда есть сумма, даже когда позиций много
+    // (Расул, 18 дек 2026).
+    const asked = q.reason === 'WASTE' || q.wasteReason;
+    const money = asked
+      ? await this.prisma.stockMovement.aggregate({ where, _sum: { valueDelta: true } })
+      : null;
+    const wasteValue = money
+      ? (money._sum.valueDelta ?? new Prisma.Decimal(0)).abs()
+      : null;
+
+    return { total, rows, totals, wasteValue };
   }
 
   /**

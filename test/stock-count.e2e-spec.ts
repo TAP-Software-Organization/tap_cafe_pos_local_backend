@@ -290,6 +290,44 @@ describe('a stocktake', () => {
 
       expect(res.body).toHaveLength(0);
     });
+
+    /// Касса спрашивает историю периодом и складом (Расул, 18 дек 2026):
+    /// «что считали в ноябре» и «что считали на баре».
+    describe('фильтры', () => {
+      const postedCount = async (at: Date) => {
+        const sheet = await start();
+        await save(sheet.id, [{ productId: riceId, countedQty: 49000, reason: 'SHRINKAGE' }]).expect(200);
+        await post(sheet.id).expect(201);
+        await fixture.prisma.stockCount.update({ where: { id: sheet.id }, data: { countedAt: at } });
+        return sheet.id as string;
+      };
+
+      it('только этот период — по дате пересчёта', async () => {
+        await arrived(50000, 200);
+        const old = await postedCount(new Date(Date.UTC(2026, 10, 3, 7)));
+        const fresh = await postedCount(new Date(Date.UTC(2026, 11, 16, 7)));
+
+        const res = await as(
+          request(server()).get('/stock/counts?from=2026-12-01T00:00:00.000Z'),
+        ).expect(200);
+
+        expect(res.body.map((c: { id: string }) => c.id)).toEqual([fresh]);
+        expect(res.body.map((c: { id: string }) => c.id)).not.toContain(old);
+      });
+
+      it('страницами: сколько просили, столько и пришло', async () => {
+        await arrived(50000, 200);
+        await postedCount(new Date(Date.UTC(2026, 11, 14, 7)));
+        await postedCount(new Date(Date.UTC(2026, 11, 15, 7)));
+        await postedCount(new Date(Date.UTC(2026, 11, 16, 7)));
+
+        const first = await as(request(server()).get('/stock/counts?take=2')).expect(200);
+        const second = await as(request(server()).get('/stock/counts?take=2&skip=2')).expect(200);
+
+        expect(first.body).toHaveLength(2);
+        expect(second.body).toHaveLength(1);
+      });
+    });
   });
 
   describe('повторное открытие', () => {

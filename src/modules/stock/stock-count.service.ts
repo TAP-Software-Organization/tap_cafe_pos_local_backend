@@ -5,6 +5,7 @@ import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import type { RequestContext } from '../../common/types/request-context';
 import { SaveCountDto, StartCountDto } from './dto/stock-count.dto';
+import { CountQueryDto } from './dto/stock-history.dto';
 import { StockAccessService } from './stock-access.service';
 import { StockLedgerService } from './stock-ledger.service';
 
@@ -32,6 +33,24 @@ import { StockLedgerService } from './stock-ledger.service';
 /// (Расул, 16 дек 2026), и за одну ночь лист закрывают; к следующему вечеру
 /// книга ушла вперёд, и мерить сегодняшнюю полку по вчерашней отметке нельзя.
 const RESUME_WINDOW_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Склад из фильтра не расширяет права: человек, которому отдали бар,
+ * спросив кухню, получает пусто, а не чужие пересчёты.
+ */
+function countPlace(allowed: string[] | null, asked?: string) {
+  if (!asked) return allowed ? { storagePlaceId: { in: allowed } } : {};
+  if (allowed && !allowed.includes(asked)) return { storagePlaceId: { in: [] as string[] } };
+  return { storagePlaceId: asked };
+}
+
+/** Период считается по дате пересчёта, а не по тому, когда его записали. */
+function countPeriod(q: CountQueryDto) {
+  const from = q.from ? new Date(q.from) : null;
+  const to = q.to ? new Date(q.to) : null;
+  if (!from && !to) return {};
+  return { countedAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } };
+}
 
 @Injectable()
 export class StockCountService {
@@ -256,13 +275,13 @@ export class StockCountService {
   }
 
   /** The counts this branch has made, newest first. */
-  async list(ctx: RequestContext) {
+  async list(ctx: RequestContext, q: CountQueryDto = {}) {
     const branchId = ctx.branchId;
     const allowed = await this.access.placesFor(ctx.userId, branchId);
-    return this.listFor(branchId, allowed);
+    return this.listFor(branchId, allowed, q);
   }
 
-  private async listFor(branchId: string, allowed: string[] | null) {
+  private async listFor(branchId: string, allowed: string[] | null, q: CountQueryDto = {}) {
     const counts = await this.prisma.stockCount.findMany({
       // A count of the whole branch (no place) belongs to whoever may work
       // all of it; a narrowed person sees the counts of their own places.
@@ -272,10 +291,12 @@ export class StockCountService {
       where: {
         branchId,
         status: 'POSTED',
-        ...(allowed ? { storagePlaceId: { in: allowed } } : {}),
+        ...countPlace(allowed, q.storagePlaceId),
+        ...countPeriod(q),
       },
       orderBy: { countedAt: 'desc' },
-      take: 50,
+      take: q.take ?? 50,
+      skip: q.skip ?? 0,
       include: {
         storagePlace: { select: { nameEn: true, nameRu: true, nameTm: true } },
         createdByUser: { select: { id: true, username: true, phone: true } },

@@ -21,6 +21,15 @@ export enum MoveReasonDto {
 /// Every field is optional: with none of them this is «everything that moved
 /// here lately», which is the report, and with `productId` it is one
 /// ingredient's life, which is the screen.
+/// Почему списали. Зеркало StockWasteReason: касса фильтрует теми же
+/// четырьмя словами, какими списание и записано.
+export enum WasteReasonDto {
+  SPOILED = 'SPOILED',
+  EXPIRED = 'EXPIRED',
+  BROKEN = 'BROKEN',
+  OTHER = 'OTHER',
+}
+
 export class MovementQueryDto {
   @ApiPropertyOptional({ description: 'One ingredient, rather than all of them' })
   @IsOptional()
@@ -36,6 +45,11 @@ export class MovementQueryDto {
   @IsOptional()
   @IsEnum(MoveReasonDto)
   reason?: MoveReasonDto;
+
+  @ApiPropertyOptional({ enum: WasteReasonDto, description: 'Почему списали — только для списаний' })
+  @IsOptional()
+  @IsEnum(WasteReasonDto)
+  wasteReason?: WasteReasonDto;
 
   @ApiPropertyOptional({ description: 'From this moment, by when it happened' })
   @IsOptional()

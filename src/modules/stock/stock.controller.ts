@@ -7,6 +7,7 @@ import { AuthGuard } from '../../common/guards/auth.guard';
 import { PermissionGuard } from '../../common/guards/permission.guard';
 import type { RequestContext } from '../../common/types/request-context';
 import { CreateProductionDto } from './dto/create-production.dto';
+import { CountQueryDto, InvoiceQueryDto } from './dto/stock-history.dto';
 import { MovementQueryDto } from './dto/stock-movements.dto';
 import { ReceiveGoodsDto } from './dto/receive-goods.dto';
 import { SaveCountDto, StartCountDto } from './dto/stock-count.dto';
@@ -95,8 +96,8 @@ export class StockController {
   @Get('invoices')
   @RequirePermission('stock.view', 'stock.move')
   @ApiOperation({ summary: 'Deliveries this branch took in, newest first' })
-  listInvoices(@CurrentContext() ctx: RequestContext) {
-    return this.stock.invoices(ctx);
+  listInvoices(@CurrentContext() ctx: RequestContext, @Query() query: InvoiceQueryDto) {
+    return this.stock.invoices(ctx, query);
   }
 
   @Get('invoices/:id')
@@ -111,8 +112,8 @@ export class StockController {
   @Get('counts')
   @RequirePermission('stock.view', 'stock.move')
   @ApiOperation({ summary: 'Counts this branch has made, newest first' })
-  listCounts(@CurrentContext() ctx: RequestContext) {
-    return this.counts.list(ctx);
+  listCounts(@CurrentContext() ctx: RequestContext, @Query() query: CountQueryDto) {
+    return this.counts.list(ctx, query);
   }
 
   @Post('counts')

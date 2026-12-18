@@ -144,6 +144,32 @@ describe('what happened to an ingredient', () => {
       expect(res.body.rows[0].reason).toBe('WASTE');
     });
 
+    /// Экран списаний спрашивает «что испортилось», а не «что вообще
+    /// списали»: на кухне это два разных разговора (Расул, 18 дек 2026).
+    it('shows one kind of write-off', async () => {
+      await move({ qty: -100, reason: 'WASTE', wasteReason: 'SPOILED' });
+      await move({ qty: -200, reason: 'WASTE', wasteReason: 'BROKEN' });
+      await move({ qty: 1000, reason: 'PURCHASE' });
+
+      const res = await history('?wasteReason=SPOILED');
+
+      expect(res.body.total).toBe(1);
+      expect(res.body.rows[0].wasteReason).toBe('SPOILED');
+      expect(Number(res.body.rows[0].qtyDelta)).toBe(-100);
+    });
+
+    it('counts the money of every write-off, not just one product', async () => {
+      // Килограммы фарша с литрами масла не складываются, а манаты — да.
+      await move({ qty: -100, value: -40, reason: 'WASTE', wasteReason: 'SPOILED' });
+      await move({ qty: -2000, value: -60, reason: 'WASTE', wasteReason: 'SPOILED', productId: oilId });
+      await move({ qty: 1000, value: 500, reason: 'PURCHASE' });
+
+      const res = await history('?reason=WASTE');
+
+      expect(Number(res.body.wasteValue)).toBe(100);
+      expect(res.body.totals).toBeNull();
+    });
+
     it('shows one storage place', async () => {
       await move({ qty: 1000 });
       await move({ qty: 500, placeId: barId });

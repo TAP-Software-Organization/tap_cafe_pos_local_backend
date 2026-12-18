@@ -263,5 +263,70 @@ describe('receiving goods', () => {
     it('чужой накладной нет', async () => {
       await as(request(server()).get('/stock/invoices/' + crypto.randomUUID())).expect(404);
     });
+
+    /// Пятьдесят последних накладных отвечают на «что привозили на неделе» и
+    /// молчат на «что брали у этого поставщика в ноябре» (Расул, 18 дек 2026).
+    describe('фильтры', () => {
+      const receive = async (body: Record<string, unknown>) =>
+        (await as(request(server()).post('/stock/receive').send(body)).expect(201)).body as {
+          id: string;
+        };
+
+      const supplierNamed = async (name: string) =>
+        (
+          await as(request(server()).post('/stock/suppliers').send({ name })).expect(201)
+        ).body as { id: string };
+
+      const list = (query = '') =>
+        as(request(server()).get(`/stock/invoices${query}`)).expect(200);
+
+      it('только этот поставщик', async () => {
+        const mine = await supplierNamed('Алиев');
+        const other = await supplierNamed('Базар');
+        await receive({
+          number: 'S-1',
+          supplierId: mine.id,
+          lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }],
+        });
+        await receive({
+          number: 'S-2',
+          supplierId: other.id,
+          lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }],
+        });
+
+        const res = await list(`?supplierId=${mine.id}`);
+
+        expect(res.body.map((i: { number: string }) => i.number)).toEqual(['S-1']);
+      });
+
+      it('только этот период — по дате накладной, а не по дате записи', async () => {
+        await receive({
+          number: 'OLD',
+          receivedAt: '2026-11-03T07:00:00.000Z',
+          lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }],
+        });
+        await receive({
+          number: 'NEW',
+          receivedAt: '2026-12-16T07:00:00.000Z',
+          lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }],
+        });
+
+        const res = await list('?from=2026-12-01T00:00:00.000Z');
+
+        expect(res.body.map((i: { number: string }) => i.number)).toEqual(['NEW']);
+      });
+
+      it('страницами: сколько просили, столько и пришло', async () => {
+        for (const number of ['P-1', 'P-2', 'P-3']) {
+          await receive({ number, lines: [{ productId: riceId, quantity: 1, unitPrice: 0.02 }] });
+        }
+
+        const first = await list('?take=2');
+        const second = await list('?take=2&skip=2');
+
+        expect(first.body).toHaveLength(2);
+        expect(second.body).toHaveLength(1);
+      });
+    });
   });
 });
