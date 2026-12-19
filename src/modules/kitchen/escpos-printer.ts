@@ -191,6 +191,9 @@ const WORDS = {
   shiftTerminal: { en: "TERMINAL", ru: "ТЕРМИНАЛ", tm: "TERMINAL" },
   shiftNotCounted: { en: "not counted", ru: "не считали", tm: "sanalmady" },
   shiftCancelled: { en: "Cancelled orders", ru: "Отменено заказов", tm: "Ýatyrylan sargytlar" },
+  shiftDishesShort: { en: "dishes", ru: "блюд", tm: "tagam" },
+  shiftDishOne: { en: "dish", ru: "блюдо", tm: "tagam" },
+  shiftDishFew: { en: "dishes", ru: "блюда", tm: "tagam" },
   shiftVoidedItems: {
     en: "Cancelled dishes",
     ru: "Отменено блюд",
@@ -1958,6 +1961,19 @@ function reportRow(L: Layout, label: string, amount: string, bold = false): stri
   return bold ? BOLD_ON + line + BOLD_OFF : line;
 }
 
+/// «1 блюдо», «2 блюда», «5 блюд» — русский считает иначе, чем английский,
+/// и «2 блюд» в чеке владельца читается как опечатка. Одиннадцать–четырнадцать
+/// идут с «блюд», хотя кончаются на единицу и двойку.
+function dishWord(n: number, lang: TicketLang): string {
+  if (lang !== "ru") return word("shiftDishesShort", lang);
+  const tens = n % 100;
+  if (tens >= 11 && tens <= 14) return word("shiftDishesShort", lang);
+  const ones = n % 10;
+  if (ones === 1) return word("shiftDishOne", lang);
+  if (ones >= 2 && ones <= 4) return word("shiftDishFew", lang);
+  return word("shiftDishesShort", lang);
+}
+
 /// Заголовок раздела: пустая строка, название жирным, черта.
 function reportHead(L: Layout, title: string): string[] {
   return ["", BOLD_ON + title + BOLD_OFF, rule("-", L)];
@@ -1982,6 +1998,9 @@ export interface ShiftReportParams {
   bills: number;
   cancelledCount: number;
   cancelledTotal: string;
+  /// Порции внутри отменённых заказов. Деньги за них уже в cancelledTotal —
+  /// это число отвечает на другой вопрос: сколько еды пропало.
+  cancelledItemsCount?: number;
   /// Блюда, снятые со счёта, который сам остался жить. Порциями, а не
   /// строками: «9 порций на 357» читается, «4 строки» — нет. Кухня могла их
   /// уже приготовить, и тогда за ними стоят продукты, которых на полке
@@ -2142,32 +2161,37 @@ export function buildShiftReport(params: ShiftReportParams): string {
     ...(d.countedCard == null ? [] : differenceLines(L, lang, d.cardDifference)),
   );
 
-  if (params.cancelledCount > 0) {
-    lines.push(
-      "",
-      reportRow(
-        L,
-        w("shiftCancelled"),
-        `${params.cancelledCount} / ${sum2(params.cancelledTotal)}`,
-      ),
-    );
-  }
+  // Отмены печатаются всегда, нулями тоже (Расул, 19 дек 2026). Пустая
+  // строка — это не пустое место: «Отменено заказов 0» говорит, что смена
+  // прошла чисто, а отсутствие строки от владельца, который её ищет,
+  // неотличимо от кассы, которая отмены просто не считает.
+  //
+  // Заказы и блюда стоят порознь: заказ отменили — гость ушёл не поев;
+  // блюдо сняли — счёт остался, а порция куда-то делась.
+  // В отменённом заказе печатаются и порции: иначе чек отвечает на «сколько
+  // еды пропало впустую» неправдой. Два отменённых заказа с пятью блюдами и
+  // три блюда, снятые с живого счёта, — это восемь порций, за которыми стоят
+  // настоящие продукты, а нижняя строка одна знает только о трёх (Расул, 19
+  // дек 2026). Считать их ещё и внизу нельзя: сумма отменённого заказа уже
+  // включает его блюда, и строки перестали бы складываться.
+  //
+  // На узкой ленте слово «блюд» не влезает — там остаются одни числа, как и
+  // везде на 58 миллиметрах.
+  const narrow = L.width === NARROW_ROLL_WIDTH;
+  const dishes = Number(params.cancelledItemsCount ?? 0);
+  const cancelledValue = narrow
+    ? `${params.cancelledCount} / ${dishes} / ${sum2(params.cancelledTotal)}`
+    : `${params.cancelledCount} / ${dishes} ${dishWord(dishes, lang)} / ${sum2(params.cancelledTotal)}`;
 
-  // Снятые блюда — своей строкой под отменёнными заказами: это разные вещи.
-  // Заказ отменили — гость ушёл, не поев; блюдо сняли — счёт остался, а
-  // порция куда-то делась. Ноль не печатаем, как и у заказов: пустая строка
-  // в смене без отмен только отнимает бумагу.
-  const voided = Number(params.voidedItemsCount ?? 0);
-  if (voided > 0) {
-    lines.push(
-      "",
-      reportRow(
-        L,
-        w("shiftVoidedItems"),
-        `${voided} / ${sum2(params.voidedItemsTotal ?? 0)}`,
-      ),
-    );
-  }
+  lines.push(
+    "",
+    reportRow(L, w("shiftCancelled"), cancelledValue),
+    reportRow(
+      L,
+      w("shiftVoidedItems"),
+      `${Number(params.voidedItemsCount ?? 0)} / ${sum2(params.voidedItemsTotal ?? 0)}`,
+    ),
+  );
 
   const note = params.note?.trim();
   if (note) {

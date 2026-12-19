@@ -37,7 +37,7 @@ export class ShiftReportService {
 
   /// Что продали за смену. Числа — строками с двумя знаками, как везде.
   async sales(shift: Shift) {
-    const [closed, cancelled, charges, voidedLines, credit] = await Promise.all([
+    const [closed, cancelled, cancelledLines, charges, voidedLines, credit] = await Promise.all([
       this.prisma.order.aggregate({
         where: { shiftId: shift.id, orderStatus: 'CLOSED' },
         _count: { _all: true },
@@ -54,6 +54,14 @@ export class ShiftReportService {
         where: { shiftId: shift.id, orderStatus: 'CANCELLED' },
         _count: { _all: true },
         _sum: { total: true },
+      }),
+      // Порции внутри отменённых заказов. Деньги за них уже посчитаны выше —
+      // это число отвечает на другой вопрос: сколько еды пропало. Строки
+      // здесь живые: отмена заказа гасит их на кухне, но отменёнными по
+      // отдельности не помечает.
+      this.prisma.orderItem.aggregate({
+        where: { order: { shiftId: shift.id, orderStatus: 'CANCELLED' }, cancelledAt: null },
+        _sum: { quantity: true },
       }),
       // Время столов и обслуживание — обе строки услуг, но для кассы это
       // разные деньги: за время платят как за товар, обслуживание берут
@@ -137,6 +145,7 @@ export class ShiftReportService {
       onCredit: f2(D(credit._sum.amount)),
       cancelledCount: cancelled._count._all,
       cancelledTotal: f2(D(cancelled._sum.total)),
+      cancelledItemsCount: cancelledLines._sum.quantity ?? 0,
       // Порции, а не строки: «9 порций на 357» кассир понимает, «4 строки» —
       // нет.
       voidedItemsCount: voidedLines._sum.quantity ?? 0,

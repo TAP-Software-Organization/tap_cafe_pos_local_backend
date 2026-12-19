@@ -23,6 +23,7 @@ describe('ShiftReportService.sales', () => {
     subtotal = 0,
     total = 0,
     voided?: { count: number; total: number },
+    cancelledDishes?: number,
   ) {
     let order = 0;
     return {
@@ -46,9 +47,14 @@ describe('ShiftReportService.sales', () => {
       },
       orderServiceCharge: { findMany: jest.fn(async () => charges) },
       orderItem: {
-        aggregate: jest.fn(async () => ({
-          _sum: { quantity: voided?.count ?? null, totalPrice: D(voided?.total ?? 0) },
-        })),
+        // Первый вызов — порции в отменённых заказах, второй — блюда, снятые
+        // с живых счетов. Порядок тот же, в каком их просит sales().
+        aggregate: jest
+          .fn()
+          .mockResolvedValueOnce({ _sum: { quantity: cancelledDishes ?? null } })
+          .mockResolvedValue({
+            _sum: { quantity: voided?.count ?? null, totalPrice: D(voided?.total ?? 0) },
+          }),
       },
       debt: { aggregate: jest.fn(async () => ({ _sum: { amount: null } })) },
     } as never;
@@ -149,5 +155,17 @@ describe('ShiftReportService.sales', () => {
 
     expect(sales.voidedItemsCount).toBe(0);
     expect(sales.voidedItemsTotal).toBe('0.00');
+  });
+
+  it('в отменённых заказах считаются порции, а не только деньги', async () => {
+    // Расул, 19 дек 2026: отменили два заказа на пять блюд и сняли три блюда
+    // с живого счёта. Еды пропало на восемь порций, и чек, который знает
+    // только о трёх, отвечает на этот вопрос неправдой.
+    const db = fakeDb([], 0, 0, { count: 3, total: 357 }, 5);
+
+    const sales = await service(db).sales(shift);
+
+    expect(sales.cancelledItemsCount).toBe(5);
+    expect(sales.voidedItemsCount).toBe(3);
   });
 });

@@ -209,8 +209,13 @@ describe('отчёт о смене', () => {
   });
 
   it('отменённые заказы считает отдельно от выручки', () => {
-    expect(lineWith(report(), 'Отменено заказов')).toContain('1 / 45.00');
-    expect(visibleLines(report({ cancelledCount: 0 })).some((l) => l.startsWith('Отменено'))).toBe(false);
+    expect(lineWith(report({ cancelledItemsCount: 2 }), 'Отменено заказов')).toContain(
+      '1 / 2 блюда / 45.00',
+    );
+    // Расул, 19 дек 2026: ноль печатается наравне с остальным — «отменили
+    // ноль» и «отмены не считаем» на бумаге должны выглядеть по-разному.
+    const lines = visibleLines(report({ cancelledCount: 0, cancelledTotal: '0.00' }));
+    expect(lines.find((l) => l.startsWith('Отменено заказов'))).toContain('0 / 0 блюд / 0.00');
   });
 
   it('заметку кассира печатает и оставляет место для подписи', () => {
@@ -238,9 +243,40 @@ describe('отчёт о смене', () => {
     );
   });
 
-  it('смена без снятых блюд этой строки не печатает', () => {
+  it('смена без снятых блюд печатает ноль', () => {
     const lines = visibleLines(report({ voidedItemsCount: 0 }));
 
-    expect(lines.some((l) => l.startsWith('Отменено блюд'))).toBe(false);
+    expect(lines.find((l) => l.startsWith('Отменено блюд'))).toContain('0 / 0.00');
+  });
+
+  it('в отменённых заказах печатаются и порции', () => {
+    const line = lineWith(
+      report({ cancelledCount: 2, cancelledItemsCount: 5, cancelledTotal: '450.00' }),
+      'Отменено заказов',
+    );
+
+    expect(line).toContain('2 / 5 блюд / 450.00');
+  });
+
+  it('порции склоняются по-русски', () => {
+    const dishes = (n: number) =>
+      lineWith(report({ cancelledCount: 1, cancelledItemsCount: n }), 'Отменено заказов');
+
+    expect(dishes(1)).toContain('1 блюдо');
+    expect(dishes(3)).toContain('3 блюда');
+    expect(dishes(7)).toContain('7 блюд');
+    // Одиннадцать кончается на единицу, а считается как «блюд».
+    expect(dishes(11)).toContain('11 блюд');
+    expect(dishes(22)).toContain('22 блюда');
+  });
+
+  it('на узкой ленте в той же строке остаются одни числа', () => {
+    const line = lineWith(
+      report({ paperWidth: 58, cancelledCount: 2, cancelledItemsCount: 5, cancelledTotal: '450.00' }),
+      'Отменено заказов',
+    );
+
+    expect(line).toContain('2 / 5 / 450.00');
+    expect(line?.length ?? 0).toBeLessThanOrEqual(32);
   });
 });
