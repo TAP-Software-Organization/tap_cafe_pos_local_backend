@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 
-import { PrepRecipe, spendWithPrepFloor } from './prep-floor';
+import { PrepRecipe, spendWithPrepFloor, yieldOf } from './prep-floor';
 
 /**
  * Заготовка не уходит ниже нуля, её ингредиенты — могут (15 дек 2026).
@@ -124,5 +124,41 @@ describe('продажа блюда с заготовкой в техкарте'
       preps: noYield,
     });
     expect(num(out)).toEqual({ sauce: 65 });
+  });
+});
+
+/**
+ * Выход не вписан — в Lounge Bar так у 36 заготовок из 39 (19 дек 2026).
+ */
+describe('выход заготовки, когда кафе его не вписало', () => {
+  const line = (grossQty: number, unit: 'G' | 'ML' | 'PCS', netQty: number | null = null) => ({
+    grossQty: dec(grossQty),
+    netQty: netQty === null ? null : dec(netQty),
+    unit,
+  });
+  const none = { baseUnit: 'G' as const, plannedYield: null };
+
+  it('весовая карта даёт столько, сколько в неё положили; зелень пучками — не вес', () => {
+    // «Белый соус» Lounge Bar.
+    const out = yieldOf(none, [line(7500, 'G'), line(5000, 'ML'), line(400, 'G'), line(200, 'G'), line(20, 'G'), line(10, 'G'), line(4, 'PCS')]);
+    expect(Number(out)).toBe(13130);
+  });
+
+  it('нетто главнее брутто: «Говядина готовая» — 10,5 кг из 15', () => {
+    expect(Number(yieldOf(none, [line(15000, 'G', 10500), line(60, 'G')]))).toBe(10560);
+  });
+
+  it('штучная карта написана на одну штуку: «Чорек»', () => {
+    expect(Number(yieldOf({ baseUnit: 'PCS', plannedYield: null }, [line(100, 'G'), line(0.09, 'PCS')]))).toBe(1);
+  });
+
+  it('вписанный выход главнее оценки, ноль — то же, что пусто', () => {
+    expect(Number(yieldOf({ baseUnit: 'G', plannedYield: dec(1046) }, [line(9999, 'G')]))).toBe(1046);
+    expect(Number(yieldOf({ baseUnit: 'G', plannedYield: dec(0) }, [line(500, 'G')]))).toBe(500);
+  });
+
+  it('оценить не из чего — null, заготовка списывается собой, как раньше', () => {
+    expect(yieldOf(none, [line(2, 'PCS')])).toBeNull();
+    expect(yieldOf(none, [{ grossQty: dec(5), netQty: null, unit: undefined }])).toBeNull();
   });
 });

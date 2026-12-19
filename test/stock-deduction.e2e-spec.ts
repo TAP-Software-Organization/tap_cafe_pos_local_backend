@@ -166,6 +166,31 @@ describe('what a sale takes off the stock', () => {
     expect(await balance(riceId)).toBe(0);
   });
 
+  it('выход не вписан, заготовка уже в минусе — уходит состав, минус не растёт', async () => {
+    // Lounge Bar, 19 дек 2026: у 36 заготовок из 39 выход пустой, белый соус
+    // ушёл в −24 кг. Карта соуса: 800 г риса и 200 г воды — это килограмм.
+    const water = await fixture.prisma.stockProduct.create({
+      data: { branchId: world.branchId, tenantId: world.tenantId, nameEn: 'Water', baseUnit: 'ML' },
+    });
+    await fixture.prisma.stockProduct.update({ where: { id: brothId }, data: { plannedYield: null } });
+    await recipe(brothId, 100);
+    for (const [productId, grossQty] of [
+      [riceId, 800],
+      [water.id, 200],
+    ] as const) {
+      await fixture.prisma.stockRecipeLine.create({
+        data: { branchId: world.branchId, ownerKind: 'PRODUCT', ownerId: brothId, productId, grossQty },
+      });
+    }
+    await receive(brothId, -24390);
+
+    await sellAndPay(2);
+
+    expect(await balance(brothId)).toBe(-24390);
+    expect(await balance(riceId)).toBe(-160); // 200 г соуса — пятая часть карты
+    expect(await balance(water.id)).toBe(-40);
+  });
+
   it('writes nothing for a dish that has no recipe', async () => {
     await sellAndPay(1);
 

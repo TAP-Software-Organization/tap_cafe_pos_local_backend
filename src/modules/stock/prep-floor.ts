@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { $Enums, Prisma } from '@prisma/client';
 
 /**
  * Заготовка не уходит в минус: чего не хватило, берётся её составом
@@ -18,11 +18,37 @@ import { Prisma } from '@prisma/client';
  * тестами без приложения.
  */
 
+const ZERO = new Prisma.Decimal(0);
+
 /** Техкарта заготовки: сколько чего уходит на один её выход. */
 export interface PrepRecipe {
   /** Сколько заготовки даёт один прогон карты, в её базовой единице. */
   plannedYield: Prisma.Decimal;
   lines: { productId: string; grossQty: Prisma.Decimal }[];
+}
+
+/**
+ * Выход карты, когда кафе его не вписало (Расул, 19 дек 2026).
+ *
+ * В Lounge Bar выход пустой у 36 заготовок из 39, и правило выше молчало:
+ * белый соус ушёл в −24 кг. Считаем так, как карту и составляют: штучная
+ * карта написана на одну штуку, весовая и наливная дают столько, сколько в
+ * них положили — нетто, если оно указано, иначе брутто; миллилитр за грамм.
+ * Штучные строки (яйцо, пучок зелени) веса не имеют и в сумму не входят.
+ *
+ * Это оценка: выкипание и ужарку она не знает. Вписанный выход всегда
+ * главнее, а null — когда и оценить не из чего.
+ */
+export function yieldOf(
+  prep: { baseUnit: $Enums.StockUnit; plannedYield: Prisma.Decimal | null },
+  lines: { grossQty: Prisma.Decimal; netQty: Prisma.Decimal | null; unit: $Enums.StockUnit | undefined }[],
+): Prisma.Decimal | null {
+  if (prep.plannedYield?.gt(0)) return prep.plannedYield;
+  if (prep.baseUnit === 'PCS') return new Prisma.Decimal(1);
+  const sum = lines
+    .filter((l) => l.unit === 'G' || l.unit === 'ML')
+    .reduce((acc, l) => acc.add(l.netQty?.gt(0) ? l.netQty : l.grossQty), ZERO);
+  return sum.gt(0) ? sum : null;
 }
 
 export interface SpendInput {
@@ -39,8 +65,6 @@ export interface SpendInput {
    */
   depth?: number;
 }
-
-const ZERO = new Prisma.Decimal(0);
 
 /**
  * Что на самом деле уйдёт с полки.

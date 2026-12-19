@@ -3,7 +3,7 @@ import { $Enums, Prisma } from '@prisma/client';
 import { v5 as uuidv5 } from 'uuid';
 
 import { PrismaService } from '../../common/prisma/prisma.service';
-import { PrepRecipe, spendWithPrepFloor } from './prep-floor';
+import { PrepRecipe, spendWithPrepFloor, yieldOf } from './prep-floor';
 import { appliesTo } from './recipe-order-types';
 import { StockAvailabilityService } from './stock-availability.service';
 import { pricedArrivals } from './priced-arrivals';
@@ -618,28 +618,34 @@ export class StockLedgerService {
     });
   }
 
-  /** Техкарты заготовок филиала: у позиции есть свои строки и плановый выход. */
+  /** Техкарты заготовок филиала: свои строки и выход — вписанный или по составу. */
   private async prepRecipes(tx: Tx, branchId: string): Promise<Map<string, PrepRecipe>> {
     const lines = await tx.stockRecipeLine.findMany({
       where: { branchId, ownerKind: 'PRODUCT' },
-      select: { ownerId: true, productId: true, grossQty: true },
+      select: { ownerId: true, productId: true, grossQty: true, netQty: true },
     });
     if (!lines.length) return new Map();
-    const yields = new Map(
+    const products = new Map(
       (
         await tx.stockProduct.findMany({
-          where: { branchId, id: { in: [...new Set(lines.map((l) => l.ownerId))] } },
-          select: { id: true, plannedYield: true },
+          where: { branchId, id: { in: [...new Set(lines.flatMap((l) => [l.ownerId, l.productId]))] } },
+          select: { id: true, baseUnit: true, plannedYield: true },
         })
-      ).map((p) => [p.id, p.plannedYield]),
+      ).map((p) => [p.id, p]),
     );
+    const byPrep = new Map<string, typeof lines>();
+    for (const l of lines) byPrep.set(l.ownerId, [...(byPrep.get(l.ownerId) ?? []), l]);
+
     const preps = new Map<string, PrepRecipe>();
-    for (const l of lines) {
-      const plannedYield = yields.get(l.ownerId);
+    for (const [id, own] of byPrep) {
+      const prep = products.get(id);
+      if (!prep) continue;
+      const plannedYield = yieldOf(
+        prep,
+        own.map((l) => ({ ...l, unit: products.get(l.productId)?.baseUnit })),
+      );
       if (!plannedYield) continue;
-      const prep = preps.get(l.ownerId) ?? { plannedYield, lines: [] };
-      prep.lines.push({ productId: l.productId, grossQty: l.grossQty });
-      preps.set(l.ownerId, prep);
+      preps.set(id, { plannedYield, lines: own.map((l) => ({ productId: l.productId, grossQty: l.grossQty })) });
     }
     return preps;
   }
