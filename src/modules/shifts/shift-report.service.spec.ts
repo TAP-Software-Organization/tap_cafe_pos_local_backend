@@ -1,0 +1,119 @@
+import { Prisma } from '@prisma/client';
+import { ShiftReportService } from './shift-report.service';
+
+/// Строки продаж без базы: куда попадает каждая услуга счёта.
+describe('ShiftReportService.sales', () => {
+  const D = (v: number) => new Prisma.Decimal(v);
+  const shift = {
+    id: 's1',
+    branchId: 'b1',
+    openedAt: new Date('2026-12-18T05:00:00Z'),
+    closedAt: new Date('2026-12-19T04:54:00Z'),
+  } as never;
+
+  type Charge = {
+    total: Prisma.Decimal;
+    tableSessionId: string | null;
+    direction: string;
+    atCost: boolean;
+  };
+
+  function fakeDb(charges: Charge[], subtotal = 0, total = 0) {
+    let order = 0;
+    return {
+      order: {
+        aggregate: jest.fn(async () => {
+          // Первый вызов — закрытые заказы, второй — отменённые.
+          return order++ === 0
+            ? {
+                _count: { _all: 1 },
+                _sum: {
+                  subtotal: D(subtotal),
+                  discountTotal: D(0),
+                  taxTotal: D(0),
+                  deliveryFee: D(0),
+                  bookingFee: D(0),
+                  total: D(total),
+                },
+              }
+            : { _count: { _all: 0 }, _sum: { total: null } };
+        }),
+      },
+      orderServiceCharge: { findMany: jest.fn(async () => charges) },
+      debt: { aggregate: jest.fn(async () => ({ _sum: { amount: null } })) },
+    } as never;
+  }
+
+  const service = (db: never) =>
+    new ShiftReportService(db, { } as never);
+
+  const charge = (o: Partial<Charge> & { total: number }): Charge => ({
+    total: D(o.total),
+    tableSessionId: o.tableSessionId ?? null,
+    direction: o.direction ?? 'CHARGE',
+    atCost: o.atCost ?? false,
+  });
+
+  it('время стола, оплаченное ушедшим гостем, вычитается из времени, а не из скидок', async () => {
+    // Компания на бильярде разошлась порознь: время осталось в общем счёте
+    // целиком и попало долями в счета ушедших. Без вычета оно посчиталось бы
+    // дважды, а в скидках висела бы сумма, которую никому не скинули.
+    const db = fakeDb(
+      [
+        charge({ total: 274.67, tableSessionId: 't1' }),
+        charge({ total: 219.74, tableSessionId: 't1', direction: 'DISCOUNT' }),
+      ],
+      0,
+      54.93,
+    );
+
+    const sales = await service(db).sales(shift);
+
+    expect(sales.tableTime).toBe('54.93');
+    expect(sales.discounts).toBe('0.00');
+  });
+
+  it('скидка из справочника остаётся скидкой, даже когда в счёте одно время', async () => {
+    // Счёт №73 у «Алтына»: 31 минута на 20.67 и скидка 40%. Сеанса такая
+    // скидка не знает, поэтому её нельзя спутать с долей ушедшего гостя.
+    const db = fakeDb(
+      [
+        charge({ total: 20.67, tableSessionId: 't1' }),
+        charge({ total: 8.27, direction: 'DISCOUNT' }),
+      ],
+      0,
+      12.4,
+    );
+
+    const sales = await service(db).sales(shift);
+
+    expect(sales.tableTime).toBe('20.67');
+    expect(sales.discounts).toBe('8.27');
+  });
+
+  it('строки отчёта складываются в напечатанную выручку', async () => {
+    // Смена «Алтына» за 18 декабря целиком: блюда, время, обслуживание и
+    // скидки должны сойтись с выручкой до копейки.
+    const db = fakeDb(
+      [
+        charge({ total: 2243.7, tableSessionId: 't1' }),
+        charge({ total: 241.74, tableSessionId: 't1', direction: 'DISCOUNT' }),
+        charge({ total: 515.1 }),
+        charge({ total: 376.14, direction: 'DISCOUNT' }),
+      ],
+      3574,
+      5714.92,
+    );
+
+    const sales = await service(db).sales(shift);
+
+    expect(sales.tableTime).toBe('2001.96');
+    expect(sales.discounts).toBe('376.14');
+    const lines =
+      Number(sales.dishes) +
+      Number(sales.tableTime) +
+      Number(sales.serviceCharges) -
+      Number(sales.discounts);
+    expect(lines.toFixed(2)).toBe(sales.revenue);
+  });
+});
