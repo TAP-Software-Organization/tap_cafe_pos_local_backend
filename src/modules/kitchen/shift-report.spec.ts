@@ -224,4 +224,23 @@ describe('отчёт о смене', () => {
     for (const line of visibleLines(t)) expect(line.length).toBeLessThanOrEqual(32);
     expect(lineWith(t, 'Должно быть')).toContain('820.00');
   });
+
+  it('снятые со счёта блюда печатаются своей строкой', () => {
+    // Отменённый заказ и снятое блюдо — разные вещи: в первом случае гость
+    // ушёл не поев, во втором счёт остался, а порция куда-то делась.
+    const lines = visibleLines(
+      report({ voidedItemsCount: 9, voidedItemsTotal: '357.00' }),
+    );
+
+    expect(lines.some((l) => l.startsWith('Отменено блюд'))).toBe(true);
+    expect(lines.find((l) => l.startsWith('Отменено блюд'))).toContain(
+      '9 / 357.00',
+    );
+  });
+
+  it('смена без снятых блюд этой строки не печатает', () => {
+    const lines = visibleLines(report({ voidedItemsCount: 0 }));
+
+    expect(lines.some((l) => l.startsWith('Отменено блюд'))).toBe(false);
+  });
 });

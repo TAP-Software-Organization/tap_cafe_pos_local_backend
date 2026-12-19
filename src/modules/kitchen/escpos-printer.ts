@@ -191,6 +191,11 @@ const WORDS = {
   shiftTerminal: { en: "TERMINAL", ru: "ТЕРМИНАЛ", tm: "TERMINAL" },
   shiftNotCounted: { en: "not counted", ru: "не считали", tm: "sanalmady" },
   shiftCancelled: { en: "Cancelled orders", ru: "Отменено заказов", tm: "Ýatyrylan sargytlar" },
+  shiftVoidedItems: {
+    en: "Cancelled dishes",
+    ru: "Отменено блюд",
+    tm: "Ýatyrylan tagamlar",
+  },
   shiftNote: { en: "Note", ru: "Заметка", tm: "Bellik" },
   shiftSignature: { en: "Signature", ru: "Подпись", tm: "Gol" },
   timeLabel: { en: "Time", ru: "Время", tm: "Wagt" },
@@ -1977,6 +1982,12 @@ export interface ShiftReportParams {
   bills: number;
   cancelledCount: number;
   cancelledTotal: string;
+  /// Блюда, снятые со счёта, который сам остался жить. Порциями, а не
+  /// строками: «9 порций на 357» читается, «4 строки» — нет. Кухня могла их
+  /// уже приготовить, и тогда за ними стоят продукты, которых на полке
+  /// больше нет.
+  voidedItemsCount?: number;
+  voidedItemsTotal?: string;
   /// Блюда и напитки по меню, до скидок и обслуживания.
   dishes: string;
   /// Время столов — отдельной строкой: в бильярдной это половина выручки,
@@ -2138,6 +2149,22 @@ export function buildShiftReport(params: ShiftReportParams): string {
         L,
         w("shiftCancelled"),
         `${params.cancelledCount} / ${sum2(params.cancelledTotal)}`,
+      ),
+    );
+  }
+
+  // Снятые блюда — своей строкой под отменёнными заказами: это разные вещи.
+  // Заказ отменили — гость ушёл, не поев; блюдо сняли — счёт остался, а
+  // порция куда-то делась. Ноль не печатаем, как и у заказов: пустая строка
+  // в смене без отмен только отнимает бумагу.
+  const voided = Number(params.voidedItemsCount ?? 0);
+  if (voided > 0) {
+    lines.push(
+      "",
+      reportRow(
+        L,
+        w("shiftVoidedItems"),
+        `${voided} / ${sum2(params.voidedItemsTotal ?? 0)}`,
       ),
     );
   }

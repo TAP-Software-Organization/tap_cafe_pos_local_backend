@@ -18,7 +18,12 @@ describe('ShiftReportService.sales', () => {
     atCost: boolean;
   };
 
-  function fakeDb(charges: Charge[], subtotal = 0, total = 0) {
+  function fakeDb(
+    charges: Charge[],
+    subtotal = 0,
+    total = 0,
+    voided?: { count: number; total: number },
+  ) {
     let order = 0;
     return {
       order: {
@@ -40,6 +45,11 @@ describe('ShiftReportService.sales', () => {
         }),
       },
       orderServiceCharge: { findMany: jest.fn(async () => charges) },
+      orderItem: {
+        aggregate: jest.fn(async () => ({
+          _sum: { quantity: voided?.count ?? null, totalPrice: D(voided?.total ?? 0) },
+        })),
+      },
       debt: { aggregate: jest.fn(async () => ({ _sum: { amount: null } })) },
     } as never;
   }
@@ -47,7 +57,12 @@ describe('ShiftReportService.sales', () => {
   const service = (db: never) =>
     new ShiftReportService(db, { } as never);
 
-  const charge = (o: Partial<Charge> & { total: number }): Charge => ({
+  const charge = (o: {
+    total: number;
+    tableSessionId?: string | null;
+    direction?: string;
+    atCost?: boolean;
+  }): Charge => ({
     total: D(o.total),
     tableSessionId: o.tableSessionId ?? null,
     direction: o.direction ?? 'CHARGE',
@@ -115,5 +130,24 @@ describe('ShiftReportService.sales', () => {
       Number(sales.serviceCharges) -
       Number(sales.discounts);
     expect(lines.toFixed(2)).toBe(sales.revenue);
+  });
+
+  it('снятые со счёта блюда считаются порциями и деньгами', async () => {
+    // Расул, 19 дек 2026: у «Алтына» за 18 декабря сняли девять порций на
+    // 357 манат, и в чеке этого не было нигде — ни в отменённых заказах
+    // (их не было вовсе), ни в скидках.
+    const db = fakeDb([], 3574, 5714.92, { count: 9, total: 357 });
+
+    const sales = await service(db).sales(shift);
+
+    expect(sales.voidedItemsCount).toBe(9);
+    expect(sales.voidedItemsTotal).toBe('357.00');
+  });
+
+  it('смена без снятых блюд даёт по ним нули', async () => {
+    const sales = await service(fakeDb([])).sales(shift);
+
+    expect(sales.voidedItemsCount).toBe(0);
+    expect(sales.voidedItemsTotal).toBe('0.00');
   });
 });

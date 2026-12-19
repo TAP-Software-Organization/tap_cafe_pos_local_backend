@@ -37,7 +37,7 @@ export class ShiftReportService {
 
   /// Что продали за смену. Числа — строками с двумя знаками, как везде.
   async sales(shift: Shift) {
-    const [closed, cancelled, charges, credit] = await Promise.all([
+    const [closed, cancelled, charges, voidedLines, credit] = await Promise.all([
       this.prisma.order.aggregate({
         where: { shiftId: shift.id, orderStatus: 'CLOSED' },
         _count: { _all: true },
@@ -61,6 +61,18 @@ export class ShiftReportService {
       this.prisma.orderServiceCharge.findMany({
         where: { order: { shiftId: shift.id, orderStatus: 'CLOSED' } },
         select: { total: true, tableSessionId: true, direction: true, atCost: true },
+      }),
+      // Блюда, снятые со счёта, который сам остался жить: гость передумал,
+      // официант пробил не то. Отменённый заказ целиком считается отдельно
+      // (ниже), а эти строки не попадали никуда — хотя кухня могла их уже
+      // приготовить, и тогда за ними стоят настоящие продукты (Расул, 19 дек
+      // 2026).
+      this.prisma.orderItem.aggregate({
+        where: {
+          order: { shiftId: shift.id, orderStatus: { not: 'CANCELLED' } },
+          cancelledAt: { not: null },
+        },
+        _sum: { quantity: true, totalPrice: true },
       }),
       // Долг пишется в тот момент, когда счёт закрыли в долг, то есть в эту
       // же смену: окно смены и есть её долги. Смены у филиала не
@@ -125,6 +137,10 @@ export class ShiftReportService {
       onCredit: f2(D(credit._sum.amount)),
       cancelledCount: cancelled._count._all,
       cancelledTotal: f2(D(cancelled._sum.total)),
+      // Порции, а не строки: «9 порций на 357» кассир понимает, «4 строки» —
+      // нет.
+      voidedItemsCount: voidedLines._sum.quantity ?? 0,
+      voidedItemsTotal: f2(D(voidedLines._sum.totalPrice)),
     };
   }
 
