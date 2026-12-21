@@ -41,7 +41,12 @@ describe('offline reports (the cabinet reports on the box)', () => {
     for (const [k, i] of [['waiterA', 1], ['waiterB', 2], ['cashier', 3], ['Guga', 4]] as const) {
       user[k] = (await prisma.user.create({ data: { tenantId, phone: `+9938${tag}${i}`, username: k } })).id;
     }
-    const cat = await prisma.category.create({ data: { branchId, nameEn: 'Mains', nameRu: 'Горячее' } });
+    // «Mains» живёт в папке «Kitchen»: отчёт по блюдам отдаёт папку категории,
+    // чтобы касса могла свернуть категории в папки.
+    const folder = await prisma.category.create({ data: { branchId, nameEn: 'Kitchen', nameRu: 'Кухня' } });
+    const cat = await prisma.category.create({
+      data: { branchId, nameEn: 'Mains', nameRu: 'Горячее', parentCategoryId: folder.id },
+    });
     for (const k of ['plov', 'tea', 'cola', 'water']) {
       dish[k] = (
         await prisma.dish.create({
@@ -231,7 +236,17 @@ describe('offline reports (the cabinet reports on the box)', () => {
     expect(by.tea).toMatchObject({ qty: 3, revenue: 50, abc: 'A' });
     expect(by.water).toMatchObject({ qty: 1, revenue: 5, abc: 'C' });
     expect(r.totals).toMatchObject({ revenue: 165, qty: 7, dishes: 3 });
-    expect(r.categories).toEqual([expect.objectContaining({ category: 'Mains', categoryRu: 'Горячее', revenue: 165, dishes: 3 })]);
+    expect(r.categories).toEqual([
+      expect.objectContaining({ category: 'Mains', categoryRu: 'Горячее', revenue: 165, dishes: 3 }),
+    ]);
+    // Папка категории — и в сводке по категориям, и у каждого блюда: касса
+    // складывает категории в папки сама, без второго запроса за меню.
+    const cat = r.categories[0];
+    expect(cat.categoryId).toEqual(expect.any(String));
+    expect(cat).toMatchObject({ folder: 'Kitchen', folderRu: 'Кухня' });
+    expect(cat.folderId).toEqual(expect.any(String));
+    expect(by.plov).toMatchObject({ category: 'Mains', folder: 'Kitchen', folderRu: 'Кухня' });
+    expect(by.plov.categoryId).toBe(cat.categoryId);
   });
 
   it('staff: orders to who served or opened them, payments to who rang them up', async () => {

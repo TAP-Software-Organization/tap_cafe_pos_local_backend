@@ -423,13 +423,38 @@ export class SalesReportsService {
    */
   async dishes(branchId: string, p: Period) {
     const rows = await this.prisma.$queryRaw<
-      { key: string; dishId: string | null; kind: string; name: string; nameRu: string | null; nameTm: string | null; category: string | null; categoryRu: string | null; categoryTm: string | null; qty: number; orders: number; gross: number; discount: number }[]
+      {
+        key: string;
+        dishId: string | null;
+        kind: string;
+        name: string;
+        nameRu: string | null;
+        nameTm: string | null;
+        categoryId: string | null;
+        category: string | null;
+        categoryRu: string | null;
+        categoryTm: string | null;
+        folderId: string | null;
+        folder: string | null;
+        folderRu: string | null;
+        folderTm: string | null;
+        qty: number;
+        orders: number;
+        gross: number;
+        discount: number;
+      }[]
     >`
       SELECT COALESCE(oi.dish_id::text, oi.combo_id::text, oi.name_snapshot) AS key,
              MAX(oi.dish_id::text) AS "dishId",
              MAX(oi.item_type::text) AS kind,
              MAX(oi.name_snapshot) AS name, MAX(oi.name_ru_snapshot) AS "nameRu", MAX(oi.name_tm_snapshot) AS "nameTm",
+             MAX(c.id::text) AS "categoryId",
              MAX(c.name_en) AS category, MAX(c.name_ru) AS "categoryRu", MAX(c.name_tm) AS "categoryTm",
+             -- The folder the category sits in, when it sits in one. A
+             -- category is a folder because others point at it, so this is
+             -- simply the parent row.
+             MAX(f.id::text) AS "folderId",
+             MAX(f.name_en) AS folder, MAX(f.name_ru) AS "folderRu", MAX(f.name_tm) AS "folderTm",
              SUM(oi.quantity)::int AS qty,
              COUNT(DISTINCT oi.order_id)::int AS orders,
              COALESCE(SUM(oi.total_price), 0)::float AS gross,
@@ -438,6 +463,7 @@ export class SalesReportsService {
       JOIN orders o ON o.id = oi.order_id
       LEFT JOIN dishes d ON d.id = oi.dish_id
       LEFT JOIN categories c ON c.id = d.category_id
+      LEFT JOIN categories f ON f.id = c.parent_category_id
       WHERE o.branch_id = ${branchId}::uuid AND o.order_status <> 'CANCELLED'
         AND ${orderIn(p, 'o')}
         AND ${LINE_LIVE}
@@ -459,10 +485,42 @@ export class SalesReportsService {
       return { ...r, share, abc };
     });
 
-    const cats = new Map<string, { category: string | null; categoryRu: string | null; categoryTm: string | null; qty: number; revenue: number; dishes: number }>();
+    // By the category's id, not its name: two categories may be called the
+    // same in different folders («Десерты» in one, «Десерты» in another), and
+    // added together they would read as one. Dishes with no category at all
+    // (a deleted one, a line kept only by its snapshot) still share the one
+    // nameless row.
+    const cats = new Map<
+      string,
+      {
+        categoryId: string | null;
+        category: string | null;
+        categoryRu: string | null;
+        categoryTm: string | null;
+        folderId: string | null;
+        folder: string | null;
+        folderRu: string | null;
+        folderTm: string | null;
+        qty: number;
+        revenue: number;
+        dishes: number;
+      }
+    >();
     for (const r of withAbc) {
-      const k = r.category ?? '';
-      const c = cats.get(k) ?? { category: r.category, categoryRu: r.categoryRu, categoryTm: r.categoryTm, qty: 0, revenue: 0, dishes: 0 };
+      const k = r.categoryId ?? r.category ?? '';
+      const c = cats.get(k) ?? {
+        categoryId: r.categoryId,
+        category: r.category,
+        categoryRu: r.categoryRu,
+        categoryTm: r.categoryTm,
+        folderId: r.folderId,
+        folder: r.folder,
+        folderRu: r.folderRu,
+        folderTm: r.folderTm,
+        qty: 0,
+        revenue: 0,
+        dishes: 0,
+      };
       c.qty += r.qty;
       c.revenue += r.revenue;
       c.dishes += 1;
