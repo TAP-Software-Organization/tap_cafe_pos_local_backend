@@ -175,6 +175,34 @@ const leavingOf = (dto: SettleDto): number => Math.max(1, dto.leaving ?? 1);
 /** Сколько бумаг им напечатать. Без выбора — одна, как было всегда. */
 const billsOf = (dto: SettleDto): number => Math.max(1, dto.bills ?? 1);
 
+/** Доля уходящего; `whole`/`parts` — когда уходят все и делится весь остаток. */
+interface Share {
+  sessionId: string;
+  name: string;
+  amount: Money;
+  whole?: Money;
+  parts?: number;
+}
+
+/**
+ * Сколько за игру платит чек на `heads` человек, когда до него рассчитали
+ * `gone`.
+ *
+ * Обычно это доля, умноженная на людей. Но когда уходят все, округлённые
+ * доли не складываются в счёт: 86.67 на пятерых — это 5 × 17.33 = 86.65, и
+ * 0.02 оставались висеть на столе, а 156.67 на двоих давали 156.68 («Алтын
+ * Бильярд», 21 дек 2026). Поэтому тыйыны раздаются по чекам: каждый платит
+ * разницу между округлёнными суммами «до него» и «вместе с ним», и вместе
+ * чеки дают ровно остаток.
+ */
+function dueFor(share: Pick<Share, 'amount' | 'whole' | 'parts'>, gone: number, heads: number): Money {
+  const { whole, parts, amount } = share;
+  // Меньше тыйына на человека — делить нечего, как раньше.
+  if (!whole || !parts || whole.lt(money(parts).div(100))) return money(amount).mul(heads);
+  const upTo = (n: number) => round2(whole.mul(n).div(parts));
+  return upTo(gone + heads).sub(upTo(gone));
+}
+
 const settledBy = (game: Game, name: string): Money =>
   sum(game.settled.filter((s) => s.name === name).map((s) => s.amount));
 
@@ -726,8 +754,11 @@ export class TableTimeService {
 
     const chainNames = [...new Set(await this.namesOf(chain))].join(' → ');
     if (closed.orderId) {
-      if (closed.amount.gt(0)) await this.writeGame(ctx, closed);
-      else await this.dropEmptyBill(ctx, closed.orderId, 'Игра без времени');
+      if (closed.amount.gt(0)) {
+        await this.writeGame(ctx, closed);
+        // Рассчитались все ещё до «Стоп» — платить в главном счёте некому.
+        await this.orders.closeIfGuestsSettled(ctx, closed.orderId);
+      } else await this.dropEmptyBill(ctx, closed.orderId, 'Игра без времени');
     }
     // Играли на чужой счёт — своего у стола нет, и он свободен сразу.
     await this.tables.releaseIfNoActiveOrders(closed.tableId);
@@ -886,7 +917,7 @@ export class TableTimeService {
       remaining: sum(games.map((g) => g.remaining)).toFixed(2),
       // `share` — сколько уходящие платят вместе: столько же, сколько
       // раньше, когда уходил ровно один.
-      share: each.mul(leaving).toFixed(2),
+      share: sum(shares.map((s) => dueFor(s, 0, leaving))).toFixed(2),
       each: each.toFixed(2),
       leaving,
       bills: billsOf(dto),
@@ -919,11 +950,17 @@ export class TableTimeService {
 
     const before = new Set(games.flatMap((g) => g.settled.map((s) => s.orderId))).size;
     const split: Awaited<ReturnType<OrdersService['splitOrder']>>['split'][] = [];
+    let gone = 0;
     for (let no = 0; no < bills; no++) {
       // Доли раздаются по чекам поровну; когда не делится, первые чеки
       // берут по человеку больше.
       const heads = Math.floor(leaving / bills) + (no < leaving % bills ? 1 : 0);
-      const time = shares.map((s) => ({ ...s, amount: money(s.amount).mul(heads) }));
+      const time = shares.map(({ sessionId, name, ...s }) => ({
+        sessionId,
+        name,
+        amount: dueFor(s, gone, heads),
+      }));
+      gone += heads;
       const name = (
         dto.name?.trim() ||
         dto.payer?.trim() ||
@@ -980,7 +1017,9 @@ export class TableTimeService {
       httpFail(400, 'По партиям рассчитывается один игрок');
     }
     const games = await this.gamesOf(orderId);
-    const shares: TimeLine[] = [];
+    const shares: Share[] = [];
+    // Уходят все — делить надо без остатка (см. dueFor).
+    const everyone = !!dto.parts && leaving === dto.parts;
     for (const g of games) {
       const howLong = humanMinutes(g.bill.minutesBilled);
       if (payer) {
@@ -1002,6 +1041,7 @@ export class TableTimeService {
         sessionId: g.tail.id,
         name: `Время · ${g.tableNames} · ${howLong} · доля 1/${dto.parts}`,
         amount,
+        ...(everyone ? { whole: g.remaining, parts: dto.parts } : {}),
       });
     }
     return { games, shares };

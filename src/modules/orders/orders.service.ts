@@ -1921,6 +1921,100 @@ export class OrdersService {
     }
   }
 
+  /// Все гости рассчитались — главный счёт закрывается сам.
+  ///
+  /// Когда время стола делят на всех, в главном счёте остаётся ноль: оплату
+  /// на ноль не принять, списывать нечего, и счёт висел открытым — стол занят,
+  /// смену не закрыть («Алтын Бильярд», заказы №23 и №38, 21 дек 2026).
+  ///
+  /// `anyOrderId` — счёт гостя, который только что закрыли, или сам главный.
+  /// Закрываем, лишь когда платить и ждать больше нечего: игра остановлена,
+  /// итог ноль, живых блюд нет, и каждый гостевой счёт закрыт. Пока хоть один
+  /// открыт, его могут отменить, и доля вернётся сюда (returnGuestShare).
+  ///
+  /// Звать после транзакции, закрывшей гостя: из двух оплат разом вторая
+  /// увидит обе.
+  async closeIfGuestsSettled(ctx: RequestContext, anyOrderId: string): Promise<void> {
+    const games = await this.prisma.tableSession.findMany({
+      where: {
+        branchId: ctx.branchId,
+        OR: [
+          { orderId: anyOrderId },
+          {
+            id: {
+              in: (
+                await this.prisma.orderServiceCharge.findMany({
+                  where: { orderId: anyOrderId, tableSessionId: { not: null } },
+                  select: { tableSessionId: true },
+                })
+              ).map((c) => c.tableSessionId!),
+            },
+          },
+        ],
+      },
+      select: { orderId: true },
+    });
+    const mainIds = [...new Set(games.map((g) => g.orderId).filter((id): id is string => !!id))];
+    for (const id of mainIds) await this.closeSettledMain(ctx, id);
+  }
+
+  private async closeSettledMain(ctx: RequestContext, orderId: string): Promise<void> {
+    const minus = await this.prisma.orderServiceCharge.findMany({
+      where: { orderId, direction: 'DISCOUNT', tableSessionId: { not: null } },
+      select: { tableSessionId: true },
+    });
+    if (minus.length === 0) return;
+    const guestStillOwes = await this.prisma.order.count({
+      where: {
+        id: { not: orderId },
+        orderStatus: { notIn: ['CLOSED', 'CANCELLED'] },
+        serviceCharges: {
+          some: {
+            direction: 'CHARGE',
+            tableSessionId: { in: minus.map((c) => c.tableSessionId!) },
+          },
+        },
+      },
+    });
+    if (guestStillOwes > 0) return;
+    if (await this.prisma.tableSession.count({ where: { orderId, status: { not: 'CLOSED' } } })) {
+      return;
+    }
+
+    const closed = await this.prisma.$transaction(async (tx) => {
+      // Условие в самом UPDATE: блюдо, дописанное в эту секунду, или кассир,
+      // закрывший счёт руками, выигрывают.
+      const { count } = await tx.order.updateMany({
+        where: {
+          id: orderId,
+          branchId: ctx.branchId,
+          orderType: 'DINE_IN',
+          orderStatus: { notIn: ['PENDING', 'CLOSED', 'CANCELLED'] },
+          total: 0,
+          amountPaid: 0,
+          items: { none: { cancelledAt: null } },
+        },
+        data: { orderStatus: 'CLOSED', closedAt: new Date(), closedBy: ctx.userId },
+      });
+      if (count === 0) return false;
+      const order = await tx.order.findUniqueOrThrow({
+        where: { id: orderId },
+        select: { id: true, orderNumber: true, total: true },
+      });
+      await this.journal.record(tx, ctx, {
+        action: 'order.closed',
+        order: { id: order.id, orderNumber: order.orderNumber },
+        amount: order.total,
+        details: { by: 'guests_settled' },
+      });
+      return true;
+    });
+    if (!closed) return;
+    const updated = await this.findOwned(orderId, ctx.branchId);
+    await this.tables.releaseIfNoActiveOrders(updated.tableId);
+    await this.notifyOrderChanged(updated, 'ORDER_UPDATED', updated);
+  }
+
   async addServiceCharge(ctx: RequestContext, orderId: string, serviceChargeId: string) {
     const order = await this.findOwned(orderId, ctx.branchId);
     // Тот же набор статусов, что и у дописывания блюд, а не узкий

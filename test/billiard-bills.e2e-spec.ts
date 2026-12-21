@@ -438,4 +438,129 @@ describe('бильярд и счета стола', () => {
     expect(await table(world.assignedTableId)).toBe('OCCUPIED');
     expect((await order(world.assignedTableId)).id).toBe(second.id);
   });
+
+  /// «Алтын Бильярд», 21 дек 2026: время поделили на всех, гости заплатили, а
+  /// главный счёт с нулём остался открытым — ни оплатить, ни списать, стол
+  /// занят, смену не закрыть.
+  describe('рассчитались все', () => {
+    const forty = () => priceHour({ pricePerHour: 40, minMinutes: 0, roundingMinutes: 1 });
+    /** Отыграли столько минут и остановили. */
+    const played = async (minutes: number) => {
+      await forty();
+      const game = await start(world.assignedTableId);
+      await back(game.id, minutes);
+      await stop(game.id);
+      return game;
+    };
+    const settle = async (orderId: string, body: object) =>
+      (await ok(`/table-time/orders/${orderId}/settle`, body)).guests as {
+        id: string;
+        total: string;
+      }[];
+    const status = async (id: string) => (await bill(id)).orderStatus;
+
+    it('последний гость заплатил — главный счёт закрылся, стол свободен', async () => {
+      const game = await played(86);
+      const guests = await settle(game.orderId, { parts: 3, leaving: 3, bills: 3 });
+      expect(guests.map((g) => Number(g.total))).toEqual([19.11, 19.11, 19.11]);
+
+      await pay(guests[0].id);
+      await pay(guests[1].id);
+      // Третий ещё должен: его счёт могут отменить, и доля вернётся сюда.
+      expect(await status(game.orderId)).toBe('OPEN');
+      expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+
+      await pay(guests[2].id);
+      const main = await bill(game.orderId);
+      expect(main.orderStatus).toBe('CLOSED');
+      expect(main.closedAt).not.toBeNull();
+      expect(Number(main.writeOffAmount)).toBe(0);
+      expect(await table(world.assignedTableId)).toBe('FREE');
+    });
+
+    it('делят без потерянных и лишних тыйынов', async () => {
+      // 86.67 на пятерых: было 5 × 17.33 и 0.02 на столе.
+      const five = await played(130);
+      const ask = await ok(`/table-time/orders/${five.orderId}/settle/preview`, {
+        parts: 5,
+        leaving: 5,
+        bills: 5,
+      });
+      expect(ask.share).toBe('86.67');
+      const guests = await settle(five.orderId, { parts: 5, leaving: 5, bills: 5 });
+      const due = guests.map((g) => Number(g.total));
+      expect(due.reduce((a, b) => a + b, 0)).toBeCloseTo(86.67, 5);
+      expect(Math.max(...due) - Math.min(...due)).toBeLessThan(0.011);
+      expect(Number((await bill(five.orderId)).total)).toBe(0);
+    });
+
+    it('один чек на двоих — ровно счёт, а не на тыйын больше', async () => {
+      const game = await played(235);
+      const [both] = await settle(game.orderId, { parts: 2, leaving: 2, bills: 1 });
+      expect(Number(both.total)).toBe(156.67);
+      await pay(both.id);
+      expect(await status(game.orderId)).toBe('CLOSED');
+    });
+
+    it('рассчитались до «Стоп» — счёт закрывается на стопе', async () => {
+      await forty();
+      const game = await start(world.assignedTableId);
+      await back(game.id, 60);
+      const guests = await settle(game.orderId, { parts: 2, leaving: 2, bills: 2 });
+      for (const g of guests) await pay(g.id);
+      // Часы ещё идут — закрывать рано.
+      expect(await status(game.orderId)).toBe('OPEN');
+      await stop(game.id);
+      expect(await status(game.orderId)).toBe('CLOSED');
+      expect(await table(world.assignedTableId)).toBe('FREE');
+    });
+
+    it('счёт гостя отменили — доля вернулась, главный счёт ждёт её', async () => {
+      const game = await played(60);
+      const [a, b] = await settle(game.orderId, { parts: 2, leaving: 2, bills: 2 });
+      await pay(a.id);
+      await ok(`/orders/${b.id}/cancel`, { reason: 'ошибка' });
+      expect(await status(game.orderId)).toBe('OPEN');
+      expect(Number((await bill(game.orderId)).total)).toBe(20);
+    });
+
+    it('ушли не все — счёт остаётся тем, кто остался', async () => {
+      const game = await played(60);
+      const [one] = await settle(game.orderId, { parts: 2 });
+      await pay(one.id);
+      expect(await status(game.orderId)).toBe('OPEN');
+      expect(Number((await bill(game.orderId)).total)).toBe(20);
+    });
+
+    it('в главном счёте еда — он ждёт оплаты за неё', async () => {
+      const game = await played(60);
+      await order(world.assignedTableId);
+      const guests = await settle(game.orderId, { parts: 2, leaving: 2, bills: 2 });
+      for (const g of guests) await pay(g.id);
+      const main = await bill(game.orderId);
+      expect(main.items).toHaveLength(1);
+      expect(main.orderStatus).not.toBe('CLOSED');
+      expect(Number(main.total)).toBeGreaterThan(0);
+    });
+
+    it('рядом новая компания — её счёт и стол не трогаем', async () => {
+      const game = await played(60);
+      const guests = await settle(game.orderId, { parts: 2, leaving: 2, bills: 2 });
+      const next = await order(world.assignedTableId, { newBill: true });
+      for (const g of guests) await pay(g.id);
+      expect(await status(game.orderId)).toBe('CLOSED');
+      expect(await status(next.id)).not.toBe('CLOSED');
+      expect(await table(world.assignedTableId)).toBe('OCCUPIED');
+    });
+
+    it('зависший счёт с нулём закрывается кнопкой «Закрыть без оплаты», без убытка', async () => {
+      const game = await played(60);
+      await settle(game.orderId, { parts: 2, leaving: 2, bills: 2 });
+      await ok(`/orders/${game.orderId}/close`, { writeOffReason: 'разделён на гостей' });
+      const main = await bill(game.orderId);
+      expect(main.orderStatus).toBe('CLOSED');
+      expect(Number(main.writeOffAmount)).toBe(0);
+      expect(main.writeOffReason).toBeNull();
+    });
+  });
 });

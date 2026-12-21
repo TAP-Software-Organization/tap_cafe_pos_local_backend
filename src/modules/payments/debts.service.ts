@@ -175,6 +175,7 @@ export class DebtsService {
     );
 
     await this.tables.releaseIfNoActiveOrders(order.tableId);
+    await this.orders.closeIfGuestsSettled(ctx, order.id);
     const closed = withCourierDue(
       await this.prisma.order.findUniqueOrThrow({ where: { id: order.id } }),
       feeToCafe,
