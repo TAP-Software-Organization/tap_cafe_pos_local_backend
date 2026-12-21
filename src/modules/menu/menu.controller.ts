@@ -1,8 +1,10 @@
+import { isStaffClient, STAFF_CLIENT_HEADER } from '../public/guest-delay';
 import {
   Body,
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   Patch,
   Post,
@@ -172,8 +174,10 @@ export class MenuController {
     @CurrentContext() ctx: RequestContext,
     @Param('id') id: string,
     @Body() dto: UpdateDishDto,
+    @Headers(STAFF_CLIENT_HEADER) client?: string,
   ) {
-    return this.menuService.updateDish(ctx, id, dto);
+    // #170: касса с заголовком видит время без запаса — её число верное.
+    return this.menuService.updateDish(ctx, id, dto, { staffClient: isStaffClient(client) });
   }
 
   @Post('dishes/:id/categories')
