@@ -151,6 +151,25 @@ describe('доля официанта в услугах', () => {
     expect((await earnings()).today.serviceCharge).toBe('2.00');
   });
 
+  it('счёт в долг приносит долю, когда долг возвращают', async () => {
+    await service('Обслуживание', 10, 50);
+    const o = await settledOrder(10);
+    await fixture.prisma.order.update({ where: { id: o.id }, data: { amountPaid: 0 } });
+    const debt = await fixture.prisma.debt.create({
+      data: {
+        branchId: world.waiterCtx.branchId!,
+        orderId: o.id,
+        orderNumber: 1,
+        debtorKind: 'CUSTOMER',
+        debtorName: 'Гость',
+        amount: 110,
+      },
+    });
+    expect((await earnings()).today.serviceCharge).toBe('0.00');
+    await fixture.prisma.debt.update({ where: { id: debt.id }, data: { repaidAmount: 55 } });
+    expect((await earnings()).today.serviceCharge).toBe('2.50');
+  });
+
   it('вчерашний счёт — в «за всё время», но не в «сегодня»', async () => {
     await service('Обслуживание', 10, 50);
     const o = await settledOrder(10);

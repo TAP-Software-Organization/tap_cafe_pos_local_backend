@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import {
@@ -15,6 +15,7 @@ import {
 } from '../kitchen/escpos-printer';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { RequestContext } from '../../common/types/request-context';
+import { OrderEventsService } from '../realtime/order-events.service';
 import { pausedUntil } from './branch-settings';
 import {
   CreateReceiptPrinterDto,
@@ -58,7 +59,10 @@ const readPlacement = (value: unknown): ReceiptPlacementMap | null =>
 /// already wired into every total and there was no way to set it.
 @Injectable()
 export class SettingsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly events?: OrderEventsService,
+  ) {}
 
   // ---------------------------------------------------------------------
   // Receipt printers — one per till, and one for the courier slip
@@ -552,6 +556,10 @@ export class SettingsService {
           : {}),
       },
     });
+
+    // Касса без заголовка (до 1.6.61) прочла время блюд с прежним запасом
+    // «не успеваем»; пусть перечитает меню, пока не сохранила его обратно.
+    if (dto.delayPercent !== undefined) this.events?.menuChanged(ctx.branchId);
 
     // Changing the service charge does not rewrite bills already running:
     // totals are recomputed whenever an order changes, so a live order picks

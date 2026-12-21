@@ -6,7 +6,8 @@ import { OrderStatus, Prisma, type ServiceCharge } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { hasPermission } from '../../common/guards/permission.guard';
-import { PAID_PART_SQL, REFUNDS_JOIN_SQL } from './waiter-share';
+import { tradingDayStart } from './trading-day';
+import { ORDER_STAFF, PAID_PART, ROLE_THEN_JOIN, paidJoins } from './waiter-share';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
@@ -569,6 +570,16 @@ export class OrdersService {
       .toDate();
   }
 
+  /// Начало кассового дня: полночь плюс `day_start_minutes`, как в отчётах.
+  /// В 01:00 при начале в 05:00 идёт ещё вчерашний день.
+  private async startOfTradingDay(branchId: string): Promise<Date> {
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+      select: { timezone: true, dayStartMinutes: true },
+    });
+    return tradingDayStart(new Date(), branch?.timezone, branch?.dayStartMinutes);
+  }
+
   /// A waiter sees their own section, not the whole branch: the tables they
   /// are assigned to, plus anything they opened or served themselves (a
   /// takeaway has no table to be assigned to). Empty for anyone else, who sees
@@ -589,11 +600,12 @@ export class OrdersService {
   /// Правило одно с отчётом «Бонусы» в кабинете (сервер:
   /// bonus-report.service.ts), иначе официант и хозяин назовут разные суммы:
   /// - только закрытые счета — открытый ещё никому не заплатил;
-  /// - пропорционально тому, что гость заплатил: списанное и возвращённое
-  ///   не заработок (PAID_PART_SQL);
+  /// - пропорционально тому, что гость заплатил: списанное, возвращённое и
+  ///   ещё не отданный долг — не заработок (PAID_PART);
   /// - заказ — того, кто его обслужил, иначе того, кто открыл. Раньше сюда
   ///   шли все столы зоны, и двое на одном столе получали за один счёт оба;
-  /// - день заказа — день, когда его открыли, по часам филиала.
+  /// - день заказа — кассовый день, когда его открыли, как в отчётах: кафе,
+  ///   чей день начинается в пять утра, не обнуляет заработок в полночь.
   ///
   /// Доля берётся из снимка в строке заказа, а не из справочника: кафе,
   /// поменявшее процент сегодня, не переписывает выплаты за прошлый месяц.
@@ -607,20 +619,21 @@ export class OrdersService {
   /// приложении листается страницами, и сумма страницы — не сумма смены.
   async earnings(ctx: RequestContext) {
     const mine = (await this.isWaiterRole(ctx.roleId))
-      ? Prisma.sql`AND COALESCE(o.served_by, o.created_by) = ${ctx.userId}::uuid`
+      ? Prisma.sql`AND ${ORDER_STAFF} = ${ctx.userId}::uuid AND COALESCE(ev.role = 'WAITER', true)`
       : Prisma.empty;
-    const today = await this.startOfBranchDay(ctx.branchId);
+    const today = await this.startOfTradingDay(ctx.branchId);
     const rows = await this.prisma.$queryRaw<
       { today: boolean; orders: number; earned: Prisma.Decimal; turnover: Prisma.Decimal }[]
     >`
       SELECT o.created_at >= ${today} AS today,
              COUNT(*)::int AS orders,
-             COALESCE(SUM(ROUND(o.tax_total * ${PAID_PART_SQL}, 2) + COALESCE(sc.share, 0)), 0) AS earned,
+             COALESCE(SUM(ROUND(o.tax_total * ${PAID_PART}, 2) + COALESCE(sc.share, 0)), 0) AS earned,
              COALESCE(SUM(o.total), 0) AS turnover
       FROM orders o
-      ${REFUNDS_JOIN_SQL}
+      ${paidJoins(ctx.branchId)}
+      ${ROLE_THEN_JOIN}
       LEFT JOIN LATERAL (
-        SELECT SUM(ROUND(c.total * c.staff_share_percent / 100 * ${PAID_PART_SQL}, 2)) AS share
+        SELECT SUM(ROUND(c.total * c.staff_share_percent / 100 * ${PAID_PART}, 2)) AS share
         FROM order_service_charges c
         WHERE c.order_id = o.id AND c.direction = 'CHARGE' AND c.staff_share_percent > 0
       ) sc ON true
