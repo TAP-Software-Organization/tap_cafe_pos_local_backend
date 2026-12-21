@@ -67,6 +67,14 @@ describe('a dish printed at more than one station', () => {
     return res.body.find((d: { id: string }) => d.id === world.dishId);
   };
 
+  /// Печать считается удачной, когда байты приняла система, а FakePrinter
+  /// читает их из сокета чуть позже. Без паузы проверка «принтер получил»
+  /// иногда успевала раньше него и падала на загруженной машине.
+  async function flush(orderId: string): Promise<void> {
+    await autoPrint.flush(orderId);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
   async function orderAndPrint(): Promise<{ id: string; itemId: string }> {
     const res = await api()
       .post('/orders')
@@ -77,7 +85,7 @@ describe('a dish printed at more than one station', () => {
         items: [{ itemType: 'DISH', dishId: world.dishId, quantity: 1, note: 'no onion' }],
       })
       .expect(201);
-    await autoPrint.flush(res.body.id);
+    await flush(res.body.id);
     return { id: res.body.id, itemId: res.body.items[0].id };
   }
 
@@ -180,14 +188,14 @@ describe('a dish printed at more than one station', () => {
       expect((await reload(id)).items[0].printedAt).toBeNull();
 
       // The retries while the grill is still empty: the bar is not asked again.
-      await autoPrint.flush(id);
-      await autoPrint.flush(id);
+      await flush(id);
+      await flush(id);
       expect(barPrinter.received).toHaveLength(1);
       expect(grillPrinter.received).toHaveLength(0);
 
       // Paper back in: the grill gets its one ticket and the line is printed.
       grillPrinter.status = PRINTER_STATUS.ready;
-      await autoPrint.flush(id);
+      await flush(id);
       expect(barPrinter.received).toHaveLength(1);
       expect(grillPrinter.printedText).toContain('Latte');
       expect((await reload(id)).items[0].printedAt).not.toBeNull();

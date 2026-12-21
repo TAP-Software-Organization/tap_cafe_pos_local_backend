@@ -38,6 +38,13 @@ export class UpdateDishDto {
   @MaxLength(250)
   nameTm?: string;
 
+  /// Турецкий: колонка была, поля в карточке не было (Расул, 21 дек 2026).
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  nameTr?: string;
+
   @ApiPropertyOptional({ minimum: 0 })
   @IsOptional()
   @IsNumber()
