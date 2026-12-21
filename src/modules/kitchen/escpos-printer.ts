@@ -50,7 +50,11 @@ function layoutFor(paperWidth?: number | null): Layout {
   // line fits rather than losing its last digit.
   const cols = width === ROLL_WIDTH ? [21, 5, 8, 9] : [13, 5, 10];
   const figures = cols.slice(1);
-  const kitchenCols = [5, width - 5 - 3];
+  // Dish first, how many after it (Rasul, 21 Dec 2026: the count belongs on
+  // the right). A cook reads down the names looking for the dish and takes
+  // the number once they have found it, so the names start at the same
+  // column on every line and the figures line up in their own narrow one.
+  const kitchenCols = [width - 5 - 3, 5];
   return {
     width,
     cols,
@@ -1293,39 +1297,43 @@ export interface KitchenLine {
   context?: string | null;
 }
 
-/// One item as rows of the kitchen table: how many on the left, what on the
-/// right, its context, options and note indented underneath.
+/// One item as rows of the kitchen table: the dish on the left, how many of
+/// it on the right (Rasul, 21 Dec 2026), its context, options and note
+/// indented underneath the name.
 ///
-/// Printed at normal size rather than double. Double height read well from a
-/// step back but pushed all but the shortest names onto a second line, and a
-/// name split across two lines is slower to read than a smaller one that is
-/// not.
+/// The name keeps the double height the plain list gave it (Rasul, 16 Dec
+/// 2026: names on the kitchen stations are too small). `GS ! 1` stretches
+/// the letters upward and leaves the line its columns, so the verticals of
+/// this row still stand over the ones above it — which is why the whole row
+/// is wrapped rather than the cell: escape bytes have no width on paper but
+/// plenty in `padEnd`, and counting them pushes every vertical out of true.
+/// What the dish is made of stays small: a cook finds the dish by its name
+/// and reads the details once they have found it.
 function kitchenLines(L: Layout, item: KitchenLine): string[] {
   const KITCHEN_COLS = L.kitchenCols;
-  const nameWidth = KITCHEN_COLS[1] - PAD;
+  const nameWidth = KITCHEN_COLS[0] - PAD;
   const rows: string[] = [];
 
   const title = wrap(sanitize(item.name), nameWidth);
   if (title.length === 0) title.push("");
   title.forEach((chunk, index) => {
-    // Bold goes around the padded cell, never inside it: escape bytes have no
-    // width on paper but plenty in `padEnd`, and counting them pushes every
-    // vertical on the line out of true.
-    const name = cell(chunk, KITCHEN_COLS[1], "left");
-    rows.push(
-      framed([
-        cell(index === 0 ? `${item.quantity}` : "", KITCHEN_COLS[0], "right"),
-        index === 0 ? BOLD_ON + name + BOLD_OFF : name,
-      ]),
-    );
+    const row = framed([
+      cell(chunk, KITCHEN_COLS[0], "left"),
+      // The count on the first line of the name only: a dish whose name runs
+      // onto a second line is still one dish, and the figure repeated under
+      // itself would read as another.
+      cell(index === 0 ? `${item.quantity}` : "", KITCHEN_COLS[1], "right"),
+    ]);
+    rows.push(SIZE_TALL + row + SIZE_NORMAL);
   });
 
-  const under = (text: string) => {
+  const under = (text: string, bold = false) => {
     for (const chunk of wrap(sanitize(text), nameWidth - 2)) {
+      const body = cell("  " + chunk, KITCHEN_COLS[0], "left");
       rows.push(
         framed([
-          cell("", KITCHEN_COLS[0], "left"),
-          cell("  " + chunk, KITCHEN_COLS[1], "left"),
+          bold ? BOLD_ON + body + BOLD_OFF : body,
+          cell("", KITCHEN_COLS[1], "left"),
         ]),
       );
     }
@@ -1333,8 +1341,33 @@ function kitchenLines(L: Layout, item: KitchenLine): string[] {
 
   if (item.context != null) under(`(${item.context})`);
   for (const detail of item.details) under(detail);
-  if (item.note != null && item.note.trim().length > 0) under(`! ${item.note}`);
+  // A guest's wish stays bold: it is the one thing a cook must not miss.
+  if (item.note != null && item.note.trim().length > 0) {
+    under(`! ${item.note}`, true);
+  }
 
+  return rows;
+}
+
+/// Every dish of a ticket as one table: a head naming the columns, a rule
+/// between dishes so two of them never read as one, and a closing rule.
+function kitchenTable(
+  L: Layout,
+  lang: TicketLang,
+  items: KitchenLine[],
+): string[] {
+  if (items.length === 0) return [];
+  const rows: string[] = [
+    kitchenTop(L),
+    framed([
+      cell(word("item", lang), L.kitchenCols[0], "left"),
+      cell(word("qty", lang), L.kitchenCols[1], "right"),
+    ]),
+  ];
+  items.forEach((item) => {
+    rows.push(kitchenDivider(L), ...kitchenLines(L, item));
+  });
+  rows.push(frameRule(L.kitchenCols, "└", "┴", "┘"));
   return rows;
 }
 
@@ -1466,8 +1499,10 @@ export function buildTicket(params: {
   const L = layoutFor(params.paperWidth);
   // Минимум слов, всё важное крупно. Повар читает рельс за секунды:
   // номер, куда (стол / с собой / доставка), когда, что и сколько, и
-  // пожелания. Без названия станции (принтер и так стоит на ней), без даты
-  // (тикет живёт полчаса), без рамки таблицы — она съедала ширину у названий.
+  // пожелания. Без названия станции (принтер и так стоит на ней) и без даты
+  // (тикет живёт полчаса). Блюда таблицей: название слева, количество справа
+  // (Расул, 21 дек 2026) — колонка цифр отделяет «сколько» от «чего», а
+  // рамка не даёт двум блюдам прочитаться как одно.
   // Шапка слева (Lounge Bar, 6 дек 2026): номер крупно и жирно, стол — без
   // зала — или тип заказа и время высокими жирными буквами; блюда ниже
   // обычным шрифтом.
@@ -1479,8 +1514,7 @@ export function buildTicket(params: {
     params.orderType,
   );
   lines[0] = START + ALIGN_LEFT + lines[0];
-  // Dishes in the normal font, not bold (Lounge Bar, 6 Dec 2026).
-  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
+  lines.push(...kitchenTable(L, lang, params.items));
 
   const note = params.orderNote?.trim();
   if (note != null && note.length > 0) {
@@ -1540,7 +1574,7 @@ export function buildServeTicket(params: {
   }
   lines.push(ruleLine);
   lines[0] = START + ALIGN_LEFT + lines[0];
-  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
+  lines.push(...kitchenTable(L, lang, params.items));
   lines.push(KITCHEN_END);
   return lines.join("\n");
 }
@@ -1775,7 +1809,7 @@ export function buildOrderCancelTicket(params: {
       params.orderType,
     ),
   ];
-  params.items.forEach((item) => lines.push(...kitchenDish(L, item)));
+  lines.push(...kitchenTable(L, lang, params.items));
   lines.push(
     ...wrap(`${word("reason", lang)}: ${sanitize(params.reason)}`, L.width),
     rule("=", L),
@@ -2243,8 +2277,8 @@ export function buildTestPage(params: {
     ruler,
     LINE_SPACING_TIGHT + kitchenTop(L),
     framed([
-      cell(word("qty", lang), L.kitchenCols[0], "right"),
-      cell(word("item", lang), L.kitchenCols[1], "left"),
+      cell(word("item", lang), L.kitchenCols[0], "left"),
+      cell(word("qty", lang), L.kitchenCols[1], "right"),
     ]),
     frameRule(L.kitchenCols, "└", "┴", "┘"),
     tableTop(L),

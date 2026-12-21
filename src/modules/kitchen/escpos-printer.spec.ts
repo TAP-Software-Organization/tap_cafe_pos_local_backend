@@ -364,16 +364,32 @@ describe('the kitchen ticket', () => {
     expect(ticket).not.toContain('TMT');
   });
 
-  it('печатает блюда высокими буквами, количеством вперёд, без рамки таблицы', () => {
+  it('печатает блюда таблицей: название слева, количество справа', () => {
     const lines = visibleLines(ticket);
-    expect(lines).toContain('2 Lemonade');
-    expect(lines).toContain('1 Espresso');
-    expect(lines.some((l) => /[┌└│]/.test(l))).toBe(false);
-    // Вдвое выше и той же ширины (Расул, 16 дек 2026: на кухонных станциях
-    // названия слишком мелкие). `GS ! 1` — высота, не ширина.
-    expect(ticket).toContain('\x1d!\x012 Lemonade\x1d!\x00');
+    const row = (text: string) => lines.find((l) => l.includes(text)) ?? '';
+    // Расул, 21 дек 2026: количество справа, а не перед названием.
+    expect(row('Lemonade')).toMatch(/^│ Lemonade +│ +2 │$/);
+    expect(row('Espresso')).toMatch(/^│ Espresso +│ +1 │$/);
+    // Шапка называет колонки, иначе одинокая цифра справа ни о чём не говорит.
+    expect(row('Qty')).toMatch(/^│ Item +│ +Qty │$/);
+    expect(lines.some((l) => l.startsWith('┌'))).toBe(true);
+    expect(lines.some((l) => l.startsWith('└'))).toBe(true);
+  });
+
+  it('строка блюда вдвое выше и той же ширины', () => {
+    // Расул, 16 дек 2026: на кухонных станциях названия слишком мелкие.
+    // `GS ! 1` — высота, не ширина, поэтому вертикали таблицы совпадают со
+    // строками обычной высоты над ними и под ними.
+    const tall = ticket
+      .split('\n')
+      .find((l) => l.includes('Lemonade'));
+    expect(tall?.startsWith('\x1d!\x01')).toBe(true);
+    expect(tall?.endsWith('\x1d!\x00')).toBe(true);
+    const bare = tall!.replace(/\x1d!./g, '');
+    const name = ticket.split('\n').find((l) => l.includes('Espresso'))!;
+    expect(bare.length).toBe(name.replace(/\x1d!./g, '').length);
     // И по-прежнему не жирные (Lounge Bar, 6 дек 2026).
-    expect(ticket).not.toContain('\x1bE12 Lemonade');
+    expect(ticket).not.toContain('\x1bE1│ Lemonade');
   });
 
   /// Крупный шрифт в декабре уже пробовали и отказались: он удваивал и
@@ -393,35 +409,43 @@ describe('the kitchen ticket', () => {
         },
       ],
     });
-    expect(visibleLines(long)).toContain('1 Плов по-узбекски с бараниной');
+    const row = visibleLines(long).find((l) => l.includes('Плов')) ?? '';
+    expect(row).toMatch(/^│ Плов по-узбекски с бараниной +│ +1 │$/);
   });
 
   /// Состав и пожелание остаются мелкими: повар ищет глазами блюдо, а
   /// подробности читает, уже найдя его.
   it('состав и пожелание гостя мелкие, как были', () => {
-    expect(ticket).toContain('\n  no ice\n');
-    expect(ticket).toContain('\x1bE1  ! for the child\x1bE0');
+    const lines = visibleLines(ticket);
+    expect(lines.find((l) => l.includes('no ice'))).toMatch(
+      /^│ {3}no ice +│ +│$/,
+    );
+    // Пожелание жирное — единственное, что повар не должен пропустить.
+    expect(ticket).toContain('\x1bE1   ! for the child');
+    // И без высоких букв: мелким, как состав.
+    expect(ticket).not.toContain('\x1d!\x01│   no ice');
   });
 
   it('beeps the kitchen printer once the ticket is out (Lounge Bar, 6 Dec 2026)', () => {
     expect(ticket).toContain('\x1bB\x03\x02\x1bd');
   });
 
-  it('leaves an empty line under every dish', () => {
-    const raw = ticket.split('\n');
-    const espresso = raw.findIndex((l) => l.includes('1 Espresso'));
-    expect(raw[espresso + 1]).toBe('');
-    const lemonadeNote = raw.findIndex((l) => l.includes('for the child'));
-    expect(raw[lemonadeNote + 1]).toBe('');
+  it('divides one dish from the next, so two never read as one', () => {
+    const lines = visibleLines(ticket);
+    const note = lines.findIndex((l) => l.includes('for the child'));
+    expect(lines[note + 1]).toMatch(/^├─+┼─+┤$/);
+    const espresso = lines.findIndex((l) => l.includes('Espresso'));
+    expect(lines[espresso + 1]).toMatch(/^└─+┴─+┘$/);
   });
 
   it('keeps options and notes under their dish, indented', () => {
     const lines = visibleLines(ticket);
     const at = (text: string) => lines.findIndex((l) => l.includes(text));
-    expect(lines[at('no ice')]).toBe('  no ice');
-    expect(lines[at('! for the child')]).toBe('  ! for the child');
-    expect(at('no ice')).toBe(at('2 Lemonade') + 1);
-    expect(at('1 Espresso')).toBeGreaterThan(at('! for the child'));
+    expect(at('no ice')).toBe(at('Lemonade') + 1);
+    expect(at('! for the child')).toBe(at('no ice') + 1);
+    expect(at('Espresso')).toBeGreaterThan(at('! for the child'));
+    // Отступ внутри ячейки названия, а не от края бумаги.
+    expect(lines[at('no ice')]).toContain('│   no ice');
   });
 
   it('carries the order-wide note, which never used to reach the kitchen', () => {
@@ -459,9 +483,9 @@ describe('the kitchen ticket', () => {
       ],
     });
     const lines = visibleLines(printed);
-    const row = lines.indexOf('1 Cheeseburger');
+    const row = lines.findIndex((l) => l.includes('Cheeseburger'));
     // Normal letters keep the full width, so the context fits on one line.
-    expect(lines[row + 1]).toBe('  (Business Lunch - Main)');
+    expect(lines[row + 1]).toMatch(/^│ {3}\(Business Lunch - Main\) +│ +│$/);
   });
 
   it('prints the short public number once the running one passes 100', () => {

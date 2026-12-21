@@ -33,10 +33,13 @@ describe('buildServeTicket', () => {
     expect(text).toContain('К ПОДАЧЕ');
     expect(text).toContain('Официант: Jemal');
     expect(text).toContain('Готово: Гриль');
-    expect(text).toContain('2 Шашлык из баранины (большой)');
+    // Блюда таблицей: название слева, количество справа (Расул, 21 дек 2026).
+    const row = (what: string) =>
+      text.split('\n').find((l) => l.includes(what)) ?? '';
+    expect(row('Шашлык')).toMatch(/^│ Шашлык из баранины \(большой\) +│ +2 │$/);
+    expect(row('Плов')).toMatch(/^│ Плов +│ +1 │$/);
     expect(text).toContain('+ лук');
     expect(text).toContain('! без перца');
-    expect(text).toContain('1 Плов');
     expect(text).toMatch(/Время: \d\d:\d\d/);
     // Номер — крупным шрифтом.
     expect(ticket(80)).toMatch(/\x1d!\x11\x1bE1#34/);
