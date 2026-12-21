@@ -25,38 +25,46 @@ describe('ShiftReportService.sales', () => {
     voided?: { count: number; total: number },
     cancelledDishes?: number,
   ) {
-    let order = 0;
+    let grouped = 0;
+    const withShift = <T>(rows: T[]) => rows.map((row) => ({ ...row, order: { shiftId: 's1' } }));
     return {
       order: {
-        aggregate: jest.fn(async () => {
+        groupBy: jest.fn(async () => {
           // Первый вызов — закрытые заказы, второй — отменённые.
-          return order++ === 0
-            ? {
-                _count: { _all: 1 },
-                _sum: {
-                  subtotal: D(subtotal),
-                  discountTotal: D(0),
-                  taxTotal: D(0),
-                  deliveryFee: D(0),
-                  bookingFee: D(0),
-                  total: D(total),
+          return grouped++ === 0
+            ? [
+                {
+                  shiftId: 's1',
+                  _count: { _all: 1 },
+                  _sum: {
+                    subtotal: D(subtotal),
+                    discountTotal: D(0),
+                    taxTotal: D(0),
+                    deliveryFee: D(0),
+                    bookingFee: D(0),
+                    total: D(total),
+                  },
                 },
-              }
-            : { _count: { _all: 0 }, _sum: { total: null } };
+              ]
+            : [{ shiftId: 's1', _count: { _all: 0 }, _sum: { total: null } }];
         }),
       },
-      orderServiceCharge: { findMany: jest.fn(async () => charges) },
+      orderServiceCharge: { findMany: jest.fn(async () => withShift(charges)) },
       orderItem: {
         // Первый вызов — порции в отменённых заказах, второй — блюда, снятые
-        // с живых счетов. Порядок тот же, в каком их просит sales().
-        aggregate: jest
+        // с живых счетов. Порядок тот же, в каком их просит salesFor().
+        findMany: jest
           .fn()
-          .mockResolvedValueOnce({ _sum: { quantity: cancelledDishes ?? null } })
-          .mockResolvedValue({
-            _sum: { quantity: voided?.count ?? null, totalPrice: D(voided?.total ?? 0) },
-          }),
+          .mockResolvedValueOnce(
+            cancelledDishes == null ? [] : withShift([{ quantity: D(cancelledDishes) }]),
+          )
+          .mockResolvedValue(
+            voided == null
+              ? []
+              : withShift([{ quantity: D(voided.count), totalPrice: D(voided.total) }]),
+          ),
       },
-      debt: { aggregate: jest.fn(async () => ({ _sum: { amount: null } })) },
+      debt: { findMany: jest.fn(async () => []) },
     } as never;
   }
 
