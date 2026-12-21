@@ -606,7 +606,10 @@ export class StockCatalogService {
    */
   async dishCosts(branchId: string) {
     const dishes = await this.prisma.dish.findMany({
-      where: { branchId, isActive: true, deletedAt: null },
+      // Выключенное блюдо тоже стоит денег: его выключают как раз тогда, когда
+      // решают, что с ним делать (Расул, 21 дек 2026), и фудкост — половина
+      // этого решения. Удалённые не в счёт: их в меню уже нет.
+      where: { branchId, deletedAt: null },
       select: {
         id: true,
         price: true,
