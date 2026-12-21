@@ -13,8 +13,9 @@ const report = (over: Partial<ShiftReportParams> = {}) =>
   buildShiftReport({
     branchName: 'Алтын Бильярд',
     lang: 'ru',
-    openedAt: new Date('2026-12-16T09:00:00+05:00'),
-    closedAt: new Date('2026-12-17T02:30:00+05:00'),
+    // Местное время машины: чек печатается по часам кассы, а у GitHub они в UTC.
+    openedAt: new Date(2026, 11, 16, 9, 0),
+    closedAt: new Date(2026, 11, 17, 2, 30),
     openedBy: 'Мурат',
     closedBy: 'Мурат',
     bills: 12,

@@ -1,3 +1,4 @@
+import { MachineProbe } from './machine-report';
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -206,6 +207,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     this.stopped = true;
     clearInterval(this.healthTimer);
     this.healthTimer = undefined;
+    this.machine.stop();
     clearInterval(this.licenceTimer);
     this.licenceTimer = undefined;
     this.pushWake?.();
@@ -612,7 +614,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
     // failure under this same name. A peer with no such endpoint yet, or one
     // that is simply down, costs that log line and nothing else — this is the
     // least important thing the box is doing.
-    await send.call(this.transport, await this.engine.healthReport());
+    await send.call(this.transport, { ...(await this.engine.healthReport()), machine: this.machine.report() });
   }
 
   /**
@@ -652,6 +654,7 @@ export class SyncClientService implements OnModuleInit, OnModuleDestroy {
   }
 
   private lastHealthAt = 0;
+  private readonly machine = new MachineProbe();
   private healthTimer?: ReturnType<typeof setInterval>;
 
   /**

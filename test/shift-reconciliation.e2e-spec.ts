@@ -317,7 +317,8 @@ describe('сверка смены на боксе', () => {
       expect(lineWith(lines, 'ВЫРУЧКА')).toContain('0.00');
       // Времени столов в обычном кафе нет — строки тоже.
       expect(lines.some((l) => l.startsWith('Время столов'))).toBe(false);
-      expect(lines.some((l) => l.startsWith('Отменено'))).toBe(false);
+      // А «отменено — 0» печатается: смена прошла без отмен, и это видно.
+      expect(lineWith(lines, 'Отменено заказов')).toContain('0');
     });
   });
 });

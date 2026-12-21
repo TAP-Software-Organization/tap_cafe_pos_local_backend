@@ -1,3 +1,4 @@
+import { prepFromOldCashier } from '../public/guest-delay';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { OrderEventsService } from '../realtime/order-events.service';
@@ -411,9 +412,17 @@ export class MenuService {
     return this.toDishResponse(dish, true, extraStations);
   }
 
-  async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto) {
+  async updateDish(ctx: RequestContext, id: string, dto: UpdateDishDto, opts: { staffClient?: boolean } = {}) {
     await this.findOwned('dish', id, ctx.branchId);
     const { extraIds, categoryIds, variants, extraStationIds, ...fields } = dto;
+    // #170: касса старой сборки видит время с запасом и шлёт его назад.
+    if (fields.prepMinutes != null && !opts.staffClient) {
+      const [stored, branch] = await Promise.all([
+        this.prisma.dish.findUnique({ where: { id }, select: { prepMinutes: true } }),
+        this.prisma.branch.findUnique({ where: { id: ctx.branchId }, select: { delayPercent: true } }),
+      ]);
+      fields.prepMinutes = prepFromOldCashier(fields.prepMinutes, stored?.prepMinutes ?? null, branch?.delayPercent) ?? undefined;
+    }
     if (categoryIds) {
       await this.requireAllSameBranch('category', categoryIds, ctx.branchId);
       await this.refuseFolders(categoryIds);

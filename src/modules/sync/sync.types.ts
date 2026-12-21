@@ -1,3 +1,4 @@
+import type { MachineReport } from './machine-report';
 /** A single change captured in sync_outbox. `id`/`occurredAt` are the cursor
  *  and the last-write-wins clock respectively. */
 export interface OutboxEntry {
@@ -113,4 +114,6 @@ export interface HealthReport {
   lastErrorAt: string | null;
   schema: string | null;
   appVersion: string | null;
+  /// The computer under the box and how hard it is working. An older server ignores it.
+  machine?: MachineReport;
 }
