@@ -199,7 +199,16 @@ describe('бильярд и счета стола', () => {
     const item = (await bill(food.id)).items[0];
     const body = { parts: 2, lines: [{ itemId: item.id, quantity: 1 }] };
     const ask = await ok(`/table-time/orders/${food.id}/settle/preview`, body);
-    expect(ask).toEqual({ timeTotal: '60.00', settledTotal: '0.00', remaining: '60.00', share: '30.00' });
+    expect(ask).toEqual({
+      timeTotal: '60.00',
+      settledTotal: '0.00',
+      remaining: '60.00',
+      share: '30.00',
+      // Уходит один и бумага одна — то же, что касса просила раньше.
+      each: '30.00',
+      leaving: 1,
+      bills: 1,
+    });
     const { guest } = await ok(`/table-time/orders/${food.id}/settle`, body);
     expect(await lines(guest.id)).toEqual(['Время · Table 1 · 1 ч · доля 1/2 30.00']);
     const guestRow = await bill(guest.id);
@@ -220,6 +229,66 @@ describe('бильярд и счета стола', () => {
       `Гость 1 рассчитался · счёт №${no} -30.00`,
     ]);
     expect(Number((await bill(food.id)).total)).toBe(90 + Number(item.unitPrice));
+  });
+
+  it('уходят двое разом: один чек на двоих, часы между чеками не тикают', async () => {
+    await hour();
+    const game = await start(world.assignedTableId, { guestsCount: 5 });
+    await back(game.id, 150);
+
+    // Играли пятеро, натикало 150. Уходят двое, бумага им нужна одна.
+    const body = { parts: 5, leaving: 2, bills: 1 };
+    const ask = await ok(`/table-time/orders/${game.orderId}/settle/preview`, body);
+    expect(ask).toMatchObject({ remaining: '150.00', each: '30.00', share: '60.00' });
+
+    const { guests } = await ok(`/table-time/orders/${game.orderId}/settle`, body);
+    expect(guests).toHaveLength(1);
+    expect(Number(guests[0].total)).toBe(60);
+
+    await stop(game.id);
+    // Остаток — троим, и ровно столько, сколько не заплатили ушедшие.
+    expect(Number((await bill(game.orderId)).total)).toBe(90);
+  });
+
+  it('уходят двое и платят врозь: два чека, обоим поровну', async () => {
+    await hour();
+    const game = await start(world.assignedTableId, { guestsCount: 5 });
+    await back(game.id, 150);
+
+    const { guests } = await ok(`/table-time/orders/${game.orderId}/settle`, {
+      parts: 5,
+      leaving: 2,
+      bills: 2,
+    });
+    expect(guests).toHaveLength(2);
+    // Главное: обе бумаги одинаковые. По разу на человека второй платил бы
+    // больше — часы идут, пока печатается первый чек.
+    expect(guests.map((g: { total: string }) => Number(g.total))).toEqual([30, 30]);
+    expect(await lines(guests[1].id)).toEqual(['Время · Table 1 · 2 ч 30 мин · доля 1/5 30.00']);
+
+    const now = await games(game.orderId);
+    expect(now.timeDue).toBe('90.00');
+    expect(now.settled).toHaveLength(2);
+  });
+
+  it('сколько человек село — касса знает и без кассира', async () => {
+    await hour();
+    const game = await start(world.assignedTableId, { guestsCount: 4 });
+    await back(game.id, 60);
+    expect((await games(game.orderId)).guests).toBe(4);
+  });
+
+  it('уходит больше, чем играет, — расчёта не будет', async () => {
+    await hour();
+    const game = await start(world.assignedTableId, { guestsCount: 3 });
+    await back(game.id, 60);
+    await post(`/table-time/orders/${game.orderId}/settle`, { parts: 3, leaving: 4 }).expect(400);
+    // И чеков не бывает больше, чем уходящих.
+    await post(`/table-time/orders/${game.orderId}/settle`, {
+      parts: 3,
+      leaving: 2,
+      bills: 3,
+    }).expect(400);
   });
 
   it('счёт ушедшего отменили — доля вернулась в главный счёт', async () => {

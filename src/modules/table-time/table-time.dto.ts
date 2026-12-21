@@ -223,6 +223,27 @@ export class SettleDto {
   @Max(10)
   parts?: number;
 
+  @ApiPropertyOptional({
+    description:
+      'Сколько человек уходит разом. Их доли считаются от одной отсечки времени, ' +
+      'поэтому ушедшие вместе платят поровну. По умолчанию один.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(10)
+  leaving?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Сколько чеков напечатать уходящим: 1 — общий на всех, иначе по чеку на человека.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(10)
+  bills?: number;
+
   @ApiPropertyOptional({ description: 'Игрок, который платит за свои партии' })
   @IsOptional()
   @IsString()

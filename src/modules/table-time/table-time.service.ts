@@ -169,6 +169,12 @@ const sum = (amounts: readonly Money[]): Money =>
 
 const atLeastZero = (amount: Money): Money => (amount.lt(0) ? ZERO : round2(amount));
 
+/** Сколько человек уходит разом. Касса постарше не спрашивала — значит один. */
+const leavingOf = (dto: SettleDto): number => Math.max(1, dto.leaving ?? 1);
+
+/** Сколько бумаг им напечатать. Без выбора — одна, как было всегда. */
+const billsOf = (dto: SettleDto): number => Math.max(1, dto.bills ?? 1);
+
 const settledBy = (game: Game, name: string): Money =>
   sum(game.settled.filter((s) => s.name === name).map((s) => s.amount));
 
@@ -872,21 +878,34 @@ export class TableTimeService {
     const { games, shares } = await this.sharesOf(orderId, dto);
     const total = sum(games.map((g) => g.bill.amount));
     const settled = sum(games.map((g) => g.settledTotal));
+    const leaving = leavingOf(dto);
+    const each = sum(shares.map((s) => money(s.amount)));
     return {
       timeTotal: total.toFixed(2),
       settledTotal: settled.toFixed(2),
       remaining: sum(games.map((g) => g.remaining)).toFixed(2),
-      share: sum(shares.map((s) => money(s.amount))).toFixed(2),
+      // `share` — сколько уходящие платят вместе: столько же, сколько
+      // раньше, когда уходил ровно один.
+      share: each.mul(leaving).toFixed(2),
+      each: each.toFixed(2),
+      leaving,
+      bills: billsOf(dto),
     };
   }
 
   /**
-   * Один уходит раньше, остальные играют дальше.
+   * Кто-то уходит раньше, остальные играют дальше.
    *
-   * Гость получает свой счёт: доля натикавшего и его блюда. Часы не
+   * Уходящий получает свой счёт: доля натикавшего и его блюда. Часы не
    * останавливаются; на стопе главный счёт покажет всё время целиком и
    * отдельной строкой вычтет то, за что гость рассчитался. Так обе бумаги
    * читаются без объяснений, а вместе дают ровно стоимость игры.
+   *
+   * Уходят часто не по одному. Доли всех уходящих считаются здесь от одной
+   * отсечки времени — ушедшие вместе платят поровну, чего не было, пока
+   * кассир звал этот расчёт по разу на человека и часы успевали натикать
+   * между чеками. `bills` говорит, сколько бумаг напечатать: один общий чек
+   * на всех или по чеку каждому.
    */
   async settle(ctx: RequestContext, orderId: string, dto: SettleDto) {
     await this.liveBill(ctx.branchId, orderId);
@@ -894,29 +913,71 @@ export class TableTimeService {
     const lines = dto.lines ?? [];
     if (!shares.length && !lines.length) httpFail(400, 'Рассчитывать пока нечего');
 
+    const leaving = leavingOf(dto);
+    const bills = billsOf(dto);
+    if (bills > leaving) httpFail(400, 'Чеков больше, чем уходящих');
+
     const before = new Set(games.flatMap((g) => g.settled.map((s) => s.orderId))).size;
-    const name = (dto.name?.trim() || dto.payer?.trim() || `Гость ${before + 1}`).slice(0, 50);
-    const { split } = await this.orders.splitOrder(ctx, orderId, { lines }, { name, time: shares });
+    const split: Awaited<ReturnType<OrdersService['splitOrder']>>['split'][] = [];
+    for (let no = 0; no < bills; no++) {
+      // Доли раздаются по чекам поровну; когда не делится, первые чеки
+      // берут по человеку больше.
+      const heads = Math.floor(leaving / bills) + (no < leaving % bills ? 1 : 0);
+      const time = shares.map((s) => ({ ...s, amount: money(s.amount).mul(heads) }));
+      const name = (
+        dto.name?.trim() ||
+        dto.payer?.trim() ||
+        `Гость ${before + no + 1}`
+      ).slice(0, 50);
+      // Блюда идут на первый чек: делить их по уходящим здесь нечем, а
+      // счёт за время обычно и выписывают без них.
+      const only = no === 0 ? lines : [];
+      const made = await this.orders.splitOrder(ctx, orderId, { lines: only }, { name, time });
+      split.push(made.split);
+      await this.journal.recordAfter(ctx, {
+        action: 'table_time.guest_settled',
+        order: { id: made.split.id, orderNumber: made.split.orderNumber },
+        amount: made.split.total,
+        details: {
+          guest: name,
+          parts: dto.parts ?? null,
+          heads,
+          fromOrderId: orderId,
+        },
+      });
+    }
     for (const g of games) {
       if (g.tail.status === 'CLOSED') await this.writeGame(ctx, g.tail);
     }
-    await this.journal.recordAfter(ctx, {
-      action: 'table_time.guest_settled',
-      order: { id: split.id, orderNumber: split.orderNumber },
-      amount: split.total,
-      details: { guest: name, parts: dto.parts ?? null, fromOrderId: orderId },
-    });
+    const guests = await Promise.all(split.map((s) => this.orders.getOrder(ctx, s.id)));
     return {
       source: await this.orders.getOrder(ctx, orderId),
-      guest: await this.orders.getOrder(ctx, split.id),
+      // `guest` — первый из них: касса, не знающая о нескольких чеках, ждёт
+      // именно его и открывает на оплату.
+      guest: guests[0],
+      guests,
     };
   }
 
-  /** Доля уходящего в каждой игре счёта. */
+  /**
+   * Доля уходящих в каждой игре счёта — на одного человека.
+   *
+   * Уходить могут сразу несколько: считаем их доли от одной отсечки времени,
+   * иначе второй платит больше первого просто потому, что кассир печатал
+   * первый чек, а часы шли (Расул, 21 дек 2026). Сколько из этих долей
+   * сложить в один чек, решает `settle`.
+   */
   private async sharesOf(orderId: string, dto: SettleDto) {
     const payer = dto.payer?.trim();
     if (!!dto.parts === !!payer) {
       httpFail(400, 'Укажите, на сколько человек делим время, или кто из игроков уходит');
+    }
+    const leaving = leavingOf(dto);
+    if (dto.parts && leaving > dto.parts) {
+      httpFail(400, 'Уходит больше людей, чем играет');
+    }
+    if (payer && leaving > 1) {
+      httpFail(400, 'По партиям рассчитывается один игрок');
     }
     const games = await this.gamesOf(orderId);
     const shares: TimeLine[] = [];
@@ -1127,6 +1188,13 @@ export class TableTimeService {
       timeTotal: sum(games.map((g) => g.bill.amount)).toFixed(2),
       settledTotal: sum(games.map((g) => g.settledTotal)).toFixed(2),
       timeDue: sum(games.map((g) => g.remaining)).toFixed(2),
+      // Сколько человек село играть — его спрашивают на старте игры. Касса
+      // вычитает отсюда уже рассчитавшихся и сама знает, на сколько делить
+      // время дальше, чтобы кассир не держал это в голове.
+      guests: games.reduce<number | null>(
+        (most, g) => (g.tail.guestsCount && g.tail.guestsCount > (most ?? 0) ? g.tail.guestsCount : most),
+        null,
+      ),
     };
   }
 
