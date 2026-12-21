@@ -56,7 +56,7 @@ describe('доля официанта в услугах', () => {
       .expect(201);
     await fixture.prisma.order.update({
       where: { id: order.body.id },
-      data: { orderStatus: 'CLOSED', closedAt: new Date() },
+      data: { orderStatus: 'CLOSED', closedAt: new Date(), servedBy: world.waiterCtx.userId },
     });
     return { id: order.body.id as string, total };
   };
@@ -118,6 +118,49 @@ describe('доля официанта в услугах', () => {
     // А новый считается уже по новой.
     await settledOrder(2);
     expect((await earnings()).today.serviceCharge).toBe('4.50');
+  });
+
+  /// #172: правило одно с отчётом «Бонусы» в кабинете — счёт того, кто
+  /// обслужил. Раньше сюда шли все столы зоны, и за один счёт получали двое.
+  it('стол мой, а обслужил другой — заработок не мой', async () => {
+    await service('Обслуживание', 10, 50);
+    const mine = await settledOrder(10);
+    const theirs = await settledOrder(10);
+    await fixture.prisma.order.update({ where: { id: mine.id }, data: { servedBy: world.waiterCtx.userId } });
+    await fixture.prisma.order.update({ where: { id: theirs.id }, data: { servedBy: world.cashierCtx.userId } });
+
+    const money = await earnings();
+    expect(money.today).toMatchObject({ orders: 1, serviceCharge: '5.00' });
+  });
+
+  it('списанное и возвращённое — не заработок', async () => {
+    await service('Обслуживание', 10, 50);
+    const o = await settledOrder(10); // 100 + 10 обслуживания
+    await fixture.prisma.order.update({
+      where: { id: o.id },
+      data: { servedBy: world.waiterCtx.userId, writeOffAmount: 55 },
+    });
+    expect((await earnings()).today.serviceCharge).toBe('2.50');
+
+    // И 11 вернули: заплачено 44 из 110 — 0,4 от пяти.
+    const paid = await fixture.prisma.orderPayment.findFirstOrThrow({ where: { orderId: o.id } });
+    const { id: _, ...copy } = paid;
+    await fixture.prisma.orderPayment.create({
+      data: { ...copy, clientRequestId: undefined, amount: 11, refundOf: paid.id } as never,
+    });
+    expect((await earnings()).today.serviceCharge).toBe('2.00');
+  });
+
+  it('вчерашний счёт — в «за всё время», но не в «сегодня»', async () => {
+    await service('Обслуживание', 10, 50);
+    const o = await settledOrder(10);
+    await fixture.prisma.order.update({
+      where: { id: o.id },
+      data: { servedBy: world.waiterCtx.userId, createdAt: new Date(Date.now() - 36 * 3_600_000) },
+    });
+    const money = await earnings();
+    expect(money.today).toMatchObject({ orders: 0, serviceCharge: '0.00' });
+    expect(money.allTime).toMatchObject({ orders: 1, serviceCharge: '5.00' });
   });
 
   it('незакрытый заказ ещё никому не заплатил', async () => {

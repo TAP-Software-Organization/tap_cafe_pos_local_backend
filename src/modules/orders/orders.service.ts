@@ -6,6 +6,7 @@ import { OrderStatus, Prisma, type ServiceCharge } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { hasPermission } from '../../common/guards/permission.guard';
+import { PAID_PART_SQL, REFUNDS_JOIN_SQL } from './waiter-share';
 import { money, round2, sumMoney, ZERO } from '../../common/utils/money';
 import { imageUrl } from '../../common/utils/image-url';
 import { isBillable, orderItemStatus } from './order-item-status';
@@ -583,75 +584,55 @@ export class OrdersService {
     };
   }
 
-  /// What the waiter has earned in service charge.
+  /// «Мой заработок»: доля официанта от услуг на его заказах (#172).
   ///
-  /// The branch adds a percentage to every bill, and that is the money the
-  /// floor takes home — there is no separate tip field. Only settled orders
-  /// count: an order still running has not paid anybody yet.
+  /// Правило одно с отчётом «Бонусы» в кабинете (сервер:
+  /// bonus-report.service.ts), иначе официант и хозяин назовут разные суммы:
+  /// - только закрытые счета — открытый ещё никому не заплатил;
+  /// - пропорционально тому, что гость заплатил: списанное и возвращённое
+  ///   не заработок (PAID_PART_SQL);
+  /// - заказ — того, кто его обслужил, иначе того, кто открыл. Раньше сюда
+  ///   шли все столы зоны, и двое на одном столе получали за один счёт оба;
+  /// - день заказа — день, когда его открыли, по часам филиала.
   ///
-  /// Summed on the server because the history screen is paged; adding up the
-  /// page in hand would report a fraction of a shift and look like the truth.
+  /// Доля берётся из снимка в строке заказа, а не из справочника: кафе,
+  /// поменявшее процент сегодня, не переписывает выплаты за прошлый месяц.
+  /// Время стола — тоже услуга, но доли у него нет, и сюда оно не попадает.
+  ///
+  /// Старая колонка tax_total складывается как есть: до переезда на услуги
+  /// (1 дек 2026) процент за обслуживание целиком считался деньгами зала, и
+  /// доли у него не было. В «Бонусы» кабинета эти заказы не идут.
+  ///
+  /// Кассир и администратор видят весь филиал. Считает сервер: история в
+  /// приложении листается страницами, и сумма страницы — не сумма смены.
   async earnings(ctx: RequestContext) {
-    const scope = await this.waiterScope(ctx);
-    const settled = { ...scope, branchId: ctx.branchId, orderStatus: 'CLOSED' as const };
+    const mine = (await this.isWaiterRole(ctx.roleId))
+      ? Prisma.sql`AND COALESCE(o.served_by, o.created_by) = ${ctx.userId}::uuid`
+      : Prisma.empty;
+    const today = await this.startOfBranchDay(ctx.branchId);
+    const rows = await this.prisma.$queryRaw<
+      { today: boolean; orders: number; earned: Prisma.Decimal; turnover: Prisma.Decimal }[]
+    >`
+      SELECT o.created_at >= ${today} AS today,
+             COUNT(*)::int AS orders,
+             COALESCE(SUM(ROUND(o.tax_total * ${PAID_PART_SQL}, 2) + COALESCE(sc.share, 0)), 0) AS earned,
+             COALESCE(SUM(o.total), 0) AS turnover
+      FROM orders o
+      ${REFUNDS_JOIN_SQL}
+      LEFT JOIN LATERAL (
+        SELECT SUM(ROUND(c.total * c.staff_share_percent / 100 * ${PAID_PART_SQL}, 2)) AS share
+        FROM order_service_charges c
+        WHERE c.order_id = o.id AND c.direction = 'CHARGE' AND c.staff_share_percent > 0
+      ) sc ON true
+      WHERE o.branch_id = ${ctx.branchId}::uuid AND o.order_status = 'CLOSED' ${mine}
+      GROUP BY 1`;
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-
-    // Доля персонала (Расул, 17 дек 2026): официанту идёт не всякая наценка,
-    // а та её часть, которую кафе назначило персоналу. До этого складывались
-    // все наценки подряд — в бильярдной это значило, что официанту
-    // засчитывали всю стоимость партий: время стола тоже услуга. Платить по
-    // такой цифре было нельзя.
-    //
-    // Доля берётся из снимка в строке заказа, а не из справочника: кафе,
-    // поменявшее процент сегодня, не переписывает выплаты за прошлый месяц.
-    const servicesOf = async (where: Prisma.OrderWhereInput) => {
-      const rows = await this.prisma.orderServiceCharge.findMany({
-        where: { order: where, direction: 'CHARGE', staffSharePercent: { gt: 0 } },
-        select: { total: true, staffSharePercent: true },
-      });
-      return rows.reduce(
-        (sum, row) => sum.add(round2(money(row.total).mul(row.staffSharePercent).div(100))),
-        ZERO,
-      );
-    };
-
-    const todayWhere = { ...settled, closedAt: { gte: startOfToday } };
-    const [allTime, today, allTimeServices, todayServices] = await Promise.all([
-      this.prisma.order.aggregate({
-        where: settled,
-        _sum: { taxTotal: true, total: true },
-        _count: true,
-      }),
-      this.prisma.order.aggregate({
-        where: todayWhere,
-        _sum: { taxTotal: true, total: true },
-        _count: true,
-      }),
-      servicesOf(settled),
-      servicesOf(todayWhere),
-    ]);
-
-    const shape = (
-      agg: {
-        _sum: { taxTotal: Prisma.Decimal | null; total: Prisma.Decimal | null };
-        _count: number;
-      },
-      services: Prisma.Decimal,
-    ) => ({
-      orders: agg._count,
-      // Старая колонка заказа складывается как есть: до переезда на услуги
-      // процент за обслуживание целиком считался деньгами зала, и доли у
-      // него не было.
-      serviceCharge: (agg._sum.taxTotal ?? ZERO).add(services).toFixed(2),
-      turnover: (agg._sum.total ?? ZERO).toFixed(2),
+    const shape = (part: typeof rows) => ({
+      orders: part.reduce((n, r) => n + r.orders, 0),
+      serviceCharge: sumMoney(part.map((r) => r.earned)).toFixed(2),
+      turnover: sumMoney(part.map((r) => r.turnover)).toFixed(2),
     });
-
-    return {
-      today: shape(today, todayServices),
-      allTime: shape(allTime, allTimeServices),
-    };
+    return { today: shape(rows.filter((r) => r.today)), allTime: shape(rows) };
   }
 
   async listPendingOrders(ctx: RequestContext, query: PendingOrderQueryDto = {}) {
