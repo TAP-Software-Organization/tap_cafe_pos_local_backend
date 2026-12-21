@@ -138,7 +138,7 @@ describe('доля официанта в услугах', () => {
     const o = await settledOrder(10); // 100 + 10 обслуживания
     await fixture.prisma.order.update({
       where: { id: o.id },
-      data: { servedBy: world.waiterCtx.userId, writeOffAmount: 55 },
+      data: { writeOffAmount: 55, amountPaid: 55 },
     });
     expect((await earnings()).today.serviceCharge).toBe('2.50');
 
@@ -148,6 +148,7 @@ describe('доля официанта в услугах', () => {
     await fixture.prisma.orderPayment.create({
       data: { ...copy, clientRequestId: undefined, amount: 11, refundOf: paid.id } as never,
     });
+    await fixture.prisma.order.update({ where: { id: o.id }, data: { amountPaid: 44 } });
     expect((await earnings()).today.serviceCharge).toBe('2.00');
   });
 
