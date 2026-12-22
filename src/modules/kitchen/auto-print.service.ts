@@ -55,6 +55,35 @@ export function heldUntil(
   return now < due ? new Date(due) : null;
 }
 
+/// Сколько бокс ещё пытается допечатать чек, который не вышел.
+///
+/// Lounge Bar, 22 дек 2026: заказ №139 вчера ушёл на кухню, чек на принтер
+/// Sushi не вышел, блюдо всё равно приготовили, а заказ так и остался
+/// открытым. Бокс пытался допечатать строку всю ночь, и на следующий день,
+/// когда принтер ответил, кухня получила вчерашний заказ. Через шесть часов
+/// чек уже не новость для кухни, а путаница: его больше не печатаем.
+/// KITCHEN_REPRINT_HOURS двигает окно; читается при каждом вызове.
+export function reprintWindowMs(): number {
+  return Number(process.env.KITCHEN_REPRINT_HOURS ?? 6) * 3_600_000;
+}
+
+/// Строка, которую кухня ещё не видела и которую есть смысл печатать.
+///
+/// Кроме «не напечатана, принята, не снята»: кухня её ещё не трогала
+/// (повар, начавший блюдо по экрану, бумага уже ни к чему) и она не старше
+/// окна. Окно считается от времени заказа «ко времени», если оно есть:
+/// предзаказ на завтра заводят сегодня, и он должен выйти завтра.
+export function printableLine(
+  line: { printedAt: Date | null; lockedAt: Date | null; cancelledAt: Date | null; kitchenStatus: string; createdAt: Date },
+  order: { scheduledFor?: Date | null },
+  now = Date.now(),
+): boolean {
+  if (line.printedAt || !line.lockedAt || line.cancelledAt) return false;
+  if (line.kitchenStatus !== 'PENDING') return false;
+  const from = Math.max(line.createdAt.getTime(), order.scheduledFor ? order.scheduledFor.getTime() - scheduledLeadMs() : 0);
+  return now - from <= reprintWindowMs();
+}
+
 /// A held order is looked at again at least this often, so a timer never has
 /// to span days (setTimeout overflows past 24.8 of them).
 const HELD_RECHECK_MS = 3_600_000;
@@ -197,6 +226,8 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
         },
       },
     });
+    // Кухня уже взялась за строку или чек давно устарел — не печатаем (см. printableLine).
+    if (order) order.items = order.items.filter((i) => printableLine(i, order));
 
     // Nothing to do for an order that was cancelled, closed, or whose items
     // were all printed by an earlier run.
@@ -368,7 +399,13 @@ export class AutoPrintService implements OnModuleInit, OnModuleDestroy {
         // Items still waiting on a waiter are not stranded tickets; without
         // the lockedAt clause the sweep would re-pick them every two minutes
         // for as long as the guest's addition sat unaccepted.
-        items: { some: { printedAt: null, lockedAt: { not: null } } },
+        items: {
+          some: {
+            printedAt: null, lockedAt: { not: null }, cancelledAt: null, kitchenStatus: 'PENDING',
+            // Грубо по времени строки; точно — printableLine в flush (предзаказы).
+            OR: [{ createdAt: { gte: new Date(Date.now() - reprintWindowMs()) } }, { order: { scheduledFor: { not: null } } }],
+          },
+        },
       },
       select: { id: true },
     });
