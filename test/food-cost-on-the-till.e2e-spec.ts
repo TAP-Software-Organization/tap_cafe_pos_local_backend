@@ -146,4 +146,31 @@ describe('фудкост блюда для кассы', () => {
   /// Право на эту ручку проверяет stock-needs-stock-rights.spec: он
   /// перебирает все методы контроллера и падает, если складскую цифру
   /// открыли по menu.manage.
+
+
+  /// Выключенное блюдо тоже стоит денег, и выключают его как раз тогда, когда
+  /// решают, что с ним делать (Расул, 21 дек 2026).
+  it('у выключенного блюда фудкост виден', async () => {
+    const meat = await product('Meat');
+    await arrival(meat, 1000, 50);
+    await recipeLine('DISH', world.dishId, meat, 100);
+    await fixture.prisma.dish.update({
+      where: { id: world.dishId },
+      data: { isActive: false },
+    });
+
+    const dish = (await costs()).find((r) => r.id === world.dishId)!;
+    expect(dish.hasTechCard).toBe(true);
+    expect(Number(dish.foodCostPercent)).toBe(50);
+  });
+
+  /// А удалённого блюда в меню уже нет — и в списке ему не место.
+  it('удалённое блюдо в список не попадает', async () => {
+    await fixture.prisma.dish.update({
+      where: { id: world.dishId },
+      data: { deletedAt: new Date() },
+    });
+
+    expect((await costs()).find((r) => r.id === world.dishId)).toBeUndefined();
+  });
 });

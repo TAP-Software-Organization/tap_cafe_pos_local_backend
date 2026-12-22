@@ -190,7 +190,7 @@ describe('kitchen screen instead of paper', () => {
 
       expect(grillPrinter.printedText).toBe('');
       // Раздача — без экрана, ей бумага как всегда.
-      expect(passPrinter.printedText).toContain('2 Латте');
+      expect(passPrinter.printedText).toMatch(/│ Латте +│ +2 │/);
       const lines = await queue({ stationId: world.stationId });
       expect(lines).toHaveLength(1);
       // Строка считается выданной кухне: повторных попыток печати не будет.
@@ -209,7 +209,7 @@ describe('kitchen screen instead of paper', () => {
 
       const slip = passPrinter.printedText;
       expect(slip).toContain('К ПОДАЧЕ');
-      expect(slip).toContain('2 Латте');
+      expect(slip).toMatch(/│ Латте +│ +2 │/);
       expect(slip).toContain('Готово: Grill');
       expect(slip).toMatch(/Стол: /);
       expect(grillPrinter.printedText).toBe('');
@@ -237,8 +237,8 @@ describe('kitchen screen instead of paper', () => {
       for (const item of items) await setStatus(item.id, 'READY');
       expect(await kitchen.flushServeSlips()).toBe(1);
       await waitFor(() => passPrinter.printedText.includes('К ПОДАЧЕ'));
-      expect(passPrinter.printedText).toContain('1 Латте');
-      expect(passPrinter.printedText).toContain('3 Эспрессо');
+      expect(passPrinter.printedText).toMatch(/│ Латте +│ +1 │/);
+      expect(passPrinter.printedText).toMatch(/│ Эспрессо +│ +3 │/);
       expect(passPrinter.printedText.split('К ПОДАЧЕ').length - 1).toBe(1);
       expect(passPrinter.printedText).toContain('С СОБОЙ');
     });
@@ -252,7 +252,7 @@ describe('kitchen screen instead of paper', () => {
       await setStatus(await lineOf(orderId), 'READY');
       expect(await kitchen.flushServeSlips()).toBe(1);
       await waitFor(() => grillPrinter.printedText.includes('К ПОДАЧЕ'));
-      expect(grillPrinter.printedText).toContain('2 Латте');
+      expect(grillPrinter.printedText).toMatch(/│ Латте +│ +2 │/);
     });
 
     it('follows a screen that switches to another station', async () => {
@@ -269,7 +269,7 @@ describe('kitchen screen instead of paper', () => {
   describe('a station with no screen', () => {
     it('prints as it always did, and «ready» prints no slip', async () => {
       const orderId = await place();
-      expect(grillPrinter.printedText).toContain('2 Латте');
+      expect(grillPrinter.printedText).toMatch(/│ Латте +│ +2 │/);
       passPrinter.reset();
       grillPrinter.reset();
 
@@ -286,7 +286,7 @@ describe('kitchen screen instead of paper', () => {
       });
       await screenOn(world.stationId);
       const orderId = await place();
-      expect(grillPrinter.printedText).toContain('2 Латте');
+      expect(grillPrinter.printedText).toMatch(/│ Латте +│ +2 │/);
       passPrinter.reset();
 
       await setStatus(await lineOf(orderId), 'READY');
@@ -302,7 +302,7 @@ describe('kitchen screen instead of paper', () => {
       await waitFor(() => !screens.isLive(world.stationId));
 
       await place();
-      expect(grillPrinter.printedText).toContain('2 Латте');
+      expect(grillPrinter.printedText).toMatch(/│ Латте +│ +2 │/);
     });
 
     it('puts on paper what the screen had not taken yet', async () => {
@@ -314,9 +314,9 @@ describe('kitchen screen instead of paper', () => {
 
       screens.graceMs = 50;
       socket.disconnect();
-      await waitFor(() => grillPrinter.printedText.includes('2 Латте'));
+      await waitFor(() => /│ Латте +│ +2 │/.test(grillPrinter.printedText));
       // Взятое поваром кухня уже знает — его не печатаем.
-      expect(grillPrinter.printedText).not.toContain('4 Латте');
+      expect(grillPrinter.printedText).not.toMatch(/│ Латте +│ +4 │/);
       expect(waiting).toBeDefined();
     });
 

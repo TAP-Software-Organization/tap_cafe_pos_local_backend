@@ -638,9 +638,60 @@ export class MenuService {
       .findMany({ where: { branchId: ctx.branchId } });
   }
 
-  createExtra(ctx: RequestContext, dto: CreateExtraDto) {
-    return this.prisma.extra
-      .create({ data: { branchId: ctx.branchId, ...dto } });
+  /**
+   * Дополнение — такая же порция со склада, как блюдо.
+   *
+   * Шот сиропа, кусок сыра, вторая котлета: за каждым стоят продукты, и
+   * проданное без техкарты не списывается никогда. Полка расходится с того
+   * дня, как дополнение завели, и узнают об этом на инвентаризации (Расул,
+   * 21 дек 2026: «дополнение без техкарты тоже нельзя было создать»).
+   *
+   * Правило то же, что у блюда, и ровно там же: где филиал ведёт склад —
+   * карта обязательна; где не ведёт — дополнение живёт и без неё.
+   */
+  async createExtra(ctx: RequestContext, dto: CreateExtraDto) {
+    const { recipe, ...fields } = dto;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: ctx.branchId },
+      select: { stockEnabled: true },
+    });
+    if (branch?.stockEnabled === true && !recipe?.length) {
+      throw new BadRequestException(
+        'Этот филиал ведёт склад: у дополнения должна быть техкарта. ' +
+          'Укажите, что одна порция снимает с полки, или выключите склад в настройках филиала',
+      );
+    }
+    if (recipe?.length) await this.catalog.assertLinesUsable(ctx.branchId, recipe);
+
+    const extra = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.extra.create({
+        data: { branchId: ctx.branchId, ...fields },
+      });
+      const nets = recipe?.length
+        ? await this.catalog.netsFor(tx, ctx.branchId, 'EXTRA', null, recipe)
+        : new Map();
+      const types: Map<string, string[]> = recipe?.length
+        ? await this.catalog.orderTypesFor(tx, ctx.branchId, 'EXTRA', null, recipe)
+        : new Map();
+      for (const line of recipe ?? []) {
+        await tx.stockRecipeLine.create({
+          data: {
+            branchId: ctx.branchId,
+            ownerKind: 'EXTRA',
+            ownerId: created.id,
+            productId: line.productId,
+            grossQty: line.grossQty,
+            netQty: nets.get(line.productId) ?? null,
+            ...orderTypesData(types.get(line.productId) ?? []),
+          },
+        });
+      }
+      return created;
+    });
+
+    // Новое дополнение меняет то, что филиал ещё может приготовить.
+    this.availability.invalidate(ctx.branchId);
+    return extra;
   }
 
   async updateExtra(ctx: RequestContext, id: string, dto: UpdateExtraDto) {

@@ -324,3 +324,85 @@ describe('a dish may not be created without a tech card', () => {
     });
   });
 });
+
+/**
+ * Дополнение списывает со склада ровно так же, как блюдо.
+ *
+ * Шот сиропа, кусок сыра, вторая котлета: за каждым стоят продукты. Созданное
+ * без карты продаётся и не списывается никогда — полка расходится с того дня,
+ * как дополнение завели, и узнают об этом на инвентаризации (Расул, 21 дек
+ * 2026).
+ */
+describe('дополнение тоже не создать без техкарты', () => {
+  const fixture = new AppFixture();
+  let world: TestWorld;
+  let ingredientId: string;
+  let token: string;
+
+  beforeAll(() => fixture.start());
+  afterAll(() => fixture.stop());
+
+  beforeEach(async () => {
+    await fixture.reset();
+    world = await buildWorld(fixture.prisma);
+    ingredientId = await fixture.anIngredient(world.cashierCtx);
+    token = fixture.tokenFor(world.cashierCtx);
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { stockEnabled: true },
+    });
+  });
+
+  const create = (body: Record<string, unknown>) =>
+    request(fixture.app.getHttpServer())
+      .post('/menu/extras')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ nameEn: 'Extra cheese', priceDelta: 5, ...body });
+
+  it('без карты — отказ, и дополнения не остаётся', async () => {
+    await create({}).expect(400);
+
+    expect(
+      await fixture.prisma.extra.count({
+        where: { branchId: world.branchId, nameEn: 'Extra cheese' },
+      }),
+    ).toBe(0);
+  });
+
+  it('пустая карта — тот же отказ', async () => {
+    await create({ recipe: [] }).expect(400);
+  });
+
+  it('с картой создаётся, и карта записана на него', async () => {
+    const res = await create({
+      recipe: [{ productId: ingredientId, grossQty: 20 }],
+    }).expect(201);
+
+    const lines = await fixture.prisma.stockRecipeLine.findMany({
+      where: { ownerKind: 'EXTRA', ownerId: res.body.id },
+    });
+    expect(lines).toHaveLength(1);
+    expect(Number(lines[0].grossQty)).toBe(20);
+  });
+
+  it('продукт, которого у филиала нет, не принимается', async () => {
+    await create({
+      recipe: [{ productId: randomUUID(), grossQty: 10 }],
+    }).expect(400);
+
+    expect(
+      await fixture.prisma.extra.count({
+        where: { branchId: world.branchId, nameEn: 'Extra cheese' },
+      }),
+    ).toBe(0);
+  });
+
+  it('филиал без склада заводит дополнение и без карты', async () => {
+    await fixture.prisma.branch.update({
+      where: { id: world.branchId },
+      data: { stockEnabled: false },
+    });
+
+    await create({}).expect(201);
+  });
+});

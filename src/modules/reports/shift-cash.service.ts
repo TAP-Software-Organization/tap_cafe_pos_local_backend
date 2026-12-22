@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { ShiftReportService } from '../shifts/shift-report.service';
 import { PrismaService } from '../../common/prisma/prisma.service';
 
 import { paymentsNetOfFee, periodOut, type Period } from './sales-reports.service';
@@ -122,13 +123,30 @@ export interface CashFigures {
 
 @Injectable()
 export class ShiftCashService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    /// Продажи смены считает та же служба, что печатает бумагу при закрытии:
+    /// экран и лента обязаны показывать одно и то же (Расул, 21 дек 2026).
+    private readonly reports: ShiftReportService,
+  ) {}
 
   /** The shifts that opened in the period, or the ones named «по сменам», with their money. */
   async report(branchId: string, p: Period) {
     const shifts = await this.shiftRows(this.prisma, branchId, p);
-    const figures = await shiftFigures(this.prisma, shifts);
-    const rows = shifts.map((s) => ({ ...head(s), ...figures.get(s.id)!.money, explanations: figures.get(s.id)!.explanations }));
+    const [figures, sales] = await Promise.all([
+      shiftFigures(this.prisma, shifts),
+      // Что продали: блюда, время столов, обслуживание, скидки, отмены — те
+      // же строки, что выходят на ленте при закрытии смены.
+      this.reports.salesFor(
+        shifts.map((s) => ({ id: s.id, branchId, openedAt: s.openedAt, closedAt: s.closedAt }) as never),
+      ),
+    ]);
+    const rows = shifts.map((s) => ({
+      ...head(s),
+      ...figures.get(s.id)!.money,
+      sales: sales.get(s.id)!,
+      explanations: figures.get(s.id)!.explanations,
+    }));
 
     // Day totals: a shift counts on the working day it opened on.
     const days = new Map<string, typeof rows>();

@@ -225,4 +225,34 @@ describe('auto-printing kitchen tickets', () => {
     // What did not happen is the printing, and the line still says so.
     expect(order.items[0].printedAt).toBeNull();
   });
+
+  describe('чек, который не вышел вовремя (Lounge Bar, 22 дек 2026)', () => {
+    /// Заказ ушёл на кухню, а бумага — нет: строка не напечатана.
+    async function missedLine(patch: Record<string, unknown>) {
+      const orderId = await openOrder();
+      await settled(orderId);
+      const [line] = (await reload(orderId)).items;
+      await fixture.prisma.orderItem.update({ where: { id: line.id }, data: { printedAt: null, ...patch } });
+      return { orderId, lineId: line.id };
+    }
+    const printedAt = async (id: string) => (await fixture.prisma.orderItem.findUniqueOrThrow({ where: { id } })).printedAt;
+
+    it('допечатывает строку, которая не вышла час назад', async () => {
+      const { orderId, lineId } = await missedLine({ createdAt: new Date(Date.now() - 3_600_000) });
+      await autoPrint.flush(orderId);
+      expect(await printedAt(lineId)).not.toBeNull();
+    });
+
+    it('вчерашнюю строку больше не печатает', async () => {
+      const { orderId, lineId } = await missedLine({ createdAt: new Date(Date.now() - 20 * 3_600_000) });
+      await autoPrint.flush(orderId);
+      expect(await printedAt(lineId)).toBeNull();
+    });
+
+    it('не печатает то, что повар уже начал по экрану', async () => {
+      const { orderId, lineId } = await missedLine({ kitchenStatus: 'COOKING', kitchenStartedAt: new Date() });
+      await autoPrint.flush(orderId);
+      expect(await printedAt(lineId)).toBeNull();
+    });
+  });
 });

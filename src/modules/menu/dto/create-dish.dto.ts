@@ -38,6 +38,14 @@ export class CreateDishDto {
   @MaxLength(250)
   nameTm?: string;
 
+  /// Турецкий. Колонка в базе была с самого начала, а принять её было
+  /// неоткуда: в карточке блюда не было поля (Расул, 21 дек 2026).
+  @ApiPropertyOptional({ maxLength: 250 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  nameTr?: string;
+
   @ApiProperty({ minimum: 0 })
   @IsNumber()
   @Min(0)

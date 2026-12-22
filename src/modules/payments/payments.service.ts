@@ -162,6 +162,7 @@ export class PaymentsService {
     // table is checked for live orders.
     if (settled?.closedNow) {
       await this.tables.releaseIfNoActiveOrders(settled.tableId);
+      await this.orders.closeIfGuestsSettled(ctx, orderId);
     }
 
     const updated = await this.findOwnedOrder(orderId, ctx.branchId);
@@ -571,18 +572,17 @@ export class PaymentsService {
 
     const shortfall = round2(money(order.total).sub(order.amountPaid));
     const isShort = shortfall.gt(0);
-    const reason = dto.writeOffReason?.trim();
+    // Платить нечего — списывать нечего: причину не пишем, иначе в книгах
+    // появился бы убыток, которого не было. Но и не отказываем: счёт, где
+    // после расчёта гостей остался ноль, касса умеет закрыть только через
+    // «Закрыть без оплаты», а там причина обязательна (21 дек 2026).
+    const reason = isShort ? dto.writeOffReason?.trim() : undefined;
 
     if (isShort && !reason) {
       httpFail(
         400,
         `This bill is ${shortfall.toFixed(2)} short — say why it is being written off`,
       );
-    }
-    if (!isShort && reason) {
-      // Nothing is owed, so there is nothing to write off. Recording a reason
-      // anyway would put a phantom loss in the books.
-      httpFail(400, 'This bill is paid in full — there is nothing to write off');
     }
 
     const closed = await this.prisma.$transaction(async (tx) => {
@@ -621,6 +621,7 @@ export class PaymentsService {
     // stock (card #112).
     await this.stock.deductForOrder(this.prisma, orderId);
     await this.tables.releaseIfNoActiveOrders(order.tableId);
+    await this.orders.closeIfGuestsSettled(ctx, orderId);
     const decorated = withCourierDue(closed, await this.feeToCafe(closed));
     await this.orders.notifyOrderChanged(decorated, 'ORDER_UPDATED', decorated);
     return decorated;
