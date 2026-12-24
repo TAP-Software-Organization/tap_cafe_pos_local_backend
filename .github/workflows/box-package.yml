@@ -5,6 +5,10 @@
 name: Box package
 
 on:
+  # Пуш в build/** собирает пакет по SSH: с LTE сайт и API GitHub закрыты, кнопку
+  # «Run workflow» не нажать (как у кассы, 24 дек 2026). Обычные пуши не собирают.
+  push:
+    branches: ['build/**']
   # Push-запуск выключен 8 Dec 2026: минуты GitHub Actions на исходе, пакет собираем вручную (workflow_dispatch).
   pull_request:
     paths: ['ops/windows/**', '.github/workflows/box-package.yml']
