@@ -276,6 +276,28 @@ cloud's alone, and `HELD_TABLES` keeps them from older boxes.
   offline edit of the template.
 - `accounting_events` (who changed what) is each side's own journal and does not sync.
 
+### R12 — Halls and tables: deleted by a mark, and the floor belongs to the box
+
+(25 Dec 2026, migration `20261225100000_halls_order_and_soft_delete`.)
+
+- **A hall or a table is never hard-deleted.** Orders, bookings and reports point at it, and the
+  cascade used to blank `orders.table_id` on both sides. Delete = `deleted_at` (a hall also gets
+  `is_active = false`, for readers that do not know the mark), refused while a live bill, running
+  time or a coming booking is on the table. Every list filters `deleted_at`; the one exception is a
+  table with a live bill, deleted on the other side while the link was down — it stays visible until
+  the bill is closed.
+- **A box below the migration gets a DELETE instead of the mark** (`HELD_DELETES` in
+  `box-schema.ts`): stripping `deleted_at` and sending the rest would bring the table back there.
+  Its snapshot and `/sync/rows` leave such rows out. After it upgrades, the catch-up sends the rows
+  again with the mark.
+- **`tables.status` and `tables.parent_table_id` are the box's** — it is the one that seats people.
+  A cabinet edit rewrites whole rows with the state the cloud last saw, so the box keeps its own
+  (`keepBoxFloor`). The cloud's one word about it — FREE, not joined, after it closed the last order
+  (`releaseTableIfIdle`) — is taken when nobody is at the table on the box either.
+- **Order = `sort_order`, then the natural name, then `id`**, on both sides alike (`floor-lists.ts`
+  on the box, `libs/common/src/utils/floor.ts` in the cloud: change both). Zero is an ordinary place,
+  not «unplaced». Reordering writes only the rows whose place changed.
+
 ---
 
 ## 3. Engineering work that makes the rules true

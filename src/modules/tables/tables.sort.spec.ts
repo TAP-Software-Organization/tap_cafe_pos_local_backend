@@ -52,8 +52,8 @@ describe('compareNatural', () => {
     // Two tables may legitimately share a name across halls. Without the id
     // tiebreak Postgres heap order decides, and an UPDATE reshuffles the list.
     const duplicates = [
-      { id: 'b', name: 'Table 1' },
-      { id: 'a', name: 'Table 1' },
+      { id: 'b', name: 'Table 1', sortOrder: 0 },
+      { id: 'a', name: 'Table 1', sortOrder: 0 },
     ];
     expect(inPlaceOrder(duplicates).map((r) => r.id)).toEqual(['a', 'b']);
     expect(inPlaceOrder(inPlaceOrder(duplicates)).map((r) => r.id)).toEqual(['a', 'b']);

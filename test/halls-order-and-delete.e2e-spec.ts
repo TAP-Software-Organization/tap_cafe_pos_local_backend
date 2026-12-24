@@ -173,7 +173,7 @@ describe('порядок и удаление залов и столов', () => 
         data: { branchId: world.branchId, tableId: world.otherTableId },
       });
       expect((await call('delete', `/tables/tables/${world.otherTableId}`).expect(409)).body.message).toContain('время');
-      await fixture.prisma.tableSession.update({ where: { id: game.id }, data: { status: 'CLOSED', closedAt: new Date() } });
+      await fixture.prisma.tableSession.update({ where: { id: game.id }, data: { status: 'CLOSED', endedAt: new Date() } });
 
       const booking = await fixture.prisma.reservation.create({
         data: {
@@ -217,10 +217,10 @@ describe('порядок и удаление залов и столов', () => 
         rowPk: JSON.stringify({ id }),
         op: 'UPDATE',
         payload: { ...row, ...over },
-        rowVersion: 99n,
+        rowVersion: 99,
         origin: 'remote',
         occurredAt: new Date(Date.now() + 60_000),
-      } as OutboxEntry;
+      };
       await fixture.app.get(SyncEngineService).apply([e]);
     };
     const row = (id: string) => fixture.prisma.diningTable.findUniqueOrThrow({ where: { id } });
@@ -278,7 +278,7 @@ describe('порядок и удаление залов и столов', () => 
           rowPk: JSON.stringify({ id }),
           op: 'DELETE',
           payload: null,
-          rowVersion: 99n,
+          rowVersion: 99,
           origin: 'remote',
           occurredAt: new Date(Date.now() + 60_000),
         } as unknown as OutboxEntry,
