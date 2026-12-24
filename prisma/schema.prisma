@@ -585,6 +585,10 @@ model Hall {
   branchId String  @map("branch_id") @db.Uuid
   name     String  @db.VarChar(50)
   isActive Boolean @default(true) @map("is_active")
+  /// Место в списке, поставленное перетаскиванием; при равных — по имени.
+  sortOrder Int       @default(0) @map("sort_order")
+  /// Зал удалён: его нет ни в одном списке, а строка осталась для истории.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(6)
 
   branch Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
   tables DiningTable[]
@@ -606,6 +610,9 @@ model DiningTable {
   /// created for the table; auto-cleared to FREE when the last active order
   /// closes/cancels. Waiters can override manually (RESERVED).
   status        TableStatus @default(FREE)
+  /// Стол удалён: его нет ни в одном списке, а строка осталась — на неё
+  /// ссылаются старые заказы, брони и отчёты.
+  deletedAt     DateTime?   @map("deleted_at") @db.Timestamptz(6)
 
   hall              Hall                    @relation(fields: [hallId], references: [id], onDelete: Cascade)
   parentTable       DiningTable?            @relation("TableParent", fields: [parentTableId], references: [id], onDelete: SetNull)

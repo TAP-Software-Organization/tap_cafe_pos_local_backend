@@ -8,6 +8,7 @@ import { OrderJournalService } from '../order-journal/order-journal.service';
 import { publicOrderNumber } from '../../common/utils/public-order-number';
 import { guestBillTail, OrdersService, type TimeLine } from '../orders/orders.service';
 import { TablesService } from '../tables/tables.service';
+import { comparePlaces, shownTables } from '../tables/floor-lists';
 import {
   billSession,
   humanMinutes,
@@ -1419,14 +1420,19 @@ export class TableTimeService {
     const tariffs = await this.tariffsOf(ctx.branchId);
     const now = tableTimeNow();
 
-    const tables = await this.prisma.diningTable.findMany({
-      where: { hall: { branchId: ctx.branchId } },
-      include: { hall: { select: { id: true, name: true } } },
-      orderBy: [{ hall: { name: 'asc' } }, { sortOrder: 'asc' }, { name: 'asc' }],
-    });
     const sessions = await this.prisma.tableSession.findMany({
       where: { branchId: ctx.branchId, status: { not: 'CLOSED' } },
     });
+    const tables = await this.prisma.diningTable.findMany({
+      where: {
+        AND: [
+          { hall: { branchId: ctx.branchId } },
+          shownTables(sessions.map((s) => s.tableId)),
+        ],
+      },
+      include: { hall: { select: { id: true, name: true, sortOrder: true } } },
+    });
+    tables.sort((a, b) => (a.hallId === b.hallId ? 0 : comparePlaces(a.hall, b.hall)) || comparePlaces(a, b));
     const byTable = new Map(sessions.map((s) => [s.tableId, s]));
     const byOrder = await this.billsOf(sessions);
 
@@ -1510,14 +1516,16 @@ export class TableTimeService {
 
     const tables = await this.prisma.diningTable.findMany({
       where: { hall: { branchId: ctx.branchId } },
-      include: { hall: { select: { name: true } } },
-      orderBy: [{ hall: { name: 'asc' } }, { sortOrder: 'asc' }, { name: 'asc' }],
+      include: { hall: { select: { id: true, name: true, sortOrder: true, deletedAt: true } } },
     });
+    tables.sort((a, b) => (a.hallId === b.hallId ? 0 : comparePlaces(a.hall, b.hall)) || comparePlaces(a, b));
     const timeBy = new Map(spans.map((r) => [r.table_id, r]));
     const foodBy = new Map(food.map((r) => [r.table_id, r.amount ?? ZERO]));
 
     const hours = Math.max(1, (to.getTime() - from.getTime()) / 3_600_000);
-    const rows = tables.map((t) => {
+    // Удалённый стол остаётся в отчёте за те дни, когда на нём играли или ели.
+    const seen = tables.filter((t) => !(t.deletedAt || t.hall.deletedAt) || timeBy.has(t.id) || foodBy.has(t.id));
+    const rows = seen.map((t) => {
       const time = timeBy.get(t.id);
       const minutes = Number(time?.minutes ?? 0);
       const timeAmount: Money = time?.amount ? money(time.amount) : ZERO;
@@ -1651,7 +1659,7 @@ export class TableTimeService {
   private async hallHasTimeOnly(hallId: string | null): Promise<boolean> {
     if (!hallId) return false;
     const marked = await this.prisma.diningTable.count({
-      where: { hallId, timeOnly: true },
+      where: { hallId, timeOnly: true, deletedAt: null },
     });
     return marked > 0;
   }

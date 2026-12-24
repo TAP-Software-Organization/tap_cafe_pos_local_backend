@@ -827,6 +827,7 @@ export class OrdersService {
       // one party, so the order opens at the head table whichever of them
       // was tapped.
       dto = { ...dto, tableId: table!.parentTableId ?? table!.id };
+      if (await this.tables.isGone(dto.tableId!)) httpFail(400, 'Этот стол удалён — выберите другой');
       // Проверяем головной стол, а не тот, на который нажали: счёт откроется
       // у него, и именно его правило решает, можно ли сюда еду.
       await this.assertTableTakesFood(dto.tableId);
@@ -1777,6 +1778,7 @@ export class OrdersService {
     }
     // Стол, объединённый в банкет, своего счёта не имеет: счёт у головного.
     const head = table!.parentTableId ?? table!.id;
+    if (await this.tables.isGone(head)) httpFail(400, 'Этот стол удалён — выберите другой');
 
     const active = await this.activeOrderRowForTable(head);
     if (active && !separate) {
@@ -2333,6 +2335,7 @@ export class OrdersService {
     if (!target || target.hall.branchId !== ctx.branchId) {
       httpFail(400, 'tableId does not belong to this branch');
     }
+    if (await this.tables.isGone(target!.id)) httpFail(400, 'Этот стол удалён — выберите другой');
     if (fromTable && target!.id === order.tableId) {
       httpFail(400, 'The order is already at that table');
     }
@@ -4388,7 +4391,7 @@ export class OrdersService {
       where: { id: dto.tableId },
       include: { hall: true },
     });
-    if (!tapped) throw new NotFoundException('Table not found');
+    if (!tapped || (await this.tables.isGone(tapped.id))) throw new NotFoundException('Table not found');
     // The tablet on a table joined into a banquet orders onto the banquet's
     // bill — the guest sitting there is at the same party.
     const table = tapped.parentTableId
@@ -4803,7 +4806,7 @@ export class OrdersService {
       where: { id: dto.tableId },
       include: { hall: true },
     });
-    if (!tapped) throw new NotFoundException('Table not found');
+    if (!tapped || (await this.tables.isGone(tapped.id))) throw new NotFoundException('Table not found');
     const table = tapped.parentTableId
       ? await this.prisma.diningTable.findUniqueOrThrow({
           where: { id: tapped.parentTableId },

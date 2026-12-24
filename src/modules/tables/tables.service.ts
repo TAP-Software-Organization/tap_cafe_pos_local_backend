@@ -1,7 +1,7 @@
 import { ModuleRef } from '@nestjs/core';
 import { OrderJournalService } from '../order-journal/order-journal.service';
 import type { TablePrice, TableTimer } from '../table-time/table-time.service';
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
 import { RequestContext } from '../../common/types/request-context';
@@ -16,6 +16,8 @@ import { SetTableStatusDto, TableStatusValue } from './dto/set-table-status.dto'
 import { JoinTablesDto, SplitTablesDto } from './dto/join-tables.dto';
 import { ZERO } from '../../common/utils/money';
 import { Prisma } from '@prisma/client';
+import { comparePlaces, inPlaceOrder, keepBoxFloor, nextPlace, placesFor, shownHalls, shownTables } from './floor-lists';
+import { SyncEngineService } from '../sync/sync-engine.service';
 
 
 /// A booking standing in the way of seating anyone else at a table.
@@ -53,40 +55,6 @@ const HOLD_MINUTES = Number(process.env.TABLE_HOLD_BEFORE_BOOKING_MINUTES ?? 120
 
 const ACTIVE_ORDER_STATUSES_EXCLUDED = ['CLOSED', 'CANCELLED'] as const;
 
-/// Splits a name into digit and non-digit runs so "Table 2" sorts before
-/// "Table 10". A plain string sort puts 10 first, which is exactly the
-/// numbering complaint. Non-numeric runs compare case- and accent-insensitively
-/// so mixed names ("Bar 2", "Терраса 3") still land somewhere sensible.
-const NAME_CHUNKS = /(\d+|\D+)/g;
-
-export function compareNatural(a: string, b: string): number {
-  const left = a.match(NAME_CHUNKS) ?? [];
-  const right = b.match(NAME_CHUNKS) ?? [];
-  const shared = Math.min(left.length, right.length);
-
-  for (let i = 0; i < shared; i++) {
-    const l = left[i];
-    const r = right[i];
-    const bothNumeric = /^\d/.test(l) && /^\d/.test(r);
-    const cmp = bothNumeric
-      ? Number(l) - Number(r)
-      : l.localeCompare(r, undefined, { sensitivity: 'base' });
-    if (cmp !== 0) return cmp;
-  }
-  return left.length - right.length;
-}
-
-/// Postgres returns rows in whatever order the heap holds them when a query has
-/// no ORDER BY, and an UPDATE physically moves the row — which is why the floor
-/// plan reshuffled every time a table's status changed. Every list below goes
-/// through here, and ties break on id so the order is stable request to request.
-export function sortByName<T extends { id: string; name: string }>(rows: T[]): T[] {
-  return [...rows].sort(
-    (a, b) => compareNatural(a.name, b.name) || a.id.localeCompare(b.id),
-  );
-}
-
-
 /// Every order a table still owes something on. Counting only PENDING told
 /// the floor which tables needed a waiter but not which ones had a live bill,
 /// which is what a cashier picking a table needs to see.
@@ -116,7 +84,7 @@ const LIVE_ORDERS_FOR_TABLE = {
 } satisfies Prisma.DiningTable$ordersArgs;
 
 @Injectable()
-export class TablesService {
+export class TablesService implements OnModuleInit {
   private readonly logger = new Logger(TablesService.name);
 
   constructor(
@@ -124,18 +92,36 @@ export class TablesService {
     private readonly realtime: RealtimeGateway,
     private readonly journal: OrderJournalService,
     private readonly moduleRef: ModuleRef,
+    private readonly sync: SyncEngineService,
   ) {}
+
+  onModuleInit(): void {
+    // Занят ли стол и с кем он сдвинут, решает бокс: строка из облака этого
+    // не перебивает (keepBoxFloor).
+    this.sync.guardApply('tables', keepBoxFloor);
+  }
 
   // ---------------------------------------------------------------------
   // Halls
   // ---------------------------------------------------------------------
 
   async listHalls(ctx: RequestContext) {
-    return sortByName(await this.prisma.hall.findMany({ where: { branchId: ctx.branchId } }));
+    const playing = await this.playingTableIds(ctx.branchId);
+    return inPlaceOrder(
+      await this.prisma.hall.findMany({
+        where: { branchId: ctx.branchId, ...shownHalls(playing) },
+      }),
+    );
   }
 
-  createHall(ctx: RequestContext, dto: CreateHallDto) {
-    return this.prisma.hall.create({ data: { branchId: ctx.branchId, ...dto } });
+  async createHall(ctx: RequestContext, dto: CreateHallDto) {
+    const halls = await this.prisma.hall.findMany({
+      where: { branchId: ctx.branchId, deletedAt: null },
+      select: { sortOrder: true },
+    });
+    return this.prisma.hall.create({
+      data: { branchId: ctx.branchId, ...dto, sortOrder: nextPlace(halls) },
+    });
   }
 
   async updateHall(ctx: RequestContext, id: string, dto: UpdateHallDto) {
@@ -143,11 +129,44 @@ export class TablesService {
     return this.prisma.hall.update({ where: { id }, data: dto });
   }
 
-  /// Hard delete — halls aren't part of order/payment history, so none of
-  /// the snapshot-immutability rules that apply to menu/orders apply here.
+  /// Расставить залы. Названные встают в этом порядке, остальные — после них.
+  async reorderHalls(ctx: RequestContext, ids: string[]) {
+    const halls = await this.prisma.hall.findMany({
+      where: { branchId: ctx.branchId, deletedAt: null },
+      select: { id: true, name: true, sortOrder: true },
+    });
+    const moves = placesFor(halls, ids);
+    await this.prisma.$transaction(
+      moves.map((m) =>
+        this.prisma.hall.update({ where: { id: m.id }, data: { sortOrder: m.sortOrder } }),
+      ),
+    );
+    return this.listHalls(ctx);
+  }
+
+  /// Удалить зал — вместе с его столами.
+  ///
+  /// Строки остаются в базе с отметкой `deletedAt`: на столы ссылаются старые
+  /// заказы, брони и отчёты, а настоящее удаление каскадом обнуляло у них
+  /// стол. Для человека зала больше нет ни в одном списке.
+  ///
+  /// `isActive: false` — для тех, кто отметки ещё не знает: старое приложение
+  /// и старый бокс прячут выключенный зал сами.
   async deleteHall(ctx: RequestContext, id: string) {
-    await this.findOwnedHall(id, ctx.branchId);
-    return this.prisma.hall.delete({ where: { id } });
+    const hall = await this.prisma.hall.findUnique({ where: { id } });
+    if (!hall || hall.branchId !== ctx.branchId) throw new NotFoundException('Hall not found');
+    // Повтор запроса после обрыва связи: зал уже удалён, и это не ошибка.
+    if (hall.deletedAt) return hall;
+
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hallId: id, deletedAt: null },
+      select: { id: true, name: true, parentTableId: true },
+    });
+    await this.assertNothingOn(tables);
+    return this.prisma.$transaction(async (tx) => {
+      await this.retireTables(tx, tables.map((t) => t.id));
+      return tx.hall.update({ where: { id }, data: { deletedAt: new Date(), isActive: false } });
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -155,16 +174,17 @@ export class TablesService {
   // ---------------------------------------------------------------------
 
   async listTables(ctx: RequestContext, query: TableQueryDto) {
+    const playing = await this.playingTableIds(ctx.branchId);
     const tables = await this.prisma.diningTable.findMany({
       where: {
-        hall: { branchId: ctx.branchId },
+        AND: [{ hall: { branchId: ctx.branchId } }, shownTables(playing)],
         ...(query.hallId ? { hallId: query.hallId } : {}),
         ...(query.waiterId ? { waiterAssignments: { some: { waiterId: query.waiterId } } } : {}),
       },
       include: {
         // Only so a hall's tables stay contiguous when every hall is listed at
         // once; toTableResponse drops `hall` from the payload again.
-        hall: { select: { name: true } },
+        hall: { select: { id: true, name: true, sortOrder: true } },
         waiterAssignments: true,
         childTables: JOINED_TABLES,
         orders: LIVE_ORDERS_FOR_TABLE,
@@ -192,9 +212,7 @@ export class TablesService {
     return tables
       .sort(
         (a, b) =>
-          compareNatural(a.hall.name, b.hall.name) ||
-          compareNatural(a.name, b.name) ||
-          a.id.localeCompare(b.id),
+          (a.hallId === b.hallId ? 0 : comparePlaces(a.hall, b.hall)) || comparePlaces(a, b),
       )
       .map((t) =>
         this.toTableResponse(
@@ -211,8 +229,13 @@ export class TablesService {
     if (dto.parentTableId) {
       await this.requireTableInBranch(dto.parentTableId, ctx.branchId);
     }
+    const siblings = await this.prisma.diningTable.findMany({
+      where: { hallId: hall.id, deletedAt: null },
+      select: { sortOrder: true },
+    });
     const table = await this.prisma.diningTable.create({
       data: {
+        sortOrder: nextPlace(siblings),
         hallId: hall.id,
         name: dto.name,
         parentTableId: dto.parentTableId,
@@ -237,9 +260,127 @@ export class TablesService {
     return this.toTableResponse(table);
   }
 
+  /// Расставить столы одного зала. Названные встают в этом порядке, остальные
+  /// столы зала — после них.
+  async reorderTables(ctx: RequestContext, hallId: string, ids: string[]) {
+    await this.findOwnedHall(hallId, ctx.branchId);
+    const tables = await this.prisma.diningTable.findMany({
+      where: { hallId, deletedAt: null },
+      select: { id: true, name: true, sortOrder: true },
+    });
+    const moves = placesFor(tables, ids);
+    await this.prisma.$transaction(
+      moves.map((m) =>
+        this.prisma.diningTable.update({ where: { id: m.id }, data: { sortOrder: m.sortOrder } }),
+      ),
+    );
+    return this.listTables(ctx, { hallId });
+  }
+
+  /// Удалить стол. Строка остаётся с отметкой `deletedAt` — см. [deleteHall].
   async deleteTable(ctx: RequestContext, id: string) {
-    await this.findOwnedTable(id, ctx.branchId);
-    return this.prisma.diningTable.delete({ where: { id } });
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id },
+      include: { hall: { select: { branchId: true } } },
+    });
+    if (!table || table.hall.branchId !== ctx.branchId) {
+      throw new NotFoundException('Table not found');
+    }
+    if (!table.deletedAt) {
+      await this.assertNothingOn([table]);
+      await this.prisma.$transaction((tx) => this.retireTables(tx, [id]));
+    }
+    return this.prisma.diningTable.findUniqueOrThrow({ where: { id } });
+  }
+
+  /// Столы, на которых сейчас что-то держится, не удаляют — и говорят почему.
+  ///
+  /// Живой счёт спрятался бы вместе со столом, игра осталась бы без «Стоп», а
+  /// гость с бронью пришёл бы к столу, которого нет. У сдвинутых столов счёт
+  /// лежит на головном, поэтому смотрим и на него.
+  private async assertNothingOn(
+    tables: readonly { id: string; name: string; parentTableId: string | null }[],
+  ): Promise<void> {
+    if (tables.length === 0) return;
+    const names = new Map(tables.map((t) => [t.id, t.name]));
+    for (const t of tables) {
+      if (t.parentTableId && !names.has(t.parentTableId)) names.set(t.parentTableId, t.name);
+    }
+    const ids = [...names.keys()];
+
+    const order = await this.prisma.order.findFirst({
+      where: { tableId: { in: ids }, orderStatus: { notIn: [...ACTIVE_ORDER_STATUSES_EXCLUDED] } },
+      select: { tableId: true },
+    });
+    if (order) {
+      httpFail(409, `На столе «${names.get(order.tableId!)}» открыт заказ — сначала закройте его или перенесите на другой стол`);
+    }
+    const game = await this.prisma.tableSession.findFirst({
+      where: { tableId: { in: ids }, status: { not: 'CLOSED' } },
+      select: { tableId: true },
+    });
+    if (game) {
+      httpFail(409, `За столом «${names.get(game.tableId)}» ещё идёт время — сначала остановите его`);
+    }
+    // Брони — только у самих удаляемых столов: головной остаётся в зале.
+    const bookings = await this.prisma.reservation.findMany({
+      where: {
+        tableId: { in: tables.map((t) => t.id) },
+        status: { in: ['PENDING', 'CONFIRMED', 'SEATED'] },
+        reservedFor: { gte: new Date(Date.now() - 10 * 60 * 60_000) },
+      },
+      orderBy: { reservedFor: 'asc' },
+      select: { tableId: true, reservedFor: true, durationMinutes: true },
+    });
+    const booking = bookings.find(
+      (r) => r.reservedFor.getTime() + r.durationMinutes * 60_000 > Date.now(),
+    );
+    if (booking) {
+      httpFail(409, `На стол «${names.get(booking.tableId!)}» есть бронь — сначала пересадите гостя или отмените её`);
+    }
+  }
+
+  /// Убрать столы из зала: отметка, и всё, что держалось на столе сейчас.
+  /// Сдвинутые с ним столы снова сами по себе, официанты за ним не числятся,
+  /// вызовы, на которые никто не ответил, сняты.
+  private async retireTables(tx: Prisma.TransactionClient, ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    await tx.diningTable.updateMany({
+      where: { parentTableId: { in: ids }, id: { notIn: ids } },
+      data: { parentTableId: null, status: 'FREE' satisfies TableStatusValue },
+    });
+    await tx.waiterTableAssignment.deleteMany({ where: { tableId: { in: ids } } });
+    await tx.tableCall.deleteMany({
+      where: { tableId: { in: ids }, status: { in: ['PENDING', 'ACKNOWLEDGED'] } },
+    });
+    await tx.diningTable.updateMany({
+      where: { id: { in: ids } },
+      data: { deletedAt: new Date(), parentTableId: null, status: 'FREE' satisfies TableStatusValue },
+    });
+  }
+
+  /// Удалён ли стол — и на нём ничего не держится. Удалённый в кабинете стол,
+  /// за которым у бокса ещё сидят, работает, пока счёт не закроют.
+  async isGone(tableId: string): Promise<boolean> {
+    const table = await this.prisma.diningTable.findUnique({
+      where: { id: tableId },
+      select: {
+        deletedAt: true,
+        hall: { select: { deletedAt: true } },
+        orders: { ...LIVE_ORDERS_FOR_TABLE, select: { id: true }, take: 1 },
+      },
+    });
+    if (!table) return true;
+    return !!(table.deletedAt || table.hall.deletedAt) && table.orders.length === 0;
+  }
+
+  /// Столы, за которыми сейчас идёт время. Обычно пусто: время продают не все.
+  private async playingTableIds(branchId: string): Promise<string[]> {
+    const sessions = await this.prisma.tableSession.findMany({
+      where: { branchId, status: { not: 'CLOSED' } },
+      select: { tableId: true },
+    });
+    return sessions.map((s) => s.tableId);
   }
 
   /// Manual floor status. Waiters may only change tables they are assigned to;
@@ -706,7 +847,7 @@ export class TablesService {
       where: { id: tableId },
       include: { hall: true, waiterAssignments: true },
     });
-    if (!table) {
+    if (!table || (await this.isGone(tableId))) {
       throw new NotFoundException('Table not found');
     }
     const branchId = table.hall.branchId;
@@ -803,10 +944,19 @@ export class TablesService {
   /// endpoints above (listHalls/listTables) are unchanged, same split as
   /// menu's flat CRUD lists vs. its nested catalog.
   async getFloorPlan(ctx: RequestContext) {
+    const playing = await this.playingTableIds(ctx.branchId);
+    // Удалённый зал ещё и выключен, поэтому «включён» и «удалён, но на столе
+    // живой счёт» — два разных случая.
+    const hallOnPlan: Prisma.HallWhereInput = {
+      OR: [{ isActive: true }, { deletedAt: { not: null } }],
+      AND: [shownHalls(playing)],
+    };
     const [halls, tables] = await Promise.all([
-      this.prisma.hall.findMany({ where: { branchId: ctx.branchId, isActive: true } }),
+      this.prisma.hall.findMany({ where: { branchId: ctx.branchId, ...hallOnPlan } }),
       this.prisma.diningTable.findMany({
-        where: { hall: { branchId: ctx.branchId, isActive: true } },
+        where: {
+          AND: [{ hall: { branchId: ctx.branchId, ...hallOnPlan } }, shownTables(playing)],
+        },
         include: {
           waiterAssignments: true,
           childTables: JOINED_TABLES,
@@ -836,7 +986,7 @@ export class TablesService {
     ]);
 
     const tablesByHall = new Map<string, ReturnType<typeof this.toTableResponse>[]>();
-    for (const table of sortByName(tables)) {
+    for (const table of inPlaceOrder(tables)) {
       const response = this.toTableResponse(
         table,
         bookings.get(table.id) ?? null,
@@ -848,7 +998,7 @@ export class TablesService {
     }
 
     return {
-      halls: sortByName(halls).map((hall) => ({
+      halls: inPlaceOrder(halls).map((hall) => ({
         ...hall,
         tables: tablesByHall.get(hall.id) ?? [],
       })),
@@ -990,7 +1140,7 @@ export class TablesService {
 
   private async findOwnedHall(id: string, branchId: string) {
     const hall = await this.prisma.hall.findUnique({ where: { id } });
-    if (!hall || hall.branchId !== branchId) {
+    if (!hall || hall.branchId !== branchId || hall.deletedAt) {
       throw new NotFoundException('Hall not found');
     }
     return hall;
@@ -1001,7 +1151,7 @@ export class TablesService {
       where: { id },
       include: { hall: true },
     });
-    if (!table || table.hall.branchId !== branchId) {
+    if (!table || table.hall.branchId !== branchId || (await this.isGone(id))) {
       throw new NotFoundException('Table not found');
     }
     return table;
@@ -1012,7 +1162,7 @@ export class TablesService {
       where: { id },
       include: { hall: true },
     });
-    if (!table || table.hall.branchId !== branchId) {
+    if (!table || table.hall.branchId !== branchId || (await this.isGone(id))) {
       httpFail(400, `parentTableId ${id} does not belong to this branch`);
     }
   }

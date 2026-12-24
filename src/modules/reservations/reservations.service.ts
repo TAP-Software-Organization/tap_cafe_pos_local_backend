@@ -412,6 +412,7 @@ export class ReservationsService {
     if (!table || table.hall.branchId !== branchId) {
       httpFail(400, 'tableId does not belong to this branch');
     }
+    if (await this.tables.isGone(tableId)) httpFail(400, 'Этот стол удалён — выберите другой');
     // A table pushed into a banquet is not a table anyone can be seated at on
     // its own — the party sitting there is at the head table.
     if (table!.parentTableId) {

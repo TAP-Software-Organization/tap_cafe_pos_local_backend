@@ -7,6 +7,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -20,6 +21,7 @@ import { TablesService } from './tables.service';
 import { CreateHallDto } from './dto/create-hall.dto';
 import { UpdateHallDto } from './dto/update-hall.dto';
 import { CreateTableDto } from './dto/create-table.dto';
+import { ReorderDto } from './dto/reorder.dto';
 import { UpdateTableDto } from './dto/update-table.dto';
 import { TableQueryDto } from './dto/table-query.dto';
 import { AssignWaiterDto } from './dto/assign-waiter.dto';
@@ -64,9 +66,33 @@ export class TablesController {
 
   @Delete('halls/:id')
   @RequirePermission('tables.manage')
-  @ApiOperation({ summary: 'Delete a hall' })
+  @ApiOperation({ summary: 'Delete a hall and its tables (kept in the database for old orders)' })
   deleteHall(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.tablesService.deleteHall(ctx, id);
+  }
+
+  @Put('halls/order')
+  @RequirePermission('tables.manage')
+  @ApiOperation({
+    summary: 'Set the order of halls',
+    description: 'Body ids[]: halls in the wanted order. Halls not named stay after them.',
+  })
+  reorderHalls(@CurrentContext() ctx: RequestContext, @Body() dto: ReorderDto) {
+    return this.tablesService.reorderHalls(ctx, dto.ids);
+  }
+
+  @Put('halls/:id/tables/order')
+  @RequirePermission('tables.manage')
+  @ApiOperation({
+    summary: 'Set the order of tables inside a hall',
+    description: 'Body ids[]: tables of this hall in the wanted order. Tables not named stay after them.',
+  })
+  reorderTables(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') hallId: string,
+    @Body() dto: ReorderDto,
+  ) {
+    return this.tablesService.reorderTables(ctx, hallId, dto.ids);
   }
 
   // Tables
@@ -98,7 +124,7 @@ export class TablesController {
 
   @Delete('tables/:id')
   @RequirePermission('tables.manage')
-  @ApiOperation({ summary: 'Delete a table' })
+  @ApiOperation({ summary: 'Delete a table (kept in the database for old orders)' })
   deleteTable(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
     return this.tablesService.deleteTable(ctx, id);
   }
