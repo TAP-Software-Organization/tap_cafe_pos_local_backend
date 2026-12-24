@@ -5,6 +5,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsIn,
+  IsInt,
   IsNumber,
   IsOptional,
   IsUUID,
@@ -50,6 +51,11 @@ export class QuoteOrderDto {
   @Min(0)
   @Max(10000)
   deliveryFee?: number;
+
+  @ApiProperty({ required: false, description: 'District of the courier service; its price is the delivery price' })
+  @IsOptional()
+  @IsInt()
+  deliveryRegionId?: number;
 
   /// Which table this would be opened on. Only needed to price a booking:
   /// a table held for a guest carries the branch's table fee, and a basket

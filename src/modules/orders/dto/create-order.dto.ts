@@ -124,6 +124,13 @@ export class CreateOrderDto {
   @IsBoolean()
   deliveryFeeToCafe?: boolean;
 
+  /// Район курьерской службы (GET /orders/delivery-regions). С ним цена поездки —
+  /// тариф службы: deliveryFee и deliveryFeeToCafe не читаются, нужен телефон.
+  @ApiPropertyOptional({ description: 'District of the courier service; sets the delivery price' })
+  @IsOptional()
+  @IsInt()
+  deliveryRegionId?: number;
+
 
   @ApiPropertyOptional({ maxLength: MAX_NOTE_LENGTH })
   @IsOptional()

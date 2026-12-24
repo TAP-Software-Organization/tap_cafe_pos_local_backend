@@ -356,6 +356,8 @@ model Branch {
   /// ресторан забирает доставку себе и платит курьерам сам, курьер сдаёт
   /// в кассу всё, доставка входит в выручку.
   deliveryFeeToCafe       Boolean                  @default(false) @map("delivery_fee_to_cafe")
+  /// Районы курьерской службы с ценой: [{id, name, fee}]. Пишет только облако; null — служба не подключена.
+  deliveryRegions         Json?                    @map("delivery_regions") @db.JsonB
   isPublished             Boolean                  @default(false) @map("is_published")
   viewCount               Int                      @default(0) @map("view_count")
   rating                  Float?
@@ -1058,6 +1060,9 @@ model Order {
   deliveryEntrance    String?       @map("delivery_entrance") @db.VarChar(20)
   deliveryFloor       String?       @map("delivery_floor") @db.VarChar(20)
   deliveryFlat        String?       @map("delivery_flat") @db.VarChar(20)
+  /// Район курьерской службы, выбранный на кассе вместо точки на карте.
+  deliveryRegionId    Int?          @map("delivery_region_id")
+  deliveryRegion      String?       @map("delivery_region") @db.VarChar(80)
   /// W-011: the number guests and couriers see (#1042), per branch.
   publicNumber        Int?          @map("public_number")
   /// When the cafe expects the order to be ready or delivered.

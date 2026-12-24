@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 /**
  * Куда переводят заказ: гость передумал забирать сам, или наоборот —
@@ -24,4 +24,9 @@ export class ChangeOrderTypeDto {
   @MinLength(1)
   @MaxLength(250)
   deliveryAddress?: string;
+
+  @ApiPropertyOptional({ description: 'District of the courier service, for DELIVERY only' })
+  @IsOptional()
+  @IsInt()
+  deliveryRegionId?: number;
 }

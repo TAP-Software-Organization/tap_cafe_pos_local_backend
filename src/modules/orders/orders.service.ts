@@ -5,6 +5,7 @@ import utcPlugin from 'dayjs/plugin/utc';
 import { OrderStatus, Prisma, type ServiceCharge } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { httpFail } from '../../common/utils/http-fail';
+import { NO_REGION, addressWithRegion, assertPhoneForCourier, branchRegions, parseRegions, regionOnOrder } from './delivery-region';
 import { hasPermission } from '../../common/guards/permission.guard';
 import { tradingDayStart } from './trading-day';
 import { ORDER_STAFF, PAID_PART, ROLE_THEN_JOIN, paidJoins } from './waiter-share';
@@ -802,6 +803,11 @@ export class OrdersService {
     // Что кассир сказал про эту поездку, если сказал. Ноль — тоже ответ
     // («везу бесплатно»), поэтому проверяем наличие поля, а не истинность.
     const manualDeliveryFee = dto.deliveryFee != null ? money(dto.deliveryFee) : null;
+    // Район службы: цена — её тариф, а не филиала и не кассира.
+    const region =
+      dto.orderType === 'DELIVERY' && dto.deliveryRegionId != null
+        ? await regionOnOrder(this.prisma, ctx.branchId, dto.deliveryRegionId, dto.customerPhone)
+        : null;
 
     let hold: BookingHold | null = null;
     let besideOrderId: string | null = null;
@@ -916,6 +922,7 @@ export class OrdersService {
         // Кому идёт доставка: что выбрал кассир, иначе снимок настройки
         // филиала (insertNewOrder). Не доставка — NULL.
         deliveryFeeToCafe: dto.orderType === 'DELIVERY' ? (dto.deliveryFeeToCafe ?? null) : null,
+        ...region,
         // Ко времени: кухня получит заказ за полчаса до него (AutoPrintService).
         scheduledFor: dto.scheduledFor ? new Date(dto.scheduledFor) : null,
         // What the table cost, if it was held for this guest. Snapshotted
@@ -3010,6 +3017,13 @@ export class OrdersService {
       : null;
     const from = await this.placementOf(order);
     const to: Placement = { orderType: dto.orderType, tableId: null, hallId: null };
+    // Район — только у доставки: снятый с заказа, он и отзывает курьера службы.
+    const region =
+      dto.orderType === 'DELIVERY' && dto.deliveryRegionId != null
+        ? await regionOnOrder(this.prisma, order.branchId, dto.deliveryRegionId, order.customerPhone)
+        : order.deliveryRegionId != null
+          ? NO_REGION
+          : null;
     // Кому идёт доставка (12 дек 2026): ставшая доставкой берёт снимок
     // настройки филиала, как новая; переставшая — NULL.
     const deliveryFeeToCafe =
@@ -3029,6 +3043,7 @@ export class OrdersService {
           // «с собой» пересчёт её просто не считает, а вернувшаяся доставка
           // едет по тому же адресу за ту же цену, которую кассир уже назвал.
           deliveryAddress: address.length > 0 ? address : null,
+          ...region,
           // Заказ без стола стола не держит.
           ...(order.tableId ? { tableId: null, splitFromOrderId: null } : {}),
         },
@@ -3098,7 +3113,27 @@ export class OrdersService {
       httpFail(400, 'Only a delivery has a delivery fee to give to the cafe or the couriers');
     }
 
+    const regionId = dto.deliveryRegionId;
+    if (regionId != null && !isDelivery) httpFail(400, 'Only a delivery has a district');
+    // Еда уже едет: курьер вёз её по прежней цене и в прежний район.
+    if (regionId !== undefined) await this.assertNoCourierRun(order);
+    // Заказ гостя из приложения: дверь стоит на карте, по ней служба и считает.
+    if (regionId != null && order.deliveryLat != null) {
+      httpFail(400, 'The guest marked the door on the map — the district comes from it');
+    }
+    // Останется ли заказ за службой после этой правки.
+    const byService = isDelivery && (regionId === undefined ? order.deliveryRegionId != null : regionId !== null);
+    if (byService && (dto.deliveryFee !== undefined || dto.deliveryFeeToCafe !== undefined)) {
+      httpFail(400, 'The courier service sets the delivery price for this district');
+    }
+    if (byService && dto.customerPhone !== undefined) assertPhoneForCourier(dto.customerPhone);
+
     const data: Prisma.OrderUpdateInput = {};
+    if (regionId != null) {
+      Object.assign(data, await regionOnOrder(this.prisma, order.branchId, regionId, dto.customerPhone ?? order.customerPhone));
+    } else if (regionId === null && order.deliveryRegionId != null) {
+      Object.assign(data, NO_REGION, { deliveryFeeToCafe: await branchTakesDeliveryFee(this.prisma, order.branchId) });
+    }
     if (dto.customerName !== undefined) {
       data.customerName = dto.customerName.trim() || null;
     }
@@ -3678,7 +3713,7 @@ export class OrdersService {
           ),
         ],
       })),
-      deliveryAddress: order.deliveryAddress,
+      deliveryAddress: addressWithRegion(order),
       deliveryFee: selection.deliveryFee.toFixed(2),
       bookingFee: selection.bookingFee.toFixed(2),
       subtotal: selection.subtotal.toFixed(2),
@@ -4513,6 +4548,11 @@ export class OrdersService {
     return created;
   }
 
+  /// Районы службы для выбора при доставке; пусто — служба не подключена.
+  deliveryRegions(ctx: RequestContext) {
+    return branchRegions(this.prisma, ctx.branchId);
+  }
+
   /// The one place a row is added to `orders`, for every channel on this box.
   ///
   /// The licence is checked here and not at the top of the two callers, because
@@ -4838,6 +4878,7 @@ export class OrdersService {
         maxOrderDiscountPercent: true,
         deliveryFee: true,
         freeDeliveryFrom: true,
+        deliveryRegions: true,
       },
     });
 
@@ -4880,7 +4921,9 @@ export class OrdersService {
       // доставки не трогает — ни здесь, ни в пересчёте.
       deliveryFee:
         dto.orderType === 'DELIVERY'
-          ? (dto.deliveryFee ?? deliveryFeeFor(branch, Number(subtotal)))
+          ? (parseRegions(branch.deliveryRegions).find((r) => r.id === dto.deliveryRegionId)?.fee ??
+            dto.deliveryFee ??
+            deliveryFeeFor(branch, Number(subtotal)))
           : 0,
       bookingFee: booking?.bookingFee ?? 0,
     });

@@ -15,6 +15,8 @@ export type GuestHit = {
   address: string | null;
   lat: number | null;
   lng: number | null;
+  /** Район курьерской службы того же заказа, что и адрес. */
+  deliveryRegionId: number | null;
   ordersHere: number;
   lastVisitAt: string | null;
 };
@@ -72,7 +74,7 @@ export class CustomersService {
       {
         phone: string;
         name: string | null;
-        place: { a: string; lat: number | null; lng: number | null } | null;
+        place: { a: string; lat: number | null; lng: number | null; r: number | null } | null;
         ordersHere: number;
         lastVisitAt: Date | null;
       }[]
@@ -83,6 +85,7 @@ export class CustomersService {
                NULLIF(btrim(o.delivery_address), '') AS address,
                NULL::double precision AS lat,
                NULL::double precision AS lng,
+               o.delivery_region_id AS region,
                COALESCE(o.closed_at, o.created_at) AS at,
                1 AS here
         FROM orders o
@@ -95,7 +98,7 @@ export class CustomersService {
                -- Адрес из карточки гостя: его могли вписать руками тому, кто
                -- здесь ещё не заказывал, — тогда заказов нет, а везти есть куда.
                NULLIF(btrim(c.address), ''),
-               NULL, NULL,
+               NULL, NULL, NULL,
                c.created_at,
                0
         FROM customers c
@@ -105,14 +108,14 @@ export class CustomersService {
         SELECT regexp_replace(a.phone, '[^0-9]', '', 'g'),
                NULLIF(btrim(a.name), ''),
                NULLIF(btrim(a.last_address), ''),
-               a.last_lat, a.last_lng,
+               a.last_lat, a.last_lng, NULL,
                a.updated_at,
                0
         FROM app_customers a
       )
       SELECT phone,
              (array_agg(name ORDER BY at DESC) FILTER (WHERE name IS NOT NULL))[1] AS name,
-             (json_agg(json_build_object('a', address, 'lat', lat, 'lng', lng) ORDER BY at DESC)
+             (json_agg(json_build_object('a', address, 'lat', lat, 'lng', lng, 'r', region) ORDER BY at DESC)
                 FILTER (WHERE address IS NOT NULL)) -> 0 AS place,
              COALESCE(SUM(here), 0)::int AS "ordersHere",
              MAX(at) FILTER (WHERE here = 1) AS "lastVisitAt"
@@ -128,6 +131,7 @@ export class CustomersService {
       address: r.place?.a ?? null,
       lat: r.place?.lat ?? null,
       lng: r.place?.lng ?? null,
+      deliveryRegionId: r.place?.r ?? null,
       ordersHere: r.ordersHere,
       lastVisitAt: r.lastVisitAt ? r.lastVisitAt.toISOString() : null,
     }));

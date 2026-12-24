@@ -46,6 +46,7 @@ import {
 } from './escpos-printer';
 import type { TicketOrderType } from './escpos-printer';
 import { ticketOrderTypeWord } from './escpos-printer';
+import { addressWithRegion } from '../orders/delivery-region';
 
 /// Where a moved order was or is going: a table by name, or a kind of order.
 export type MovePlace = string | { orderType: TicketOrderType };
@@ -2138,7 +2139,7 @@ export class KitchenService implements OnModuleInit, OnModuleDestroy {
       lang,
       customerName: order.customerName,
       customerPhone: order.customerPhone,
-      deliveryAddress: order.deliveryAddress,
+      deliveryAddress: addressWithRegion(order),
       orderNote: order.note,
       items: order.items.map((i) => ({
         name: withPortion(named(i, lang), i, lang),

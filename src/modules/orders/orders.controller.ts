@@ -115,6 +115,14 @@ export class OrdersController {
     return { orders: await this.ordersService.listFromTable(ctx, query.tableId!) };
   }
 
+  /// Для выбора района при заказе на доставку. Пусто — служба не подключена.
+  @Get('delivery-regions')
+  @RequirePermission('orders.create')
+  @ApiOperation({ summary: 'Districts of the courier service with the delivery price to each' })
+  async deliveryRegions(@CurrentContext() ctx: RequestContext) {
+    return { regions: await this.ordersService.deliveryRegions(ctx) };
+  }
+
   @Get(':id')
   @RequirePermission('orders.view')
   @ApiOperation({ summary: 'Get one order with its items' })
