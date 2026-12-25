@@ -1,4 +1,4 @@
-import { HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import dayjs from 'dayjs';
 import timezonePlugin from 'dayjs/plugin/timezone';
 import utcPlugin from 'dayjs/plugin/utc';
@@ -3203,6 +3203,7 @@ export class OrdersService {
     if (item.cancelRequestedAt) {
       httpFail(400, 'This line is already waiting for a cashier');
     }
+    await this.assertWaiterMayCancel(ctx, item);
 
     // Убранное официантом блюдо сразу уходит со счёта (правка Lounge Bar,
     // 6 дек 2026). Раньше строка висела в счёте, пока кассир не решит
@@ -5695,6 +5696,35 @@ export class OrdersService {
       403,
       'Waiters can change an order until they accept it; after that only a cashier can',
     );
+  }
+
+  /// Снять принятое блюдо официант может, только если это разрешает филиал
+  /// (branches.waiter_can_cancel_accepted, Расул, 24 дек 2026).
+  ///
+  /// Непринятая строка сюда не относится: кухня её не видела, и снять её —
+  /// часть приёма заказа ([rejectPendingItems]). Кассира и администратора
+  /// выключатель не касается, и официанта с личным правом `orders.cancel`
+  /// тоже: ему это разрешили поимённо.
+  ///
+  /// Текст отказа по-русски: старое приложение официанта показывает его как
+  /// есть. Новое узнаёт отказ по коду и говорит на своём языке.
+  private async assertWaiterMayCancel(
+    ctx: RequestContext,
+    item: { lockedAt: Date | null },
+  ): Promise<void> {
+    if (!item.lockedAt) return;
+    if (!(await this.isWaiterRole(ctx.roleId))) return;
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: ctx.branchId },
+      select: { waiterCanCancelAccepted: true },
+    });
+    if (branch?.waiterCanCancelAccepted !== false) return;
+    if (await hasPermission(this.prisma, ctx, 'orders.cancel')) return;
+    throw new ForbiddenException({
+      statusCode: 403,
+      message: 'Блюдо уже принято — отменить его может только касса или администратор',
+      error: 'WAITER_CANCEL_OFF',
+    });
   }
 
   private async assertCanEditOrder(

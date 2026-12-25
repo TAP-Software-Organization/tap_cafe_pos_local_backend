@@ -279,6 +279,10 @@ model Branch {
   /// «клиент не взял заказ» выясняется через час, а не через пять минут.
   /// Парная миграция 20261204130000_kitchen_cancel_window в облаке.
   kitchenCancelMinutes Int      @default(5) @map("kitchen_cancel_minutes")
+  /// Может ли официант сам снять со счёта блюдо, которое уже принял. false —
+  /// только касса и администратор (OrdersService.assertWaiterMayCancel).
+  /// Парная миграция 20261225100000_waiter_cancel_accepted в облаке.
+  waiterCanCancelAccepted Boolean @default(true) @map("waiter_can_cancel_accepted")
   /// «На проверке»: скидки от этой суммы видит администратор; пусто — каждую
   /// ручную. Пишет кабинет, читают бокс и кабинет. Парная миграция
   /// 20261208120000_review_discount_from (облако держит её в HELD_COLUMNS).

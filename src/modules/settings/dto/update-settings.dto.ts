@@ -15,6 +15,7 @@ import {
   Min,
   MinLength,
   Validate,
+  ValidateIf,
   ValidatorConstraint,
   type ValidatorConstraintInterface,
 } from 'class-validator';
@@ -427,6 +428,16 @@ export class UpdateBranchSettingsDto {
   @Min(0)
   @Max(1440)
   kitchenCancelMinutes?: number;
+
+  /// Может ли официант сам снять со счёта блюдо, которое уже принял.
+  /// false — только касса и администратор филиала.
+  @ApiPropertyOptional({
+    default: true,
+    description: 'Whether a waiter may take a dish off an order after accepting it',
+  })
+  @ValidateIf((_, v) => v !== undefined)
+  @IsBoolean()
+  waiterCanCancelAccepted?: boolean;
 
   /// Holidays and short days. Sanitised rather than validated field by field:
   /// the shared evaluator drops what it cannot read, and the same function

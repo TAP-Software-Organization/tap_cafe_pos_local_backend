@@ -226,6 +226,9 @@ export class SettingsService {
         sellsTableTime: true,
         // Сколько минут после кухни касса ещё отменяет заказ сама.
         kitchenCancelMinutes: true,
+        // Может ли официант сам снять принятое блюдо: приложение официанта
+        // читает это, чтобы не предлагать то, в чём бокс откажет.
+        waiterCanCancelAccepted: true,
       },
     });
     const { menuPasswordHash, ...rest } = branch;
@@ -544,6 +547,9 @@ export class SettingsService {
           : {}),
         ...(dto.kitchenCancelMinutes !== undefined
           ? { kitchenCancelMinutes: dto.kitchenCancelMinutes }
+          : {}),
+        ...(dto.waiterCanCancelAccepted !== undefined
+          ? { waiterCanCancelAccepted: dto.waiterCanCancelAccepted }
           : {}),
         // Cleaned on the way in, not on the way out: a malformed holiday
         // stored today is a malformed holiday every screen has to survive.
