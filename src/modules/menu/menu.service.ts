@@ -23,6 +23,11 @@ import {
   OTHERS_FOLDER,
   planFolders,
 } from './category-folders';
+import {
+  categoryIsEmpty,
+  categoryNotEmptyMessage,
+  planCategoryDelete,
+} from './category-delete';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -65,7 +70,9 @@ export function dishCategoryIds(dish: {
 
 const DISH_RESPONSE_INCLUDE = {
   dishesExtras: true,
-  dishCategories: true,
+  // Links to a deleted category are not links any more: sent back on the next
+  // save of the dish they would only get the save refused.
+  dishCategories: { where: { category: { deletedAt: null } } },
   image: true,
   variants: { orderBy: { sortOrder: 'asc' } },
 } as const;
@@ -166,7 +173,7 @@ export class MenuService {
 
   async listCategories(ctx: RequestContext) {
     const categories = await this.prisma.category.findMany({
-      where: { branchId: ctx.branchId },
+      where: { branchId: ctx.branchId, deletedAt: null },
       orderBy: { sortOrder: 'asc' },
       include: { image: true },
     });
@@ -216,7 +223,7 @@ export class MenuService {
    */
   private async settleFolders(branchId: string): Promise<void> {
     const rows = await this.prisma.category.findMany({
-      where: { branchId, isActive: true },
+      where: { branchId, isActive: true, deletedAt: null },
       select: { id: true, parentCategoryId: true, isAutoFolder: true },
     });
     const withFlag = rows.map((r) => ({
@@ -269,9 +276,13 @@ export class MenuService {
     const [parent, childCount] = await Promise.all([
       this.prisma.category.findUnique({
         where: { id: parentId },
-        select: { parentCategoryId: true, _count: { select: { dishCategories: true } } },
+        select: {
+          parentCategoryId: true,
+          // A deleted dish keeps its links and must not hold the category.
+          _count: { select: { dishCategories: { where: { dish: { deletedAt: null } } } } },
+        },
       }),
-      id ? this.prisma.category.count({ where: { parentCategoryId: id } }) : Promise.resolve(0),
+      id ? this.prisma.category.count({ where: { parentCategoryId: id, deletedAt: null } }) : Promise.resolve(0),
     ]);
     return {
       parentHasParent: parent?.parentCategoryId != null,
@@ -284,23 +295,125 @@ export class MenuService {
   private async refuseFolders(categoryIds: string[] | undefined) {
     if (!categoryIds?.length) return;
     const folders = await this.prisma.category.findMany({
-      where: { parentCategoryId: { in: categoryIds } },
+      where: { parentCategoryId: { in: categoryIds }, deletedAt: null },
       select: { parentCategoryId: true },
       distinct: ['parentCategoryId'],
     });
     assertNotFolders(folders.map((f) => f.parentCategoryId!).filter(Boolean));
   }
 
-  async deleteCategory(ctx: RequestContext, id: string) {
-    await this.findOwned('category', id, ctx.branchId);
-    const gone = await this.prisma.category.update({
+  /**
+   * Delete, not hide: the category leaves every screen, and only the row stays
+   * so old orders and reports can still read its name. A folder goes with its
+   * categories, a category with its dishes and combos — except those that also
+   * sit in another live category (`planCategoryDelete`, same rule as the cloud).
+   *
+   * `withContents`:
+   *  - `true`   the person saw what is inside and confirmed;
+   *  - `false`  the client believes it is empty — 409 if it no longer is;
+   *  - absent   a till from before this: an empty one is deleted, a non-empty
+   *             one is only hidden, which is what that till has always got.
+   *
+   * Repeating the request is fine: a deleted category answers `ok` with zeros.
+   */
+  async deleteCategory(ctx: RequestContext, id: string, withContents?: boolean) {
+    const none = { ok: true, deleted: true, categories: 0, dishes: 0, combos: 0 };
+    const row = await this.prisma.category.findUnique({
       where: { id },
-      data: { isActive: false },
+      select: { branchId: true, deletedAt: true },
     });
+    if (!row || row.branchId !== ctx.branchId) throw new NotFoundException('category not found');
+    if (row.deletedAt) return none;
+
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        const live = await tx.category.findMany({
+          where: { branchId: ctx.branchId, deletedAt: null },
+          select: { id: true, parentCategoryId: true },
+        });
+        const inside = [id, ...live.filter((c) => c.parentCategoryId === id).map((c) => c.id)];
+        const dishes = await tx.dish.findMany({
+          where: {
+            branchId: ctx.branchId,
+            deletedAt: null,
+            OR: [
+              { categoryId: { in: inside } },
+              { dishCategories: { some: { categoryId: { in: inside } } } },
+            ],
+          },
+          select: { id: true, categoryId: true, dishCategories: { select: { categoryId: true } } },
+          orderBy: DISH_ORDER,
+        });
+        const combos = await tx.combo.findMany({
+          where: {
+            branchId: ctx.branchId,
+            deletedAt: null,
+            comboCategories: { some: { categoryId: { in: inside } } },
+          },
+          select: { id: true, comboCategories: { select: { categoryId: true } } },
+        });
+        const plan = planCategoryDelete(
+          id,
+          live,
+          // The categories the till shows the dish in, as everywhere here.
+          dishes.map((d) => ({ id: d.id, primary: d.categoryId, categoryIds: dishCategoryIds(d) })),
+          combos.map((c) => ({ id: c.id, categoryIds: c.comboCategories.map((x) => x.categoryId) })),
+        );
+        if (!withContents && !categoryIsEmpty(plan)) {
+          if (withContents === false) httpFail(409, categoryNotEmptyMessage(plan));
+          await tx.category.update({ where: { id }, data: { isActive: false } });
+          return { ...none, deleted: false };
+        }
+
+        const deletedAt = new Date();
+        // is_active too: whoever does not know deleted_at yet has to see the
+        // category hidden, as it always did.
+        await tx.category.updateMany({
+          where: { id: { in: plan.categories }, deletedAt: null },
+          data: { deletedAt, isActive: false },
+        });
+        await tx.dish.updateMany({
+          where: { id: { in: plan.dishes }, deletedAt: null },
+          data: { deletedAt },
+        });
+        await tx.combo.updateMany({
+          where: { id: { in: plan.combos }, deletedAt: null },
+          data: { deletedAt },
+        });
+        // What stays elsewhere only loses its links to what is gone. A deleted
+        // dish keeps its category: reports still name it.
+        await tx.dishCategory.deleteMany({
+          where: {
+            dishId: { in: plan.keptDishes.map((d) => d.id) },
+            categoryId: { in: plan.categories },
+          },
+        });
+        for (const d of plan.keptDishes) {
+          if (d.primary) await tx.dish.update({ where: { id: d.id }, data: { categoryId: d.primary } });
+        }
+        await tx.comboCategory.deleteMany({
+          where: {
+            comboId: { in: plan.keptCombos.map((c) => c.id) },
+            categoryId: { in: plan.categories },
+          },
+        });
+        return {
+          ok: true,
+          deleted: true,
+          categories: plan.categories.length,
+          dishes: plan.dishes.length,
+          combos: plan.combos.length,
+        };
+      },
+      { timeout: 30_000 },
+    );
     // Удалили последнюю настоящую папку — «Другие» больше не нужна, меню
     // возвращается к плоскому виду.
     await this.settleFolders(ctx.branchId);
-    return gone;
+    // Every screen in the cafe sells from this menu, and a deleted dish must
+    // not wait on them for the next reload.
+    this.events.menuChanged(ctx.branchId);
+    return result;
   }
 
   // ---------------------------------------------------------------------
@@ -571,8 +684,13 @@ export class MenuService {
   }
 
   async deleteDish(ctx: RequestContext, id: string) {
-    await this.findOwned('dish', id, ctx.branchId);
-    return this.prisma.dish.update({ where: { id }, data: { deletedAt: new Date() } });
+    const dish = await this.prisma.dish.findUnique({ where: { id } });
+    if (!dish || dish.branchId !== ctx.branchId) throw new NotFoundException('dish not found');
+    // A repeat of the same request: gone is gone, and its date stays.
+    if (dish.deletedAt) return dish;
+    const gone = await this.prisma.dish.update({ where: { id }, data: { deletedAt: new Date() } });
+    this.events.menuChanged(ctx.branchId);
+    return gone;
   }
 
   async setDishActive(ctx: RequestContext, id: string, isActive: boolean) {
@@ -1013,7 +1131,7 @@ export class MenuService {
         select: { settings: true },
       }),
       this.prisma.category.findMany({
-        where: { branchId: ctx.branchId, isActive: true },
+        where: { branchId: ctx.branchId, isActive: true, deletedAt: null },
         orderBy: { sortOrder: 'asc' },
         include: { image: true, imageWide: true },
       }),
@@ -1351,7 +1469,9 @@ export class MenuService {
     branchId: string,
   ) {
     const record = await (this.prisma[model] as any).findUnique({ where: { id } });
-    if (!record || record.branchId !== branchId) {
+    // Categories, dishes and combos are deleted by a timestamp; a deleted one
+    // is not there to edit or to put back on sale.
+    if (!record || record.branchId !== branchId || record.deletedAt) {
       throw new NotFoundException(`${model} not found`);
     }
     return record;
@@ -1363,7 +1483,7 @@ export class MenuService {
     branchId: string,
   ) {
     const record = await (this.prisma[model] as any).findUnique({ where: { id } });
-    if (!record || record.branchId !== branchId) {
+    if (!record || record.branchId !== branchId || (model === 'category' && record.deletedAt)) {
       httpFail(400, `${model} ${id} does not belong to this branch`);
     }
   }
@@ -1375,7 +1495,11 @@ export class MenuService {
   ) {
     const uniqueIds = [...new Set(ids)];
     const count = await (this.prisma[model] as any).count({
-      where: { id: { in: uniqueIds }, branchId },
+      where: {
+        id: { in: uniqueIds },
+        branchId,
+        ...(model === 'category' ? { deletedAt: null } : {}),
+      },
     });
     if (count !== uniqueIds.length) {
       httpFail(400, `One or more ${model} ids do not belong to this branch`);

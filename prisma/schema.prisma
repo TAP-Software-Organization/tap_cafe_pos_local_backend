@@ -681,6 +681,9 @@ model Category {
   isAutoFolder Boolean @default(false) @map("is_auto_folder")
   sortOrder    Int     @default(0) @map("sort_order")
   isActive     Boolean @default(true) @map("is_active")
+  /// Удалена (не скрыта): строка живёт ради имени в старых заказах и отчётах.
+  /// Вместе с ней пишется is_active = false — так её видит старый бокс.
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6)
 
   branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 

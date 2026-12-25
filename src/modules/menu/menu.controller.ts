@@ -21,6 +21,7 @@ import { RequirePermission } from '../../common/decorators/require-permission.de
 import { CurrentContext } from '../../common/decorators/current-context.decorator';
 import type { RequestContext } from '../../common/types/request-context';
 import { MenuService } from './menu.service';
+import { withContentsFlag } from './category-delete';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { CreateDishDto } from './dto/create-dish.dto';
@@ -106,9 +107,13 @@ export class MenuController {
 
   @Delete('categories/:id')
   @RequirePermission('menu.manage')
-  @ApiOperation({ summary: 'Soft-delete a category (isActive=false)' })
-  deleteCategory(@CurrentContext() ctx: RequestContext, @Param('id') id: string) {
-    return this.menuService.deleteCategory(ctx, id);
+  @ApiOperation({ summary: 'Delete a category or a folder (deletedAt set), optionally with its contents' })
+  deleteCategory(
+    @CurrentContext() ctx: RequestContext,
+    @Param('id') id: string,
+    @Query('withContents') withContents?: string,
+  ) {
+    return this.menuService.deleteCategory(ctx, id, withContentsFlag(withContents));
   }
 
   @Patch('categories/:id/active')
